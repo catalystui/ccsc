@@ -1,23 +1,28 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
+
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-
+    
     [TestClass]
     public sealed class PrimitiveControlFlowTests {
-
+        
         public TestContext TestContext { get; set; } = null!;
         private DirectoryInfo output = null!;
         private string Source => Path.Combine(AppContext.BaseDirectory, "Programs", "PrimitiveControlFlow.cs");
-
+        
         [TestInitialize]
-        public void Prepare() => output = Directory.CreateTempSubdirectory();
-
+        public void Prepare() {
+            output = Directory.CreateTempSubdirectory();
+        }
+        
         [TestCleanup]
-        public void CleanUp() => output.Delete(true);
-
+        public void CleanUp() {
+            output.Delete(true);
+        }
+        
         [TestMethod]
         public async Task PortableIrMatchesObjectSidecarAndAllocatesInEntry() {
             string portable = Path.Combine(output.FullName, "portable.ll");
@@ -35,10 +40,12 @@ namespace Catalyst.CCSC.Tests {
                 if (line.Length > 0 && char.IsLetter(line[0]) && line.Contains(':')) {
                     entry = line.StartsWith("entry:", StringComparison.Ordinal);
                 }
-                if (line.Contains(" alloca ")) Assert.IsTrue(entry, line);
+                if (line.Contains(" alloca ")) {
+                    Assert.IsTrue(entry, line);
+                }
             }
         }
-
+        
         [TestMethod]
         [DataRow("if (x) return 1; return 0;", "CS0029")]
         [DataRow("return (x && true);", "CS0019")]
@@ -66,51 +73,51 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(code, errors.ToString());
             Assert.IsFalse(File.Exists(Path.ChangeExtension(input, ".ll")));
         }
-
+        
         [TestMethod]
         public async Task NativeOperatorsAndLoops() {
             string obj = Path.Combine(output.FullName, OperatingSystem.IsWindows() ? "program.obj" : "program.o");
             Assert.AreEqual(0, await Program.Main([ Source, "-o", obj ]));
             string caller = Path.Combine(output.FullName, "caller.c");
             await File.WriteAllTextAsync(caller, """
-                #include <stdint.h>
-                #include <stdbool.h>
-                #include <math.h>
-                extern int Compare(double, double);
-                extern bool Ordered(int64_t, uint32_t, uint64_t);
-                extern int Logic(bool, bool);
-                extern bool Toggle(bool, bool);
-                extern int Small(int8_t, uint16_t);
-                extern bool Guard(int);
-                extern int64_t Shift(int64_t, int);
-                extern bool ShiftSigns(int, int);
-                extern uint32_t Bits(uint32_t, int);
-                extern int Update(uint8_t, int16_t, int);
-                extern double Floating(double);
-                extern int Loops(int);
-                extern int Count(int);
-                int main(void) {
-                    if (Compare(NAN, 0) != 2 || Compare(0, NAN) != 2 || Compare(-0.0, 0) != 41) return 1;
-                    if (Compare(-1, 2) != 14 || Compare(2, -1) != 50) return 2;
-                    if (!Ordered(-1, UINT32_MAX, UINT64_MAX) || Ordered(0, 2, 1)) return 3;
-                    if (Logic(false, false) != 5 || Logic(false, true) != 1) return 4;
-                    if (Logic(true, false) != 2 || Logic(true, true) != 1) return 5;
-                    if (!Guard(0) || !Guard(5) || Guard(3) || Guard(20)) return 6;
-                    if (Shift(-2, -1) != INT64_C(-2) || Shift(3, 64) != 3) return 7;
-                    if (Bits(1, 32) != UINT32_C(0xfffffff8) || Bits(4, -32) != UINT32_C(0xfffffff9)) return 8;
-                    if (Update(255, -32768, 9) != 65793) return 9;
-                    if (Floating(6.25) != 13.75 || Floating(-6.25) != -13.75) return 10;
-                    if (Loops(0) != 0 || Loops(3) != 10 || Loops(100) != 25) return 11;
-                    if (Count(-2) != -2 || Count(1000000) != 0) return 12;
-                    if (!Toggle(true, false) || Toggle(false, true)) return 13;
-                    if (Small(-128, 65535) != -128) return 14;
-                    if (!ShiftSigns(-4, 33) || ShiftSigns(-4, 32)) return 15;
-                    return 0;
-                }
-                """, TestContext.CancellationToken);
+                                                 #include <stdint.h>
+                                                 #include <stdbool.h>
+                                                 #include <math.h>
+                                                 extern int Compare(double, double);
+                                                 extern bool Ordered(int64_t, uint32_t, uint64_t);
+                                                 extern int Logic(bool, bool);
+                                                 extern bool Toggle(bool, bool);
+                                                 extern int Small(int8_t, uint16_t);
+                                                 extern bool Guard(int);
+                                                 extern int64_t Shift(int64_t, int);
+                                                 extern bool ShiftSigns(int, int);
+                                                 extern uint32_t Bits(uint32_t, int);
+                                                 extern int Update(uint8_t, int16_t, int);
+                                                 extern double Floating(double);
+                                                 extern int Loops(int);
+                                                 extern int Count(int);
+                                                 int main(void) {
+                                                     if (Compare(NAN, 0) != 2 || Compare(0, NAN) != 2 || Compare(-0.0, 0) != 41) return 1;
+                                                     if (Compare(-1, 2) != 14 || Compare(2, -1) != 50) return 2;
+                                                     if (!Ordered(-1, UINT32_MAX, UINT64_MAX) || Ordered(0, 2, 1)) return 3;
+                                                     if (Logic(false, false) != 5 || Logic(false, true) != 1) return 4;
+                                                     if (Logic(true, false) != 2 || Logic(true, true) != 1) return 5;
+                                                     if (!Guard(0) || !Guard(5) || Guard(3) || Guard(20)) return 6;
+                                                     if (Shift(-2, -1) != INT64_C(-2) || Shift(3, 64) != 3) return 7;
+                                                     if (Bits(1, 32) != UINT32_C(0xfffffff8) || Bits(4, -32) != UINT32_C(0xfffffff9)) return 8;
+                                                     if (Update(255, -32768, 9) != 65793) return 9;
+                                                     if (Floating(6.25) != 13.75 || Floating(-6.25) != -13.75) return 10;
+                                                     if (Loops(0) != 0 || Loops(3) != 10 || Loops(100) != 25) return 11;
+                                                     if (Count(-2) != -2 || Count(1000000) != 0) return 12;
+                                                     if (!Toggle(true, false) || Toggle(false, true)) return 13;
+                                                     if (Small(-128, 65535) != -128) return 14;
+                                                     if (!ShiftSigns(-4, 33) || ShiftSigns(-4, 32)) return 15;
+                                                     return 0;
+                                                 }
+                                                 """, TestContext.CancellationToken);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
     }
-
+    
 }

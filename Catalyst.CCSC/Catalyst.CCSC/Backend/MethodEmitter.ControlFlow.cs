@@ -1,23 +1,26 @@
 using System.Collections.Generic;
 
 using LLVMSharp.Interop;
+
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
 namespace Catalyst.CCSC.Backend {
-
+    
     internal sealed partial class MethodEmitter {
-
+        
         private readonly Dictionary<ILabelSymbol, LLVMBasicBlockRef> loopTargets = new(SymbolEqualityComparer.Default);
-
-        private LLVMBasicBlockRef Block(string name) => context.AppendBasicBlock(function, name);
-
+        
+        private LLVMBasicBlockRef Block(string name) {
+            return context.AppendBasicBlock(function, name);
+        }
+        
         private void FallThrough(LLVMBasicBlockRef destination) {
             if (builder.InsertBlock.Terminator.Handle == 0) {
                 builder.BuildBr(destination);
             }
         }
-
+        
         private void EmitIf(IConditionalOperation statement) {
             LLVMValueRef condition = Expression(statement.Condition);
             LLVMBasicBlockRef thenBlock = Block("if.then");
@@ -34,7 +37,7 @@ namespace Catalyst.CCSC.Backend {
             }
             builder.PositionAtEnd(end);
         }
-
+        
         private void EmitLoop(ILoopOperation loop, IOperation? condition) {
             LLVMBasicBlockRef test = Block("loop.test");
             LLVMBasicBlockRef body = Block("loop.body");
@@ -42,7 +45,7 @@ namespace Catalyst.CCSC.Backend {
             LLVMBasicBlockRef end = Block("loop.end");
             loopTargets.Add(loop.ContinueLabel, step);
             loopTargets.Add(loop.ExitLabel, end);
-
+            
             builder.BuildBr(test);
             builder.PositionAtEnd(test);
             if (condition == null) {
@@ -64,7 +67,7 @@ namespace Catalyst.CCSC.Backend {
             loopTargets.Remove(loop.ContinueLabel);
             loopTargets.Remove(loop.ExitLabel);
         }
-
+        
         private LLVMValueRef ShortCircuit(IBinaryOperation binary, LLVMValueRef left) {
             LLVMBasicBlockRef start = builder.InsertBlock;
             LLVMBasicBlockRef rhs = Block("logical.rhs");
@@ -77,10 +80,10 @@ namespace Catalyst.CCSC.Backend {
             builder.BuildBr(end);
             builder.PositionAtEnd(end);
             LLVMValueRef result = builder.BuildPhi(context.Int1Type);
-            result.AddIncoming([left, right], [start, rhsEnd], 2);
+            result.AddIncoming([ left, right ], [ start, rhsEnd ], 2);
             return result;
         }
-
+        
     }
-
+    
 }

@@ -3,9 +3,9 @@ using Catalyst.CCSC.Frontend;
 using LLVMSharp.Interop;
 
 namespace Catalyst.CCSC.Backend {
-
+    
     internal static class ObjectEmitter {
-
+        
         internal static unsafe void Emit(LLVMModuleRef module, string output) {
             if (LLVM.InitializeNativeTarget() != 0 || LLVM.InitializeNativeAsmPrinter() != 0) {
                 throw new CompilationError("error CCSC2001: LLVM does not support the host target.");
@@ -32,7 +32,7 @@ namespace Catalyst.CCSC.Backend {
                 LLVM.DisposeTargetMachine(machine);
             }
         }
-
+        
     }
-
+    
 }

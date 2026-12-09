@@ -10,20 +10,20 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 
 namespace Catalyst.CCSC.Frontend {
-
+    
     internal sealed class CompilationError(string message) : Exception(message) {
-
+        
         internal static CompilationError At(SyntaxNode node, string message) {
             FileLinePositionSpan span = node.GetLocation().GetMappedLineSpan();
             return new($"{span.Path}({span.StartLinePosition.Line + 1},{span.StartLinePosition.Character + 1}): error CCSC1001: {message}");
         }
-
+        
     }
-
+    
     internal sealed record SourceMethod(IMethodSymbol Symbol, IBlockOperation Body);
-
+    
     internal static class SourceCompiler {
-
+        
         internal static List<SourceMethod>? Bind(string path, string source, TextWriter diagnostics, CancellationToken token) {
             SyntaxTree tree = CSharpSyntaxTree.ParseText(source, path: path, cancellationToken: token);
             using Stream metadata = typeof(SourceCompiler).Assembly.GetManifestResourceStream("ccsc.System.Runtime.dll")
@@ -41,7 +41,7 @@ namespace Catalyst.CCSC.Frontend {
             if (failed) {
                 return null;
             }
-
+            
             SemanticModel model = compilation.GetSemanticModel(tree);
             List<SourceMethod> methods = [ ];
             HashSet<string> names = new(StringComparer.Ordinal);
@@ -56,7 +56,7 @@ namespace Catalyst.CCSC.Frontend {
                 throw CompilationError.At(root, "Expected at least one static method.");
             }
             return methods;
-
+            
             void Visit(MemberDeclarationSyntax member) {
                 token.ThrowIfCancellationRequested();
                 switch (member) {
@@ -82,7 +82,7 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
         }
-
+        
         private static SourceMethod BindMethod(MethodDeclarationSyntax method, SemanticModel model, CancellationToken token) {
             IMethodSymbol symbol = model.GetDeclaredSymbol(method, token)!;
             if (!symbol.IsStatic || symbol.IsGenericMethod || symbol.IsAsync || symbol.IsExtern || symbol.IsVararg
@@ -97,7 +97,7 @@ namespace Catalyst.CCSC.Frontend {
             }
             return new(symbol, block);
         }
-
+        
     }
-
+    
 }

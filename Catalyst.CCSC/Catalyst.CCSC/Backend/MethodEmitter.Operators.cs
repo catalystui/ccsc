@@ -1,28 +1,37 @@
 using Catalyst.CCSC.Frontend;
+
 using LLVMSharp.Interop;
+
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
 using static LLVMSharp.Interop.LLVMIntPredicate;
 using static LLVMSharp.Interop.LLVMRealPredicate;
+
 using static Microsoft.CodeAnalysis.Operations.BinaryOperatorKind;
 
 namespace Catalyst.CCSC.Backend {
-
+    
     internal sealed partial class MethodEmitter {
-
+        
         private LLVMValueRef ConvertValue(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, SyntaxNode syntax) {
-            if (from.SpecialType == to.SpecialType) return value;
+            if (from.SpecialType == to.SpecialType) {
+                return value;
+            }
             LLVMTypeRef type = TypeOf(to, syntax);
             bool signed = Signed(from.SpecialType);
             if (!Floating(from.SpecialType)) {
-                if (!Floating(to.SpecialType)) return builder.BuildIntCast2(value, type, signed);
+                if (!Floating(to.SpecialType)) {
+                    return builder.BuildIntCast2(value, type, signed);
+                }
                 return signed ? builder.BuildSIToFP(value, type) : builder.BuildUIToFP(value, type);
             }
-            if (!Floating(to.SpecialType)) throw CompilationError.At(syntax, "Floating-point to integer conversions are unsupported.");
+            if (!Floating(to.SpecialType)) {
+                throw CompilationError.At(syntax, "Floating-point to integer conversions are unsupported.");
+            }
             return to.SpecialType == SpecialType.System_Double ? builder.BuildFPExt(value, type) : builder.BuildFPTrunc(value, type);
         }
-
+        
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
             // Roslyn's built-in operator signature includes the promoted left operand.
             if (op.SemanticModel!.GetSymbolInfo(op.Syntax).Symbol is not IMethodSymbol { MethodKind: MethodKind.BuiltinOperator } symbol) {
@@ -38,7 +47,7 @@ namespace Catalyst.CCSC.Backend {
             builder.BuildStore(assigned, slot);
             return assigned;
         }
-
+        
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
             LLVMTypeRef type = TypeOf(op.Type!, op.Syntax);
             LLVMValueRef slot = Slot(op.Target);
@@ -48,7 +57,7 @@ namespace Catalyst.CCSC.Backend {
             builder.BuildStore(next, slot);
             return op.IsPostfix ? old : next;
         }
-
+        
         private LLVMValueRef Binary(BinaryOperatorKind kind, LLVMValueRef left, LLVMValueRef right, ITypeSymbol operand, SyntaxNode syntax) {
             bool fp = Floating(operand.SpecialType);
             bool signed = Signed(operand.SpecialType);
@@ -67,7 +76,9 @@ namespace Catalyst.CCSC.Backend {
                     // C# masks the count to five or six bits, including for negative counts.
                     LLVMValueRef count = builder.BuildIntCast2(right, type, false);
                     count = builder.BuildAnd(count, LLVMValueRef.CreateConstInt(type, type.IntWidth - 1));
-                    if (kind == LeftShift) return builder.BuildShl(left, count);
+                    if (kind == LeftShift) {
+                        return builder.BuildShl(left, count);
+                    }
                     return kind == RightShift && signed ? builder.BuildAShr(left, count) : builder.BuildLShr(left, count);
                 case BinaryOperatorKind.Equals or NotEquals or LessThan or LessThanOrEqual or GreaterThan or GreaterThanOrEqual:
                     if (fp) {
@@ -89,7 +100,7 @@ namespace Catalyst.CCSC.Backend {
                 default: throw CompilationError.At(syntax, $"Unsupported binary operator '{kind}'.");
             }
         }
-
+        
     }
-
+    
 }

@@ -5,10 +5,10 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-
+    
     [TestClass]
     public sealed class Main0Tests {
-
+        
         [TestMethod]
         public async Task MainCompilesToReturnZero() {
             string source = Path.Combine(AppContext.BaseDirectory, "Programs", "Main0.cs");
@@ -26,8 +26,9 @@ namespace Catalyst.CCSC.Tests {
                 output.Delete(true);
             }
         }
-
+        
         public TestContext TestContext { get; set; }
+        
     }
-
+    
 }

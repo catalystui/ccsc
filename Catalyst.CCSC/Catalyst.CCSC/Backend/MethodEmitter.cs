@@ -12,12 +12,12 @@ using Microsoft.CodeAnalysis.Operations;
 using static Microsoft.CodeAnalysis.SpecialType;
 
 namespace Catalyst.CCSC.Backend {
-
+    
     internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
-
+        
         private LLVMValueRef function;
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
-
+        
         internal void Emit(SourceMethod method) {
             IMethodSymbol symbol = method.Symbol;
             SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
@@ -51,7 +51,7 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
         }
-
+        
         private void Statement(IOperation statement) {
             switch (statement) {
                 case IBlockOperation block:
@@ -106,7 +106,7 @@ namespace Catalyst.CCSC.Backend {
                     throw CompilationError.At(statement.Syntax, $"Unsupported statement '{statement.Kind}'.");
             }
         }
-
+        
         private LLVMValueRef Slot(IOperation reference) {
             return reference switch {
                 ILocalReferenceOperation local => slots[local.Local],
@@ -114,7 +114,7 @@ namespace Catalyst.CCSC.Backend {
                 _ => throw CompilationError.At(reference.Syntax, "Expected a local variable or a by-value parameter.")
             };
         }
-
+        
         // Narrow integers use extension attributes at the C ABI boundary.
         private void ExtendAbi(SpecialType type, int index) {
             string? attribute = type switch {
@@ -126,7 +126,7 @@ namespace Catalyst.CCSC.Backend {
                 function.AddAttributeAtIndex((LLVMAttributeIndex) index, context.CreateEnumAttribute(attribute, 0));
             }
         }
-
+        
         private LLVMTypeRef TypeOf(ITypeSymbol type, SyntaxNode node) {
             return type.SpecialType switch {
                 System_Void => context.VoidType,
@@ -140,15 +140,15 @@ namespace Catalyst.CCSC.Backend {
                 _ => throw CompilationError.At(node, $"Type '{type}' is outside the supported unmanaged subset.")
             };
         }
-
+        
         private static bool Floating(SpecialType type) {
             return type is System_Single or System_Double;
         }
-
+        
         private static bool Signed(SpecialType type) {
             return type is System_SByte or System_Int16 or System_Int32 or System_Int64;
         }
-
+        
         private LLVMValueRef Expression(IOperation op) {
             if (op.Type == null) {
                 throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Kind}'.");
@@ -196,7 +196,7 @@ namespace Catalyst.CCSC.Backend {
                     throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Syntax}' ({op.Kind}).");
             }
         }
-
+        
         private LLVMValueRef Divide(LLVMValueRef left, LLVMValueRef right, LLVMTypeRef type, bool signed, bool remainder) {
             // LLVM integer division by zero and signed division overflow are undefined.
             LLVMValueRef invalid = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, 0));
@@ -223,7 +223,7 @@ namespace Catalyst.CCSC.Backend {
             }
             return signed ? builder.BuildSDiv(left, right) : builder.BuildUDiv(left, right);
         }
-
+        
     }
-
+    
 }

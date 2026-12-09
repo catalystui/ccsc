@@ -9,12 +9,12 @@ using Catalyst.CCSC.Frontend;
 using LLVMSharp.Interop;
 
 namespace Catalyst.CCSC.Backend {
-
+    
     internal sealed class IrModule : IDisposable {
-
+        
         private readonly LLVMContextRef context;
         internal LLVMModuleRef Module { get; }
-
+        
         static IrModule() {
             if (!OperatingSystem.IsMacOS()) {
                 return;
@@ -33,12 +33,12 @@ namespace Catalyst.CCSC.Backend {
             });
             LLVM.ResolveLibrary += (name, _, _) => name == "libLLVM" ? library.Value : IntPtr.Zero;
         }
-
+        
         private IrModule(string source) {
             context = LLVMContextRef.Create();
             Module = context.CreateModuleWithName(Path.GetFileName(source));
         }
-
+        
         internal static IrModule Generate(string source, List<SourceMethod> methods, CancellationToken token) {
             IrModule ir = new(source);
             try {
@@ -57,12 +57,12 @@ namespace Catalyst.CCSC.Backend {
                 throw;
             }
         }
-
+        
         public void Dispose() {
             Module.Dispose();
             context.Dispose();
         }
-
+        
     }
-
+    
 }

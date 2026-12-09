@@ -16,8 +16,7 @@ namespace Catalyst.CCSC {
     public static class Program {
 
         private static readonly Argument<string?> _source = new("source") {
-            Description = "C# source file to compile.",
-            Arity = ArgumentArity.ZeroOrOne
+            Description = "C# source file to compile.", Arity = ArgumentArity.ZeroOrOne
         };
 
         private static readonly Option<string?> _output = new("--output", "-o") {
