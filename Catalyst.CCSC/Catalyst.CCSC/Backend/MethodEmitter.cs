@@ -13,7 +13,7 @@ using static Microsoft.CodeAnalysis.SpecialType;
 
 namespace Catalyst.CCSC.Backend {
 
-    internal sealed class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
+    internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
 
         private LLVMValueRef function;
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
@@ -32,6 +32,14 @@ namespace Catalyst.CCSC.Backend {
                 LLVMValueRef slot = builder.BuildAlloca(parameters[parameter.Ordinal], parameter.Name);
                 slots.Add(parameter, slot);
                 builder.BuildStore(function.GetParam((uint) parameter.Ordinal), slot);
+            }
+            // Storage belongs to the invocation. Initializers still execute at the declaration.
+            foreach (IVariableDeclaratorOperation variable in method.Body.Descendants().OfType<IVariableDeclaratorOperation>()) {
+                ILocalSymbol local = variable.Symbol;
+                if (local.RefKind != RefKind.None) {
+                    throw CompilationError.At(variable.Syntax, "Reference locals are unsupported.");
+                }
+                slots.Add(local, builder.BuildAlloca(TypeOf(local.Type, variable.Syntax), local.Name));
             }
             Statement(method.Body);
             if (builder.InsertBlock.Terminator.Handle == 0) {
@@ -61,14 +69,8 @@ namespace Catalyst.CCSC.Backend {
                 case IVariableDeclarationGroupOperation group:
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
-                            ILocalSymbol local = variable.Symbol;
-                            if (local.RefKind != RefKind.None) {
-                                throw CompilationError.At(variable.Syntax, "Reference locals are unsupported.");
-                            }
-                            LLVMValueRef slot = builder.BuildAlloca(TypeOf(local.Type, variable.Syntax), local.Name);
-                            slots.Add(local, slot);
                             if (variable.GetVariableInitializer() is { } initializer) {
-                                builder.BuildStore(Expression(initializer.Value), slot);
+                                builder.BuildStore(Expression(initializer.Value), slots[variable.Symbol]);
                             }
                         }
                     }
@@ -82,6 +84,21 @@ namespace Catalyst.CCSC.Backend {
                     } else {
                         builder.BuildRet(Expression(ret.ReturnedValue));
                     }
+                    break;
+                case IConditionalOperation conditional when conditional.Type == null:
+                    EmitIf(conditional);
+                    break;
+                case IWhileLoopOperation loop when loop.ConditionIsTop && !loop.ConditionIsUntil:
+                    EmitLoop(loop, loop.Condition);
+                    break;
+                case IForLoopOperation loop:
+                    foreach (IOperation before in loop.Before) {
+                        Statement(before);
+                    }
+                    EmitLoop(loop, loop.Condition);
+                    break;
+                case IBranchOperation branch when branch.BranchKind is BranchKind.Break or BranchKind.Continue:
+                    builder.BuildBr(loopTargets[branch.Target]);
                     break;
                 case IEmptyOperation:
                     break;
@@ -156,41 +173,25 @@ namespace Catalyst.CCSC.Backend {
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
-                    LLVMValueRef operand = Expression(cast.Operand);
-                    SpecialType from = cast.Operand.Type!.SpecialType;
-                    if (from == kind) {
-                        return operand;
-                    }
-                    if (!Floating(from) && !Floating(kind)) {
-                        return builder.BuildIntCast2(operand, type, Signed(from));
-                    }
-                    if (!Floating(from)) {
-                        return Signed(from) ? builder.BuildSIToFP(operand, type) : builder.BuildUIToFP(operand, type);
-                    }
-                    if (Floating(kind)) {
-                        return kind == System_Double ? builder.BuildFPExt(operand, type) : builder.BuildFPTrunc(operand, type);
-                    }
-                    throw CompilationError.At(op.Syntax, "Floating-point to integer conversions are unsupported.");
+                    return ConvertValue(Expression(cast.Operand), cast.Operand.Type!, op.Type, op.Syntax);
+                case ICompoundAssignmentOperation compound when !compound.IsChecked && compound.OperatorMethod == null:
+                    return Compound(compound);
+                case IIncrementOrDecrementOperation update when !update.IsChecked && update.OperatorMethod == null:
+                    return Increment(update);
                 case IUnaryOperation unary when !unary.IsChecked && unary.OperatorMethod == null:
                     LLVMValueRef arg = Expression(unary.Operand);
                     return unary.OperatorKind switch {
+                        UnaryOperatorKind.Not or UnaryOperatorKind.BitwiseNegation => builder.BuildNot(arg),
                         UnaryOperatorKind.Plus => arg,
                         UnaryOperatorKind.Minus => Floating(kind) ? builder.BuildFNeg(arg) : builder.BuildNeg(arg),
                         _ => throw CompilationError.At(op.Syntax, $"Unsupported unary operator '{unary.OperatorKind}'.")
                     };
                 case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
                     LLVMValueRef left = Expression(binary.LeftOperand);
-                    LLVMValueRef right = Expression(binary.RightOperand);
-                    bool fp = Floating(kind);
-                    return binary.OperatorKind switch {
-                        BinaryOperatorKind.Add => fp ? builder.BuildFAdd(left, right) : builder.BuildAdd(left, right),
-                        BinaryOperatorKind.Subtract => fp ? builder.BuildFSub(left, right) : builder.BuildSub(left, right),
-                        BinaryOperatorKind.Multiply => fp ? builder.BuildFMul(left, right) : builder.BuildMul(left, right),
-                        BinaryOperatorKind.Divide when fp => builder.BuildFDiv(left, right),
-                        BinaryOperatorKind.Divide or BinaryOperatorKind.Remainder when !fp =>
-                            Divide(left, right, type, Signed(kind), binary.OperatorKind == BinaryOperatorKind.Remainder),
-                        _ => throw CompilationError.At(op.Syntax, $"Unsupported binary operator '{binary.OperatorKind}'.")
-                    };
+                    if (binary.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr) {
+                        return ShortCircuit(binary, left);
+                    }
+                    return Binary(binary.OperatorKind, left, Expression(binary.RightOperand), binary.LeftOperand.Type!, binary.Syntax);
                 default:
                     throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Syntax}' ({op.Kind}).");
             }

@@ -5,6 +5,6 @@
 
     <ItemGroup>
         <Compile Remove="Programs/**/*.cs"/>
-        <None Include="Programs/**/*.cs" CopyToOutputDirectory="PreserveNewest"/>
+        <None Include="Programs/**/*.cs" TargetPath="Programs/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
     </ItemGroup>
 </Project>

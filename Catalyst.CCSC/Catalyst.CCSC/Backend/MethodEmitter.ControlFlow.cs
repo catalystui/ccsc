@@ -1,0 +1,86 @@
+using System.Collections.Generic;
+
+using LLVMSharp.Interop;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace Catalyst.CCSC.Backend {
+
+    internal sealed partial class MethodEmitter {
+
+        private readonly Dictionary<ILabelSymbol, LLVMBasicBlockRef> loopTargets = new(SymbolEqualityComparer.Default);
+
+        private LLVMBasicBlockRef Block(string name) => context.AppendBasicBlock(function, name);
+
+        private void FallThrough(LLVMBasicBlockRef destination) {
+            if (builder.InsertBlock.Terminator.Handle == 0) {
+                builder.BuildBr(destination);
+            }
+        }
+
+        private void EmitIf(IConditionalOperation statement) {
+            LLVMValueRef condition = Expression(statement.Condition);
+            LLVMBasicBlockRef thenBlock = Block("if.then");
+            LLVMBasicBlockRef end = Block("if.end");
+            LLVMBasicBlockRef otherwise = statement.WhenFalse == null ? end : Block("if.else");
+            builder.BuildCondBr(condition, thenBlock, otherwise);
+            builder.PositionAtEnd(thenBlock);
+            Statement(statement.WhenTrue);
+            FallThrough(end);
+            if (statement.WhenFalse != null) {
+                builder.PositionAtEnd(otherwise);
+                Statement(statement.WhenFalse);
+                FallThrough(end);
+            }
+            builder.PositionAtEnd(end);
+        }
+
+        private void EmitLoop(ILoopOperation loop, IOperation? condition) {
+            LLVMBasicBlockRef test = Block("loop.test");
+            LLVMBasicBlockRef body = Block("loop.body");
+            LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : test;
+            LLVMBasicBlockRef end = Block("loop.end");
+            loopTargets.Add(loop.ContinueLabel, step);
+            loopTargets.Add(loop.ExitLabel, end);
+
+            builder.BuildBr(test);
+            builder.PositionAtEnd(test);
+            if (condition == null) {
+                builder.BuildBr(body);
+            } else {
+                builder.BuildCondBr(Expression(condition), body, end);
+            }
+            builder.PositionAtEnd(body);
+            Statement(loop.Body);
+            FallThrough(step);
+            if (loop is IForLoopOperation forLoop) {
+                builder.PositionAtEnd(step);
+                foreach (IOperation increment in forLoop.AtLoopBottom) {
+                    Statement(increment);
+                }
+                FallThrough(test);
+            }
+            builder.PositionAtEnd(end);
+            loopTargets.Remove(loop.ContinueLabel);
+            loopTargets.Remove(loop.ExitLabel);
+        }
+
+        private LLVMValueRef ShortCircuit(IBinaryOperation binary, LLVMValueRef left) {
+            LLVMBasicBlockRef start = builder.InsertBlock;
+            LLVMBasicBlockRef rhs = Block("logical.rhs");
+            LLVMBasicBlockRef end = Block("logical.end");
+            bool and = binary.OperatorKind == BinaryOperatorKind.ConditionalAnd;
+            builder.BuildCondBr(left, and ? rhs : end, and ? end : rhs);
+            builder.PositionAtEnd(rhs);
+            LLVMValueRef right = Expression(binary.RightOperand);
+            LLVMBasicBlockRef rhsEnd = builder.InsertBlock;
+            builder.BuildBr(end);
+            builder.PositionAtEnd(end);
+            LLVMValueRef result = builder.BuildPhi(context.Int1Type);
+            result.AddIncoming([left, right], [start, rhsEnd], 2);
+            return result;
+        }
+
+    }
+
+}
