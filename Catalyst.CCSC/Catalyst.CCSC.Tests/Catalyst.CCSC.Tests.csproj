@@ -1,0 +1,10 @@
+<Project Sdk="MSTest.Sdk/4.5.3">
+    <ItemGroup>
+        <ProjectReference Include="../Catalyst.CCSC/Catalyst.CCSC.csproj"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <Compile Remove="Programs/**/*.cs"/>
+        <None Include="Programs/**/*.cs" CopyToOutputDirectory="PreserveNewest"/>
+    </ItemGroup>
+</Project>

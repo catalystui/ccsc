@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <AssemblyName>ccsc</AssemblyName>
+        <RootNamespace>Catalyst.CCSC</RootNamespace>
+        <PublishAot>true</PublishAot>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="System.CommandLine" Version="3.0.1"/>
+        <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0"/>
+        <PackageReference Include="LLVMSharp" Version="23.1.5"/>
+    </ItemGroup>
+
+    <!-- The published compiler needs metadata even on hosts without a .NET SDK. -->
+    <Target Name="EmbedFrontendReference" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveTargetingPackAssets">
+        <ItemGroup>
+            <EmbeddedResource Include="@(Reference)" Condition="'%(Reference.Filename)%(Reference.Extension)' == 'System.Runtime.dll'">
+                <LogicalName>ccsc.System.Runtime.dll</LogicalName>
+            </EmbeddedResource>
+        </ItemGroup>
+    </Target>
+</Project>

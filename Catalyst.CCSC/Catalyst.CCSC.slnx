@@ -1,5 +1,4 @@
 <Solution>
-  <Folder Name="/src/">
-    <Project Path="src/Catalyst.CCSC/Catalyst.CCSC.csproj" />
-  </Folder>
+  <Project Path="Catalyst.CCSC/Catalyst.CCSC.csproj" />
+  <Project Path="Catalyst.CCSC.Tests/Catalyst.CCSC.Tests.csproj" />
 </Solution>

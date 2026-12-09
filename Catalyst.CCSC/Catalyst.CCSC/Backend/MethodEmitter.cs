@@ -1,0 +1,159 @@
+using System;
+using System.Linq;
+
+using Catalyst.CCSC.Frontend;
+
+using LLVMSharp.Interop;
+
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Operations;
+
+using static Microsoft.CodeAnalysis.SpecialType;
+
+namespace Catalyst.CCSC.Backend {
+
+    internal sealed class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
+
+        private LLVMValueRef function;
+
+        internal void Emit(SourceMethod method) {
+            IMethodSymbol symbol = method.Symbol;
+            SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
+            LLVMTypeRef result = TypeOf(symbol.ReturnType, declaration);
+            LLVMTypeRef[] parameters = symbol.Parameters.Select(p => TypeOf(p.Type, p.DeclaringSyntaxReferences[0].GetSyntax())).ToArray();
+            function = module.AddFunction(symbol.Name, LLVMTypeRef.CreateFunction(result, parameters));
+            ExtendAbi(symbol.ReturnType.SpecialType, 0);
+            foreach (IParameterSymbol parameter in symbol.Parameters) {
+                ExtendAbi(parameter.Type.SpecialType, parameter.Ordinal + 1);
+            }
+            builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
+            if (method.ReturnValue == null) {
+                builder.BuildRetVoid();
+            } else {
+                builder.BuildRet(Expression(method.ReturnValue));
+            }
+        }
+
+        // Narrow integers use extension attributes at the C ABI boundary.
+        private void ExtendAbi(SpecialType type, int index) {
+            string? attribute = type switch {
+                System_SByte or System_Int16 => "signext",
+                System_Boolean or System_Byte or System_Char or System_UInt16 => "zeroext",
+                _ => null
+            };
+            if (attribute != null) {
+                function.AddAttributeAtIndex((LLVMAttributeIndex) index, context.CreateEnumAttribute(attribute, 0));
+            }
+        }
+
+        private LLVMTypeRef TypeOf(ITypeSymbol type, SyntaxNode node) {
+            return type.SpecialType switch {
+                System_Void => context.VoidType,
+                System_Boolean => context.Int1Type,
+                System_Byte or System_SByte => context.Int8Type,
+                System_Char or System_UInt16 or System_Int16 => context.Int16Type,
+                System_UInt32 or System_Int32 => context.Int32Type,
+                System_UInt64 or System_Int64 => context.Int64Type,
+                System_Single => context.FloatType,
+                System_Double => context.DoubleType,
+                _ => throw CompilationError.At(node, $"Type '{type}' is outside the supported unmanaged subset.")
+            };
+        }
+
+        private static bool Floating(SpecialType type) {
+            return type is System_Single or System_Double;
+        }
+
+        private static bool Signed(SpecialType type) {
+            return type is System_SByte or System_Int16 or System_Int32 or System_Int64;
+        }
+
+        private LLVMValueRef Expression(IOperation op) {
+            if (op.Type == null) {
+                throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Kind}'.");
+            }
+            LLVMTypeRef type = TypeOf(op.Type, op.Syntax);
+            SpecialType kind = op.Type.SpecialType;
+            switch (op) {
+                case ILiteralOperation or IDefaultValueOperation:
+                    object? value = op.ConstantValue.Value;
+                    if (Floating(kind)) {
+                        return LLVMValueRef.CreateConstReal(type, Convert.ToDouble(value));
+                    }
+                    ulong bits = Signed(kind) ? unchecked((ulong) Convert.ToInt64(value)) : Convert.ToUInt64(value);
+                    return LLVMValueRef.CreateConstInt(type, bits);
+                case IParameterReferenceOperation parameter:
+                    return function.GetParam((uint) parameter.Parameter.Ordinal);
+                case IParenthesizedOperation parentheses:
+                    return Expression(parentheses.Operand);
+                case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
+                    LLVMValueRef operand = Expression(cast.Operand);
+                    SpecialType from = cast.Operand.Type!.SpecialType;
+                    if (from == kind) {
+                        return operand;
+                    }
+                    if (!Floating(from) && !Floating(kind)) {
+                        return builder.BuildIntCast2(operand, type, Signed(from));
+                    }
+                    if (!Floating(from)) {
+                        return Signed(from) ? builder.BuildSIToFP(operand, type) : builder.BuildUIToFP(operand, type);
+                    }
+                    if (Floating(kind)) {
+                        return kind == System_Double ? builder.BuildFPExt(operand, type) : builder.BuildFPTrunc(operand, type);
+                    }
+                    throw CompilationError.At(op.Syntax, "Floating-point to integer conversions are unsupported.");
+                case IUnaryOperation unary when !unary.IsChecked && unary.OperatorMethod == null:
+                    LLVMValueRef arg = Expression(unary.Operand);
+                    return unary.OperatorKind switch {
+                        UnaryOperatorKind.Plus => arg,
+                        UnaryOperatorKind.Minus => Floating(kind) ? builder.BuildFNeg(arg) : builder.BuildNeg(arg),
+                        _ => throw CompilationError.At(op.Syntax, $"Unsupported unary operator '{unary.OperatorKind}'.")
+                    };
+                case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
+                    LLVMValueRef left = Expression(binary.LeftOperand);
+                    LLVMValueRef right = Expression(binary.RightOperand);
+                    bool fp = Floating(kind);
+                    return binary.OperatorKind switch {
+                        BinaryOperatorKind.Add => fp ? builder.BuildFAdd(left, right) : builder.BuildAdd(left, right),
+                        BinaryOperatorKind.Subtract => fp ? builder.BuildFSub(left, right) : builder.BuildSub(left, right),
+                        BinaryOperatorKind.Multiply => fp ? builder.BuildFMul(left, right) : builder.BuildMul(left, right),
+                        BinaryOperatorKind.Divide when fp => builder.BuildFDiv(left, right),
+                        BinaryOperatorKind.Divide or BinaryOperatorKind.Remainder when !fp =>
+                            Divide(left, right, type, Signed(kind), binary.OperatorKind == BinaryOperatorKind.Remainder),
+                        _ => throw CompilationError.At(op.Syntax, $"Unsupported binary operator '{binary.OperatorKind}'.")
+                    };
+                default:
+                    throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Syntax}' ({op.Kind}).");
+            }
+        }
+
+        private LLVMValueRef Divide(LLVMValueRef left, LLVMValueRef right, LLVMTypeRef type, bool signed, bool remainder) {
+            // LLVM integer division by zero and signed division overflow are undefined.
+            LLVMValueRef invalid = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, 0));
+            if (signed) {
+                LLVMValueRef min = LLVMValueRef.CreateConstInt(type, 1UL << (int) type.IntWidth - 1);
+                LLVMValueRef overflow = builder.BuildAnd(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, left, min),
+                    builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, ulong.MaxValue)));
+                invalid = builder.BuildOr(invalid, overflow);
+            }
+            LLVMBasicBlockRef trap = context.AppendBasicBlock(function, "arith.error");
+            LLVMBasicBlockRef valid = context.AppendBasicBlock(function, "arith.ok");
+            builder.BuildCondBr(invalid, trap, valid);
+            builder.PositionAtEnd(trap);
+            LLVMTypeRef signature = LLVMTypeRef.CreateFunction(context.VoidType, Array.Empty<LLVMTypeRef>());
+            LLVMValueRef intrinsic = module.GetNamedFunction("llvm.trap");
+            if (intrinsic.Handle == 0) {
+                intrinsic = module.AddFunction("llvm.trap", signature);
+            }
+            builder.BuildCall2(signature, intrinsic, Array.Empty<LLVMValueRef>());
+            builder.BuildUnreachable();
+            builder.PositionAtEnd(valid);
+            if (remainder) {
+                return signed ? builder.BuildSRem(left, right) : builder.BuildURem(left, right);
+            }
+            return signed ? builder.BuildSDiv(left, right) : builder.BuildUDiv(left, right);
+        }
+
+    }
+
+}
