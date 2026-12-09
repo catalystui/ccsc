@@ -21,11 +21,15 @@ namespace Catalyst.CCSC {
         };
 
         private static readonly Option<string?> _output = new("--output", "-o") {
-            Description = "Native object file path."
+            Description = "Output path for the native object or, with --ir-only, the LLVM IR."
         };
 
         private static readonly Option<string?> _emitIr = new("--emit-ir") {
             Description = "Also write LLVM IR to this path."
+        };
+
+        private static readonly Option<bool> _irOnly = new("--ir-only") {
+            Description = "Write verified LLVM IR without generating a native object."
         };
 
         /// <summary>
@@ -38,12 +42,13 @@ namespace Catalyst.CCSC {
             rootCommand.Arguments.Add(_source);
             rootCommand.Options.Add(_output);
             rootCommand.Options.Add(_emitIr);
+            rootCommand.Options.Add(_irOnly);
             rootCommand.SetAction(RunRootCommandAsync);
             return await rootCommand.Parse(args).InvokeAsync();
         }
 
         /// <summary>
-        /// Compiles a source file to a native object for the host platform.
+        /// Compiles a source file to verified LLVM IR or a host-native object.
         /// </summary>
         /// <param name="parseResult">The parsed command line.</param>
         /// <param name="cancellationToken">The token for cancelling the command.</param>
@@ -52,8 +57,9 @@ namespace Catalyst.CCSC {
             string? source = parseResult.GetValue(_source);
             string? ir = parseResult.GetValue(_emitIr);
             string? output = parseResult.GetValue(_output);
+            bool irOnly = parseResult.GetValue(_irOnly);
             TextWriter diagnostics = parseResult.InvocationConfiguration.Error;
-            if (source == null && output == null && ir == null) {
+            if (source == null && output == null && ir == null && !irOnly) {
                 await parseResult.InvocationConfiguration.Output.WriteLineAsync(parseResult.CommandResult.Command.Description.AsMemory(), cancellationToken);
                 return 0;
             }
@@ -62,7 +68,15 @@ namespace Catalyst.CCSC {
                     throw new CompilationError("error CCSC0002: Expected a C# source file.");
                 }
                 source = Path.GetFullPath(source);
-                output = Path.GetFullPath(output ?? Path.ChangeExtension(source, OperatingSystem.IsWindows() ? ".obj" : ".o"));
+                if (irOnly) {
+                    if (ir != null && output != null) {
+                        throw new CompilationError("error CCSC0002: Use only one IR output path with --ir-only.");
+                    }
+                    ir ??= output ?? Path.ChangeExtension(source, ".ll");
+                    output = null;
+                } else {
+                    output = Path.GetFullPath(output ?? Path.ChangeExtension(source, OperatingSystem.IsWindows() ? ".obj" : ".o"));
+                }
                 if (ir != null) {
                     ir = Path.GetFullPath(ir);
                 }
@@ -75,7 +89,19 @@ namespace Catalyst.CCSC {
                 if (methods == null) {
                     return 1;
                 }
-                ObjectEmitter.Emit(methods, source, output, ir, cancellationToken);
+                using IrModule compiled = IrModule.Generate(source, methods, cancellationToken);
+                // Capture the portable module before object emission supplies a target data layout.
+                string? irText = ir == null ? null : compiled.Module.PrintToString();
+                if (output != null) {
+                    WriteOutput(output, temp => {
+                        ObjectEmitter.Emit(compiled.Module, temp);
+                        if (ir != null) {
+                            WriteOutput(ir, path => File.WriteAllText(path, irText));
+                        }
+                    });
+                } else {
+                    WriteOutput(ir!, path => File.WriteAllText(path, irText));
+                }
                 return 0;
             } catch (CompilationError error) {
                 await diagnostics.WriteLineAsync(error.Message, cancellationToken);
@@ -84,6 +110,16 @@ namespace Catalyst.CCSC {
                 await diagnostics.WriteLineAsync($"error CCSC0001: {error.Message}", cancellationToken);
             }
             return 1;
+        }
+
+        private static void WriteOutput(string path, Action<string> write) {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                write(temp);
+                File.Move(temp, path, true);
+            } finally {
+                File.Delete(temp);
+            }
         }
 
     }

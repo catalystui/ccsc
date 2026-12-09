@@ -20,7 +20,7 @@ namespace Catalyst.CCSC.Frontend {
 
     }
 
-    internal sealed record SourceMethod(IMethodSymbol Symbol, IOperation? ReturnValue);
+    internal sealed record SourceMethod(IMethodSymbol Symbol, IBlockOperation Body);
 
     internal static class SourceCompiler {
 
@@ -91,28 +91,11 @@ namespace Catalyst.CCSC.Frontend {
                 || method.ParameterList.Parameters.Any(p => p.Modifiers.Count != 0 || p.AttributeLists.Count != 0 || p.Default != null)) {
                 throw CompilationError.At(method, "Expected a non-generic static method with ordinary by-value parameters.");
             }
-            ExpressionSyntax? expression = method.ExpressionBody?.Expression;
-            if (expression == null) {
-                if (method.Body == null) {
-                    throw CompilationError.At(method, "Expected a method body.");
-                }
-                if (method.Body.Statements is [ReturnStatementSyntax ret]) {
-                    expression = ret.Expression;
-                } else if (method.Body.Statements.Count != 0) {
-                    throw CompilationError.At(method.Body, "Only a single return statement or an empty void body is supported.");
-                }
+            if (model.GetOperation(method, token) is not IMethodBodyOperation body ||
+                (body.BlockBody ?? body.ExpressionBody) is not IBlockOperation block) {
+                throw CompilationError.At(method, "Expected a method body.");
             }
-            // The bound return includes the implicit conversion to the declared result type.
-            IOperation? value = null;
-            if (expression != null) {
-                IMethodBodyOperation body = (IMethodBodyOperation) model.GetOperation(method, token)!;
-                IBlockOperation block = (body.BlockBody ?? body.ExpressionBody)!;
-                value = block.Operations.OfType<IReturnOperation>().FirstOrDefault()?.ReturnedValue;
-                if (value == null) {
-                    throw CompilationError.At(expression, "Unsupported return expression.");
-                }
-            }
-            return new(symbol, value);
+            return new(symbol, block);
         }
 
     }

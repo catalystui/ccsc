@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 
 using Catalyst.CCSC.Frontend;
@@ -15,6 +16,7 @@ namespace Catalyst.CCSC.Backend {
     internal sealed class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
 
         private LLVMValueRef function;
+        private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
 
         internal void Emit(SourceMethod method) {
             IMethodSymbol symbol = method.Symbol;
@@ -23,15 +25,77 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef[] parameters = symbol.Parameters.Select(p => TypeOf(p.Type, p.DeclaringSyntaxReferences[0].GetSyntax())).ToArray();
             function = module.AddFunction(symbol.Name, LLVMTypeRef.CreateFunction(result, parameters));
             ExtendAbi(symbol.ReturnType.SpecialType, 0);
+            builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
+            slots.Clear();
             foreach (IParameterSymbol parameter in symbol.Parameters) {
                 ExtendAbi(parameter.Type.SpecialType, parameter.Ordinal + 1);
+                LLVMValueRef slot = builder.BuildAlloca(parameters[parameter.Ordinal], parameter.Name);
+                slots.Add(parameter, slot);
+                builder.BuildStore(function.GetParam((uint) parameter.Ordinal), slot);
             }
-            builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
-            if (method.ReturnValue == null) {
-                builder.BuildRetVoid();
-            } else {
-                builder.BuildRet(Expression(method.ReturnValue));
+            Statement(method.Body);
+            if (builder.InsertBlock.Terminator.Handle == 0) {
+                if (symbol.ReturnsVoid) {
+                    builder.BuildRetVoid();
+                } else {
+                    // Roslyn has checked all reachable exits. Only dead code can fall through here.
+                    builder.BuildUnreachable();
+                }
             }
+        }
+
+        private void Statement(IOperation statement) {
+            switch (statement) {
+                case IBlockOperation block:
+                    foreach (IOperation child in block.Operations) {
+                        if (builder.InsertBlock.Terminator.Handle != 0) {
+                            // Still diagnose unsupported operations in unreachable source.
+                            builder.PositionAtEnd(context.AppendBasicBlock(function, "unreachable"));
+                        }
+                        Statement(child);
+                    }
+                    foreach (ILocalSymbol local in block.Locals) {
+                        slots.Remove(local);
+                    }
+                    break;
+                case IVariableDeclarationGroupOperation group:
+                    foreach (IVariableDeclarationOperation declaration in group.Declarations) {
+                        foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
+                            ILocalSymbol local = variable.Symbol;
+                            if (local.RefKind != RefKind.None) {
+                                throw CompilationError.At(variable.Syntax, "Reference locals are unsupported.");
+                            }
+                            LLVMValueRef slot = builder.BuildAlloca(TypeOf(local.Type, variable.Syntax), local.Name);
+                            slots.Add(local, slot);
+                            if (variable.GetVariableInitializer() is { } initializer) {
+                                builder.BuildStore(Expression(initializer.Value), slot);
+                            }
+                        }
+                    }
+                    break;
+                case IExpressionStatementOperation expression:
+                    Expression(expression.Operation);
+                    break;
+                case IReturnOperation ret:
+                    if (ret.ReturnedValue == null) {
+                        builder.BuildRetVoid();
+                    } else {
+                        builder.BuildRet(Expression(ret.ReturnedValue));
+                    }
+                    break;
+                case IEmptyOperation:
+                    break;
+                default:
+                    throw CompilationError.At(statement.Syntax, $"Unsupported statement '{statement.Kind}'.");
+            }
+        }
+
+        private LLVMValueRef Slot(IOperation reference) {
+            return reference switch {
+                ILocalReferenceOperation local => slots[local.Local],
+                IParameterReferenceOperation parameter => slots[parameter.Parameter],
+                _ => throw CompilationError.At(reference.Syntax, "Expected a local variable or a by-value parameter.")
+            };
         }
 
         // Narrow integers use extension attributes at the C ABI boundary.
@@ -82,8 +146,13 @@ namespace Catalyst.CCSC.Backend {
                     }
                     ulong bits = Signed(kind) ? unchecked((ulong) Convert.ToInt64(value)) : Convert.ToUInt64(value);
                     return LLVMValueRef.CreateConstInt(type, bits);
-                case IParameterReferenceOperation parameter:
-                    return function.GetParam((uint) parameter.Parameter.Ordinal);
+                case IParameterReferenceOperation or ILocalReferenceOperation:
+                    return builder.BuildLoad2(type, Slot(op));
+                case ISimpleAssignmentOperation assignment when !assignment.IsRef:
+                    LLVMValueRef target = Slot(assignment.Target);
+                    LLVMValueRef assigned = Expression(assignment.Value);
+                    builder.BuildStore(assigned, target);
+                    return assigned;
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
