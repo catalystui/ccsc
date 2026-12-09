@@ -5,6 +5,8 @@
     <PropertyGroup>
         <!-- Build Properties -->
         <TargetFramework>net11.0</TargetFramework>
+        <UseArtifactsOutput>true</UseArtifactsOutput>
+        <ArtifactsPath>$(MSBuildThisFileDirectory)../artifacts</ArtifactsPath>
         <LangVersion>latest</LangVersion>
 
         <!-- Editor Properties -->
