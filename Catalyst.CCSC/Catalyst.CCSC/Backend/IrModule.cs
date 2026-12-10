@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 using Catalyst.CCSC.Frontend;
 
 using LLVMSharp.Interop;
+
+using Microsoft.CodeAnalysis;
 
 namespace Catalyst.CCSC.Backend {
     
@@ -49,9 +52,27 @@ namespace Catalyst.CCSC.Backend {
             try {
                 using LLVMBuilderRef builder = ir.context.CreateBuilder();
                 MethodEmitter emitter = new(ir.context, ir.Module, builder);
+                var byName = methods.ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
+                HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
                     token.ThrowIfCancellationRequested();
-                    emitter.Emit(method);
+                    IMethodSymbol symbol = method.Symbol;
+                    // Keep the original C ABI for unique public entry points in global public classes.
+                    bool legacy = symbol.DeclaredAccessibility == Accessibility.Public &&
+                        symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
+                        symbol.ContainingType.ContainingType == null && symbol.ContainingNamespace.IsGlobalNamespace &&
+                        byName[symbol.Name].Count() == 1;
+                    string name = method.NativeName ?? (legacy ? symbol.Name : Mangle(symbol));
+                    if (!names.Add(name)) {
+                        throw CompilationError.At(symbol.DeclaringSyntaxReferences[0].GetSyntax(token), $"Duplicate native symbol '{name}'.");
+                    }
+                    emitter.Declare(symbol, name, legacy || method.NativeName != null);
+                }
+                foreach (SourceMethod method in methods) {
+                    token.ThrowIfCancellationRequested();
+                    if (method.Body != null) {
+                        emitter.EmitBody(method.Symbol, method.Body);
+                    }
                 }
                 if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
                     throw new CompilationError($"error CCSC2002: Invalid LLVM IR: {error}");
@@ -63,6 +84,15 @@ namespace Catalyst.CCSC.Backend {
             }
         }
         
+        private static string Mangle(IMethodSymbol method) {
+            // C# identifiers cannot contain dots or dollar signs. MetadataName also distinguishes file-local types.
+            Stack<string> path = new();
+            for (ISymbol? scope = method; scope is IMethodSymbol or INamedTypeSymbol or INamespaceSymbol { IsGlobalNamespace: false }; scope = scope.ContainingSymbol) {
+                path.Push(scope.MetadataName);
+            }
+            return "ccsc." + string.Join(".", path) + "$" + string.Join("$", method.Parameters.Select(p => p.Type.SpecialType));
+        }
+
         public void Dispose() {
             Module.Dispose();
             context.Dispose();

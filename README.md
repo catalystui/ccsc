@@ -1,6 +1,6 @@
 # Catalyst C# Compiler
 
-`ccsc` compiles one C# source file into verified LLVM IR or a native object for the host platform.
+`ccsc` compiles one or more C# source files together into verified LLVM IR or a native object for the host platform.
 Roslyn parses and type-checks the source. LLVMSharp lowers the bound operations
 to LLVM IR. Only object emission initializes the native target and applies its data layout. The generated functions
 use the native C calling convention and require no .NET runtime or garbage collector.
@@ -25,15 +25,50 @@ public static class Arithmetic {
 | `ccsc Arithmetic.cs --arch x64` | x86-64 object for the host operating system |
 | `ccsc Arithmetic.cs --ir-only` | `Arithmetic.ll` beside the source, with no object or target-machine initialization |
 | `ccsc Arithmetic.cs --emit-ir Arithmetic.ll` | Host object and the same target-independent IR |
+| `ccsc Procedures.cs Numbers.cs --ir-only -o procedures.ll` | One module containing methods from both files |
 
-Use `-o <path>` to change the primary output path in either mode.
+Use `-o <path>` to change the primary output path in either mode. The first
+input supplies the default output name. Methods can call across files in any input order.
 The default architecture is `host`. Architecture selection affects only object
 emission. Both IR output modes remain target-independent.
 IR-only compilation uses the LLVM library but requires no host code generator or linker.
 A C caller can declare
 `extern int32_t DifferenceOfSquares(int32_t, int32_t);` using `<stdint.h>`
-and link this object with the host C compiler. Each method exports its C#
-name. Names must be unique across the source file, including across classes.
+and link this object with the host C compiler.
+
+## Calling procedures and functions
+
+Roslyn resolves static calls across the whole compilation, including overloads,
+namespace aliases, qualified names, and accessibility. A method can call itself
+or a method declared later. Arguments are evaluated once, from left to right
+as written, including named arguments supplied out of parameter order.
+
+Use the compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes
+to specify the C linker names at a native boundary. For example:
+
+```csharp
+namespace Example;
+
+internal static class Bridge {
+    [CCSC.NativeImport("record_value")]
+    private static extern void Record(int value);
+
+    [CCSC.NativeExport("record_square")]
+    internal static void Square(int x) => Record(x * x);
+}
+```
+
+A C caller can declare `void record_square(int32_t x)` and supply a definition
+of `void record_value(int32_t value)` at link time. Imports have no C# body.
+Exports have an ordinary body and remain subject to C# access checks when
+called from C#. The attributes add no runtime dependency or marshaling.
+Use a unique ASCII C identifier for each native name.
+
+Other functions have LLVM internal linkage and deterministic names derived
+from their namespace, containing types, method name and ordered parameter types.
+For compatibility, a public method on a public top-level class in the global
+namespace still exports its C# name when that method name is unique in the
+compilation. Use an explicit export to keep a stable C name when adding overloads.
 
 ## Initial language subset
 
@@ -64,8 +99,8 @@ name. Names must be unique across the source file, including across classes.
   division or remainder by zero, and signed minimum divided or reduced modulo
   minus one, trap. Managed exceptions and checked arithmetic are unsupported.
 - Unsafe compilation is enabled by default. Pointer operations, allocation,
-  fields, method calls, and managed types are outside
-  this first subset.
+  fields, instance calls, generics, optional or by-reference parameters, and managed types
+  are outside this subset.
 
 Errors go to standard error and return a nonzero exit code. Roslyn diagnostics
 retain their `CS` codes. Subset diagnostics use `CCSC1001` and identify the

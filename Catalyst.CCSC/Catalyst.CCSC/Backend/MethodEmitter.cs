@@ -18,30 +18,39 @@ namespace Catalyst.CCSC.Backend {
         private LLVMValueRef function;
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
         
-        internal void Emit(SourceMethod method) {
-            IMethodSymbol symbol = method.Symbol;
+        private readonly Dictionary<IMethodSymbol, LLVMValueRef> functions = new(SymbolEqualityComparer.Default);
+
+        internal void Declare(IMethodSymbol symbol, string name, bool externalLinkage) {
             SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
             LLVMTypeRef result = TypeOf(symbol.ReturnType, declaration);
             LLVMTypeRef[] parameters = symbol.Parameters.Select(p => TypeOf(p.Type, p.DeclaringSyntaxReferences[0].GetSyntax())).ToArray();
-            function = module.AddFunction(symbol.Name, LLVMTypeRef.CreateFunction(result, parameters));
-            ExtendAbi(symbol.ReturnType.SpecialType, 0);
+            LLVMValueRef declared = module.AddFunction(name, LLVMTypeRef.CreateFunction(result, parameters));
+            functions.Add(symbol, declared);
+            if (!externalLinkage) {
+                declared.Linkage = LLVMLinkage.LLVMInternalLinkage;
+            }
+            ApplyAbi(declared, symbol, false);
+        }
+
+        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body) {
+            function = functions[symbol];
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
             foreach (IParameterSymbol parameter in symbol.Parameters) {
-                ExtendAbi(parameter.Type.SpecialType, parameter.Ordinal + 1);
-                LLVMValueRef slot = builder.BuildAlloca(parameters[parameter.Ordinal], parameter.Name);
+                LLVMValueRef argument = function.GetParam((uint) parameter.Ordinal);
+                LLVMValueRef slot = builder.BuildAlloca(argument.TypeOf, parameter.Name);
                 slots.Add(parameter, slot);
-                builder.BuildStore(function.GetParam((uint) parameter.Ordinal), slot);
+                builder.BuildStore(argument, slot);
             }
             // Storage belongs to the invocation. Initializers still execute at the declaration.
-            foreach (IVariableDeclaratorOperation variable in method.Body.Descendants().OfType<IVariableDeclaratorOperation>()) {
+            foreach (IVariableDeclaratorOperation variable in body.Descendants().OfType<IVariableDeclaratorOperation>()) {
                 ILocalSymbol local = variable.Symbol;
                 if (local.RefKind != RefKind.None) {
                     throw CompilationError.At(variable.Syntax, "Reference locals are unsupported.");
                 }
                 slots.Add(local, builder.BuildAlloca(TypeOf(local.Type, variable.Syntax), local.Name));
             }
-            Statement(method.Body);
+            Statement(body);
             if (builder.InsertBlock.Terminator.Handle == 0) {
                 if (symbol.ReturnsVoid) {
                     builder.BuildRetVoid();
@@ -116,14 +125,26 @@ namespace Catalyst.CCSC.Backend {
         }
         
         // Narrow integers use extension attributes at the C ABI boundary.
-        private void ExtendAbi(SpecialType type, int index) {
+        private void ApplyAbi(LLVMValueRef value, IMethodSymbol symbol, bool callSite) {
+            ExtendAbi(value, symbol.ReturnType.SpecialType, 0, callSite);
+            foreach (IParameterSymbol parameter in symbol.Parameters) {
+                ExtendAbi(value, parameter.Type.SpecialType, parameter.Ordinal + 1, callSite);
+            }
+        }
+
+        private void ExtendAbi(LLVMValueRef value, SpecialType type, int index, bool callSite) {
             string? attribute = type switch {
                 System_SByte or System_Int16 => "signext",
                 System_Boolean or System_Byte or System_Char or System_UInt16 => "zeroext",
                 _ => null
             };
             if (attribute != null) {
-                function.AddAttributeAtIndex((LLVMAttributeIndex) index, context.CreateEnumAttribute(attribute, 0));
+                LLVMAttributeRef extension = context.CreateEnumAttribute(attribute, 0);
+                if (callSite) {
+                    value.AddCallSiteAttribute((LLVMAttributeIndex) index, extension);
+                } else {
+                    value.AddAttributeAtIndex((LLVMAttributeIndex) index, extension);
+                }
             }
         }
         
@@ -156,6 +177,19 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef type = TypeOf(op.Type, op.Syntax);
             SpecialType kind = op.Type.SpecialType;
             switch (op) {
+                case IInvocationOperation invocation:
+                    IMethodSymbol callee = invocation.TargetMethod;
+                    if (!functions.TryGetValue(callee, out LLVMValueRef targetFunction)) {
+                        throw CompilationError.At(op.Syntax, $"Call to '{callee}' requires a supported static definition or native import.");
+                    }
+                    LLVMValueRef[] arguments = new LLVMValueRef[callee.Parameters.Length];
+                    // Roslyn provides arguments in evaluation order, including named arguments.
+                    foreach (IArgumentOperation argument in invocation.Arguments) {
+                        arguments[argument.Parameter!.Ordinal] = Expression(argument.Value);
+                    }
+                    LLVMValueRef call = builder.BuildCall2(targetFunction.GlobalValueType, targetFunction, arguments);
+                    ApplyAbi(call, callee, true);
+                    return call;
                 case ILiteralOperation or IDefaultValueOperation:
                     object? value = op.ConstantValue.Value;
                     if (Floating(kind)) {

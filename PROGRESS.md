@@ -6,10 +6,10 @@
 
 ### Compiler and output
 
-- [x] ~~Parse and type-check a single C# source file with Roslyn.~~
+- [x] Parse and type-check multiple C# source files in one Roslyn compilation.
 - [x] ~~Generate and verify target-independent LLVM IR. Emit it alone with `--ir-only` or beside an object with `--emit-ir`.~~
 - [x] ~~Emit a host-native object file (`.o` or `.obj`) and select its path with `-o`.~~
-- [x] ~~Export static methods under their C# names. Exported names must be unique within the source file.~~
+- [x] Declare functions before emitting bodies. Mangle internal symbols and support named C imports and exports.
 - [x] ~~Report C# errors, unsupported syntax or types, and code generation failures through the CLI.~~
 
 ### C# language
@@ -33,10 +33,22 @@ The smallest example is [Main0.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Ma
 
 [PrimitiveControlFlow.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs) demonstrates the operators and loops. Its [tests](Catalyst.CCSC/Catalyst.CCSC.Tests/PrimitiveControlFlowTests.cs) check native results, diagnostics, loop allocation placement, and identical IR from both output modes.
 
+## Milestone 5 — Procedures and functions
+
+Static calls support forward references, direct and mutual recursion, overloads,
+and namespace-qualified lookup. Roslyn enforces accessibility across files and
+provides argument conversions. Calls preserve source evaluation order and the
+existing primitive C ABI.
+
+[Procedures.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Procedures.cs) and
+[Numbers.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Numbers.cs) form one
+compilation. The [procedure tests](Catalyst.CCSC/Catalyst.CCSC.Tests/ProcedureTests.cs)
+link it with a C caller, parse and verify the emitted IR in a fresh LLVM context,
+and check diagnostics for inaccessible, ambiguous, unsupported, and invalid calls or declarations.
+
 ## Planned features
 
 These are proposed milestones for expanding the unmanaged subset. Each can have a small example under [Programs/](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/) as support lands.
 
-- [ ] Call other static methods and pass primitive arguments.
 - [ ] Take addresses and dereference pointers inside unsafe code.
 - [ ] Write a greeting to standard output from a standalone `HelloWorld.cs` example.

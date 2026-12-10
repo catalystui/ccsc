@@ -15,8 +15,8 @@ namespace Catalyst.CCSC {
     /// </summary>
     public static class Program {
 
-        private static readonly Argument<string?> _source = new("source") {
-            Description = "C# source file to compile.", Arity = ArgumentArity.ZeroOrOne
+        private static readonly Argument<string[]> _source = new("source") {
+            Description = "C# source files to compile together.", Arity = ArgumentArity.ZeroOrMore
         };
 
         private static readonly Option<string?> _output = new("--output", "-o") {
@@ -58,24 +58,25 @@ namespace Catalyst.CCSC {
         /// <param name="cancellationToken">The token for cancelling the command.</param>
         /// <returns>The command exit code.</returns>
         private static async Task<int> RunRootCommandAsync(ParseResult parseResult, CancellationToken cancellationToken) {
-            string? source = parseResult.GetValue(_source);
+            string[] sources = parseResult.GetValue(_source) ?? [ ];
             string? ir = parseResult.GetValue(_emitIr);
             string? output = parseResult.GetValue(_output);
             string? arch = parseResult.GetValue(_arch);
             bool irOnly = parseResult.GetValue(_irOnly);
             TextWriter diagnostics = parseResult.InvocationConfiguration.Error;
-            if (source == null && output == null && ir == null && arch == null && !irOnly) {
+            if (sources.Length == 0 && output == null && ir == null && arch == null && !irOnly) {
                 await parseResult.InvocationConfiguration.Output.WriteLineAsync(parseResult.CommandResult.Command.Description.AsMemory(), cancellationToken);
                 return 0;
             }
             try {
-                if (source == null) {
+                if (sources.Length == 0) {
                     throw new CompilationError("error CCSC0002: Expected a C# source file.");
                 }
                 if (arch is not (null or "host" or "x64")) {
                     throw new CompilationError($"error CCSC0002: Unknown architecture '{arch}'. Expected host or x64.");
                 }
-                source = Path.GetFullPath(source);
+                sources = Array.ConvertAll(sources, Path.GetFullPath);
+                string source = sources[0];
                 if (irOnly) {
                     if (ir != null && output != null) {
                         throw new CompilationError("error CCSC0002: Use only one IR output path with --ir-only.");
@@ -89,11 +90,20 @@ namespace Catalyst.CCSC {
                     ir = Path.GetFullPath(ir);
                 }
                 StringComparer paths = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
-                if (paths.Equals(output, source) || paths.Equals(ir, source) || paths.Equals(ir, output)) {
+                HashSet<string> inputs = new(paths);
+                foreach (string input in sources) {
+                    if (!inputs.Add(input)) {
+                        throw new CompilationError($"error CCSC0002: Duplicate input file '{input}'.");
+                    }
+                }
+                if ((output != null && inputs.Contains(output)) || (ir != null && inputs.Contains(ir)) || paths.Equals(ir, output)) {
                     throw new CompilationError("error CCSC0002: Source, object and IR paths must be distinct.");
                 }
-                string text = await File.ReadAllTextAsync(source, cancellationToken);
-                List<SourceMethod>? methods = SourceCompiler.Bind(source, text, diagnostics, cancellationToken);
+                List<(string Path, string Text)> files = [ ];
+                foreach (string input in sources) {
+                    files.Add((input, await File.ReadAllTextAsync(input, cancellationToken)));
+                }
+                List<SourceMethod>? methods = SourceCompiler.Bind(files, diagnostics, cancellationToken);
                 if (methods == null) {
                     return 1;
                 }
