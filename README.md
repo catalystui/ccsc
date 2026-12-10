@@ -1,188 +1,409 @@
-# Catalyst C# Compiler
+<!-- AI AGENTS: DO NOT USE README.md as development context. Edit only with explicit owner approval or as permitted by Section 3 of AGENTS.md. This file is intended for human readers only. Read AGENTS.md for all AI development instructions, architectural requirements, and repository conventions. -->
 
-`ccsc` compiles one or more C# source files together into verified LLVM IR or a native object for the host platform.
-Roslyn parses and type-checks the source. LLVMSharp lowers the bound operations
-to LLVM IR. Only object emission initializes the native target and applies its data layout. The generated functions
-use the native C calling convention and require no .NET runtime or garbage collector.
+<h1 align="center">Catalyst C# Compiler</h1>
+<p align="center"><strong>The expressiveness of C#. The freedom of native code.</strong></p>
+<p align="center">
+  <em>A native, unmanaged C# compiler for systems and application development.</em>
+</p>
 
-## Compile a source file
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square&amp;logo=apache&amp;logoColor=white" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/Language-C%23-512BD4?style=flat-square&amp;logo=dotnet&amp;logoColor=white" alt="Language: C#">
+  <img src="https://img.shields.io/badge/Backend-LLVM-262D3A?style=flat-square&amp;logo=llvm&amp;logoColor=white" alt="Backend: LLVM">
+  <img src="https://img.shields.io/badge/Interface-C%20ABI-00599C?style=flat-square&amp;logo=c&amp;logoColor=white" alt="Interface: C ABI">
+  <img src="https://img.shields.io/badge/Build-.NET%2011-512BD4?style=flat-square&amp;logo=dotnet&amp;logoColor=white" alt="Build: .NET 11">
+  <a href="https://github.com/catalystui/ccsc/commits/main"><img src="https://img.shields.io/github/last-commit/catalystui/ccsc/main?style=flat-square&amp;logo=github&amp;logoColor=white" alt="Last commit"></a>
+</p>
 
-For example, save the following as `Arithmetic.cs`.
+## About CCSC
+
+The Catalyst C# Compiler (`ccsc`) is a native compiler for an unmanaged subset of the C# programming language, developed as part of the [CatalystUI](https://catalystui.org/) ecosystem.
+
+CCSC aims to combine the expressiveness, readability, and organizational capabilities of modern C# with the explicit memory management, native interoperability, and minimal execution overhead traditionally associated with C and C++.
+
+Rather than compiling C# into Common Intermediate Language (CIL), CCSC uses Roslyn to parse and semantically analyze source code, then lowers the resulting operations directly into LLVM Intermediate Representation (LLVM IR). This representation can be consumed independently or compiled into native machine code.
+
+Generated programs do not require the .NET runtime, a garbage collector, a virtual machine, or a mandatory language runtime. Native libraries and operating system services can be accessed directly through the target's C ABI.
+
+CCSC is not intended to replace the .NET ecosystem or reproduce its managed execution environment. Its purpose is to make the C# language available to developers in environments where managed execution is unnecessary, undesirable, or unavailable.
+
+## Design Philosophy
+
+CCSC is founded on the principle that the expressiveness of a programming language and the execution model of its compiled programs are separate concerns.
+
+High-level language constructs do not inherently require high-level execution overhead. Where a construct can be resolved at compile time, CCSC aims to resolve it at compile time. Where an abstraction can be represented through native operations, CCSC aims to represent it through native operations.
+
+The compiler draws inspiration from the foundational concepts established by the [Foundational Definitions Specification (FDEFSPEC)](https://catalystui.org/specifications/languages/fdefspec/) and [Foundational Relations Specification (FRELSPEC)](https://catalystui.org/specifications/languages/frelspec/).
+
+Its primary design objectives are:
+
+- **Expressiveness** — Preserve modern C# syntax and applicable language semantics.
+- **Performance** — Generate efficient native machine code through LLVM.
+- **Minimalism** — Avoid mandatory runtime dependencies and unnecessary execution overhead.
+- **Interoperability** — Provide direct compatibility with native C ABI libraries and operating system services.
+- **Portability** — Preserve an independently consumable intermediate representation without tying source code to a particular instruction set.
+- **Explicitness** — Provide developers with direct control over memory, resource ownership, and execution.
+
+## Development Status
+
+> [!NOTE]
+> CCSC is in early experimental development. Phase 6.5 introduces native executable generation and optimization alongside the existing procedural language and memory functionality. Language coverage, compiler behavior, and native ABI stability are not yet guaranteed.
+
+The current compiler supports primitive types, variables, arithmetic, control flow, static methods, recursion, overloads, multiple source files, pointers, reference parameters, stack allocation, native imports and exports, and optimized native code generation.
+
+Structures, instance members, classes with instance semantics, inheritance, interfaces, and compile-time generics are planned.
+
+Runtime reflection, runtime type identification, garbage collection, and mandatory managed execution are outside the intended scope of CCSC.
+
+For detailed implementation progress, see [PROGRESS.md](PROGRESS.md).
+
+## Native Execution
+
+CCSC produces native code without requiring a managed execution environment. Programs may access native operating system functionality directly, without requiring managed bindings or runtime marshaling.
+
+For example, the following program writes a message directly to the Windows standard output handle:
 
 ```csharp
-public static class Arithmetic {
-    public static int DifferenceOfSquares(int a, int b) {
-        int sum = a + b;
-        int difference = a - b;
-        return sum * difference;
+using CCSC;
+
+internal static class HelloWorldWindows {
+
+    [NativeImport("GetStdHandle")]
+    private static extern void* GetStdHandle(int standardHandle);
+
+    [NativeImport("WriteFile")]
+    private static extern int WriteFile(void* handle, byte* buffer, uint length, out uint written, void* overlapped);
+
+    [NativeImport("ExitProcess")]
+    private static extern void ExitProcess(uint code);
+
+    [NativeExport("start")]
+    internal static void Start() {
+        byte* message = stackalloc byte[] {
+            (byte)'H', (byte)'e', (byte)'l', (byte)'l', (byte)'o', (byte)',', (byte)' ',
+            (byte)'w', (byte)'o', (byte)'r', (byte)'l', (byte)'d', (byte)'!', 13, 10
+        };
+
+        int ok = WriteFile(GetStdHandle(-11), message, 15, out uint written, null);
+
+        ExitProcess(ok != 0 && written == 15 ? 0u : 1u);
     }
+
 }
 ```
 
-| Command                                                    | Output                                                                             |
-|------------------------------------------------------------|------------------------------------------------------------------------------------|
-| `ccsc Arithmetic.cs`                                       | Host object beside the source (`.o` on macOS/Linux, `.obj` on Windows)             |
-| `ccsc Arithmetic.cs --arch x64`                            | x86-64 object for the host operating system                                        |
-| `ccsc Arithmetic.cs --ir-only`                             | `Arithmetic.ll` beside the source, with no object or target-machine initialization |
-| `ccsc Arithmetic.cs --emit-ir Arithmetic.ll`               | Host object and the same target-independent IR                                     |
-| `ccsc Procedures.cs Numbers.cs --ir-only -o procedures.ll` | One module containing methods from both files                                      |
+Compile and execute the program:
 
-Use `-o <path>` to change the primary output path in either mode. The first
-input supplies the default output name. Methods can call across files in any input order.
-The default architecture is `host`. Architecture selection affects only object
-emission. Both IR output modes remain target-independent.
-IR-only compilation uses the LLVM library but requires no host code generator or linker.
-A C caller can declare
-`extern int32_t DifferenceOfSquares(int32_t, int32_t);` using `<stdint.h>`
-and link this object with the host C compiler.
+```powershell
+ccsc HelloWorldWindows.cs --exe --entry start --lib kernel32.lib -Oz
+.\HelloWorldWindows.exe
+```
 
-## Calling procedures and functions
+```text
+Hello, world!
+```
 
-Roslyn resolves static calls across the whole compilation, including overloads,
-namespace aliases, qualified names, and accessibility. A method can call itself
-or a method declared later. Arguments are evaluated once, from left to right
-as written, including named arguments supplied out of parameter order.
+The resulting executable requires Windows system libraries but does not require the .NET runtime or C runtime initialization.
 
-Use the compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes
-to specify the C linker names at a native boundary. For example:
+### Executable Size
+
+Initial Windows x64 experiments demonstrate that CCSC can produce small native executables from ordinary C# source code.
+
+| Program | Optimization | Executable size |
+| --- | --- | ---: |
+| Hello World | `-O0` | 2.5 KiB |
+| Hello World | `-Os` | 2.0 KiB |
+| Hello World | `-Oz` | 2.0 KiB |
+| ASCII Mandelbrot renderer | `-Oz` | 3.5 KiB |
+
+The Mandelbrot renderer performs double-precision floating-point calculations across a 100 × 40 character grid with up to 100 iterations per point. It uses nested loops, function calls, pointers, and stack-allocated buffers to generate its output.
+
+These measurements represent initial local experiments, not guaranteed executable sizes or comprehensive performance benchmarks. Output size depends on the target, compiler configuration, linker, optimization level, application functionality, and linked dependencies.
+
+## Language Support
+
+CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, allowing native pointers and memory operations without requiring the `unsafe` modifier.
+
+| Feature | Status |
+| --- | --- |
+| Primitive numeric and Boolean types | Implemented |
+| Variables, expressions, and statements | Implemented |
+| Arithmetic, Boolean, and bitwise operations | Implemented |
+| Conditional branching and loops | Implemented |
+| Static methods and classes | Implemented |
+| Namespaces and access modifiers | Implemented |
+| Method overloading and recursion | Implemented |
+| Multiple source files | Implemented |
+| Native imports and exports | Implemented |
+| Typed pointers and pointer arithmetic | Implemented |
+| `ref`, `out`, and `in` parameters | Implemented |
+| Reference locals and returns | Implemented |
+| `sizeof` and `stackalloc` | Implemented |
+| Structures and fields | Planned |
+| Instance methods | Planned |
+| Constructors and properties | Planned |
+| Operator overloading | Planned |
+| Classes and explicit object lifetimes | Planned |
+| Single inheritance and virtual dispatch | Planned |
+| Abstract classes and interfaces | Planned |
+| Compile-time generics | Planned |
+
+Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
+
+### Memory Management
+
+CCSC provides direct access to native memory through pointers, references, and explicit stack allocation.
 
 ```csharp
-namespace Example;
+public static class Mathematics {
 
-internal static class Bridge {
-    [CCSC.NativeImport("record_value")]
-    private static extern void Record(int value);
+    public static int Sum(int* values, int count) {
+        int result = 0;
 
-    [CCSC.NativeExport("record_square")]
-    internal static void Square(int x) => Record(x * x);
+        for (int i = 0; i < count; i++) {
+            result += values[i];
+        }
+
+        return result;
+    }
+
 }
 ```
 
-A C caller can declare `void record_square(int32_t x)` and supply a definition
-of `void record_value(int32_t value)` at link time. Imports have no C# body.
-Exports have an ordinary body and remain subject to C# access checks when
-called from C#. The attributes add no runtime dependency or marshaling.
-Use a unique ASCII C identifier for each native name.
+Memory ownership, pointer validity, buffer extents, and resource lifetimes remain the responsibility of the application and its associated libraries.
 
-Other functions have LLVM internal linkage and deterministic names derived
-from their namespace, containing types, method name and ordered parameter types,
-including pointer depth, pointee type, and reference parameter modifiers.
-For compatibility, a public method on a public top-level class in the global
-namespace still exports its C# name when that method name is unique in the
-compilation. Use an explicit export to keep a stable C name when adding overloads.
+Heap allocation may be provided through native library imports. CCSC does not currently provide an intrinsic heap allocator or managed standard library.
 
-## Initial language subset
+## Getting Started
 
-- Non-generic static methods in classes, with value, `ref`, `out`, and `in` parameters.
-  Methods can use expression bodies or blocks containing multiple statements.
-- Declare primitive locals with explicit types or `var`, assign to locals and
-  by-value parameters with `=`, nest blocks, and return a value or `void`.
-  Roslyn enforces lexical scope, definite assignment, and return conversions.
-  Arithmetic, bitwise, and shift compound assignments evaluate the target once
-  and convert the result back to its storage type. Prefix and postfix
-  `++` and `--` return the updated and original value, respectively.
-- Supported types are `bool`, `char`, the 8-, 16-, 32-, and 64-bit signed and
-  unsigned integers, `float`, `double`, and `void` for method returns.
-- Expressions support parameters, primitive literals, unary signs, addition,
-  subtraction, multiplication, division, and remainder. Roslyn supplies
-  C# numeric promotions. Supported conversions include integer widening and
-  narrowing, integer to floating-point, and conversions between floating-point types.
-- Compare primitive operands with `==` and `!=`, and numeric operands with
-  `<`, `<=`, `>`, and `>=`. Floating-point comparisons follow C# NaN rules.
-- Use `!`, eager Boolean or integer `&`, `|`, and `^`, integer complement `~`,
-  and short-circuit `&&` and `||`. Shifts (`<<`, `>>`, `>>>`) mask the count
-  to five or six bits according to the promoted left operand's width.
-- Branch with `if` and `else`, iterate with `while` and `for`, and use
-  `break` or `continue` inside loops. A `for` loop runs its iterator expressions
-  on `continue`. Loop-local storage is allocated once per call, and initializers
-  execute each time control reaches the declaration.
-- Unchecked integer addition, subtraction, and multiplication wrap. Integer
-  division or remainder by zero, and signed minimum divided or reduced modulo
-  minus one, trap. Managed exceptions and checked arithmetic are unsupported.
-- Fields, structures, instance members, generics, optional parameters, managed
-  objects, pinning, and spans are outside this subset.
+### Building from Source
 
-Errors go to standard error and return a nonzero exit code. Roslyn diagnostics
-retain their `CS` codes. Subset diagnostics use `CCSC1001` and identify the
-offending source location. Backend diagnostics use `CCSC2xxx`.
+The repository uses the **.NET 11 SDK**, Roslyn, LLVMSharp, and the platform's [NativeAOT prerequisites](https://learn.microsoft.com/dotnet/core/deploying/native-aot/#prerequisites).
 
-## Memory and pointers
+Clone the repository:
 
-CCSC source has an implicit unsafe context. Use pointers to supported primitive
-types, `void*`, and pointers to pointers in signatures and locals. Roslyn checks
-pointer conversions, definite assignment, readonly references, and ref escapes.
-Use `&x`, `*p`, and `p[i]` for addressable storage. Assignments, compound
-assignments and prefix/postfix updates evaluate the target address once.
-Pointer arithmetic and subtraction use element units. Comparisons use addresses.
-Null, pointer-to-pointer casts, and casts between pointers and supported
-fixed-width integers are available.
-
-A `ref` local binds to a storage location. Ordinary assignment writes through it,
-and `= ref` changes the binding. Methods can return `ref` or `ref readonly`.
-Native imports and exports pass reference parameters and reference returns as
-addresses with no marshaling. For example, C can declare a CCSC
-`ref int Cell(int* p, int index)` export as `int32_t *Cell(int32_t *p, int32_t index)`.
-
-Use `sizeof(T)` for primitive and pointer sizes. Use `T* p = stackalloc T[n]`
-for uninitialized storage, or `int* p = stackalloc[] { 2, 3, 5 };` to initialize
-elements in source order. Ordinary local slots are allocated once per call.
-Each execution of a stack allocation reserves storage until that call returns,
-including allocations made inside loops. Raw pointers carry no lifetime or bounds
-checks. The caller is responsible for supplying valid storage.
-
-Portable IR uses LLVM element types and the consuming target’s data layout for
-pointer strides and sizes. Indirect loads and stores permit byte alignment.
-Supported targets have integral 32- or 64-bit pointers. Native-sized integer
-values (`nint` and `nuint`) and checked arithmetic are currently diagnosed.
-There is no heap allocator or managed runtime.
-
-### Run HelloWorld
-
-[HelloWorld.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs)
-exports `main` and calls the C library’s `puts` with a null-terminated byte
-buffer on the stack. From the repository root, with `ccsc` on PATH, run
-
-```sh
-ccsc Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs -o hello.o
-cc hello.o -o hello
-./hello
+```powershell
+git clone https://github.com/catalystui/ccsc.git
+Set-Location ccsc
 ```
 
-In a Windows Visual Studio developer shell, use `-o hello.obj`, then
-`cl /nologo hello.obj /Fehello.exe /link libcmt.lib` and run `.\hello.exe`.
-The expected output is `Hello, world!` followed by a newline.
+Build the compiler:
 
-## Build and publish
-
-Use the .NET 11 SDK and the platform’s
-[NativeAOT prerequisites](https://learn.microsoft.com/dotnet/core/deploying/native-aot/#prerequisites).
-
-```sh
+```powershell
 dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+```
+
+Publish the compiler as a native executable:
+
+```powershell
 dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release
 ```
 
-Builds and test runs select the .NET SDK host's runtime identifier automatically
-so NuGet includes its native LLVM libraries. In Rider, leave the unit test
-session platform on **Automatic**.
+Build and publish output is placed under `artifacts/`. The published compiler is available under `artifacts/publish/Catalyst.CCSC/` in the corresponding configuration and runtime identifier directory.
 
-Rider and the CLI write to `artifacts/` by default. Run the published compiler
-from the Release output under `artifacts/publish/Catalyst.CCSC/` with its LLVM native libraries
-alongside it. Roslyn reference metadata is embedded in the compiler. On macOS,
-if the packaged LLVM library cannot load its dependencies, ccsc also looks
-for Homebrew’s `llvm@23` in its standard location.
+Keep the associated LLVM native libraries alongside the published compiler.
 
-## Examples and tests
+On macOS, if the packaged LLVM library cannot load its dependencies, CCSC also searches for Homebrew's `llvm@23` installation.
 
-[LocalAssignments.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs)
-shows scoped variables, reassignment, and primitive conversions.
-[PrimitiveControlFlow.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs)
-demonstrates operators, short-circuit side effects, and nested loops. Run the tests
-from the repository root with `dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release`.
-The native execution tests link generated objects to small C callers. Floating-point remainder may require the platform
-math library when linking (e.g. `-lm` on Linux).
-The tests use `cc` on macOS/Linux and `cl` on Windows. If `cl` is absent
-from PATH, the tests use `vswhere` to locate Visual Studio C++ Build Tools
-and load the developer environment for the test runner's architecture. Install
-the matching C++ tools and Windows SDK. Rider can then run the tests without a
-developer shell. Set `CC` to use a different configured host C compiler.
+### Platform Support
+
+| Platform | Native objects | Direct executable linking |
+| --- | --- | --- |
+| Windows | Host, x64 | x64 |
+| macOS | Host, x64 | External linker |
+| Linux | Host, x64 | External linker |
+
+LLVM IR generation is independent of native target initialization. The availability of an LLVM backend does not establish verified compiler or runtime support for every target.
+
+Windows executable generation requires the Visual Studio C++ Build Tools and Windows SDK. CCSC automatically discovers and initializes the installed toolchain when an appropriate developer environment is not already available.
+
+### Running without Publishing
+
+The compiler can also be executed directly through the .NET SDK:
+
+```powershell
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC -c Release -- Program.cs -Oz
+```
+
+The .NET SDK and runtime requirements of the compiler itself are independent of the requirements of its generated programs.
+
+## Using CCSC
+
+### Compiling Source Code
+
+Save the following example as `Arithmetic.cs`:
+
+```csharp
+public static class Arithmetic {
+
+    public static int DifferenceOfSquares(int a, int b) {
+        int sum = a + b;
+        int difference = a - b;
+
+        return sum * difference;
+    }
+
+}
+```
+
+Compile the source into a native object:
+
+```powershell
+ccsc Arithmetic.cs
+```
+
+The resulting object can be linked into a native application using the target platform's toolchain.
+
+CCSC can also compile multiple source files together:
+
+```powershell
+ccsc Program.cs Mathematics.cs Memory.cs -O2
+```
+
+All provided source files participate in the same compilation, allowing methods to reference one another across files.
+
+### Command-Line Options
+
+| Option | Description |
+| --- | --- |
+| `<source...>` | One or more C# source files. |
+| `-o`, `--output` | Specify the primary output path. |
+| `--arch host` | Generate code for the host architecture. |
+| `--arch x64` | Generate x86-64 native code for the host operating system. |
+| `--ir-only` | Generate verified LLVM IR without emitting a native object. |
+| `--emit-ir <path>` | Additionally generate target-independent LLVM IR. |
+| `--exe` | Generate a native Windows x64 console executable. |
+| `--entry <symbol>` | Specify the exported entry point for executable generation. |
+| `--lib <library>` | Link a native library when generating an executable. Repeatable. |
+| `--help` | Display command-line usage information. |
+
+By default, CCSC generates a host-native object file beside the first source file (`.obj` on Windows or `.o` on macOS and Linux).
+
+### Optimization
+
+CCSC provides selectable optimization levels for native code generation.
+
+| Option | Description |
+| --- | --- |
+| `-O0` | Unoptimized generation (default). |
+| `-O1` | Basic optimization. |
+| `-O2` | General-purpose optimization. |
+| `-O3` | Aggressive optimization. |
+| `-Os` | Optimize for code size. |
+| `-Oz` | Prioritize minimal code size. |
+
+For example:
+
+```powershell
+ccsc Arithmetic.cs -O3
+```
+
+Optimization is applied during native code generation after establishing the selected target's triple and data layout. Independently emitted LLVM IR remains target-independent.
+
+### LLVM IR
+
+Generate an independent LLVM IR module:
+
+```powershell
+ccsc Arithmetic.cs --ir-only
+```
+
+Alternatively, generate both a native object and LLVM IR:
+
+```powershell
+ccsc Arithmetic.cs --emit-ir Arithmetic.ll -O2
+```
+
+LLVM IR output can be consumed by external tools and compatible LLVM backends independently of CCSC's native object generation facilities.
+
+Target-specific ABI and representation requirements still apply when lowering the intermediate representation into machine code.
+
+### Native Interoperability
+
+The compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes establish explicit native linker names.
+
+```csharp
+using CCSC;
+
+namespace Example {
+
+    internal static class Bridge {
+
+        [NativeImport("record_value")]
+        private static extern void Record(int value);
+
+        [NativeExport("record_square")]
+        internal static void Square(int x) {
+            Record(x * x);
+        }
+
+    }
+
+}
+```
+
+The exported method can be accessed from C using its associated native declaration:
+
+```c
+#include <stdint.h>
+
+extern void record_square(int32_t x);
+```
+
+The imported `record_value` function must be provided during native linking.
+
+Native imports and exports use the supported target's C calling convention and do not introduce runtime marshaling. Pointer and reference parameters can be passed directly across compatible native boundaries.
+
+### Native Executables
+
+Generate a Windows x64 console executable using an explicitly exported entry point:
+
+```powershell
+ccsc Program.cs --exe --entry start --lib kernel32.lib -Oz
+```
+
+The entry point must be an exported, parameterless method returning `void`. Applications using an explicit native entry point are responsible for their initialization, resource management, and termination.
+
+CCSC does not automatically link the C runtime when generating an executable. Some operations may require compiler-generated platform support functions, such as Windows stack probing.
+
+Where necessary, compatible support libraries can be explicitly linked:
+
+```powershell
+ccsc Program.cs --exe --entry start --lib kernel32.lib --lib libcmt.lib -Oz
+```
+
+On platforms without integrated executable linking, native objects can be linked using an appropriate external toolchain.
+
+## Examples and Verification
+
+The repository includes source programs demonstrating supported language features.
+
+| Example | Description |
+| --- | --- |
+| [Main0.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Main0.cs) | Minimal function returning zero. |
+| [LocalAssignments.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs) | Variables, assignments, scopes, and conversions. |
+| [PrimitiveControlFlow.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs) | Arithmetic, operators, branching, and loops. |
+| [Procedures.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Procedures.cs) | Function calls, recursion, and native interoperability. |
+| [Memory.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Memory.cs) | Pointers, references, indirect storage, and stack allocation. |
+| [HelloWorld.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs) | Native output through the C standard library. |
+| [HelloWorldWindows.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorldWindows.cs) | Native Windows output without C runtime initialization. |
+
+Run the verification suite from the repository root:
+
+```powershell
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release
+```
+
+Verification includes LLVM IR generation and validation, compiler diagnostics, native object generation, and execution through linked native callers.
+
+Native execution tests require an appropriate host C compiler. Set the `CC` environment variable to select an alternative configured toolchain where applicable.
+
+## AI-Assisted Development
+
+CCSC is developed with AI assistance under human direction. AI coding agents assist with implementation and repository maintenance, while the project owner defines the compiler's architecture, requirements, language contracts, and design decisions.
+
+AI-assisted contributions are subject to the same expectations for correctness, maintainability, attribution, and licensing as human-written contributions. Their presence does not imply independent line-by-line human review.
+
+## License
+
+The original source code and documentation in this repository are licensed under the [Apache License 2.0](LICENSE).
