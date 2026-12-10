@@ -1,4 +1,4 @@
 <Solution>
-  <Project Path="Catalyst.CCSC/Catalyst.CCSC.csproj" />
-  <Project Path="Catalyst.CCSC.Tests/Catalyst.CCSC.Tests.csproj" />
+    <Project Path="Catalyst.CCSC/Catalyst.CCSC.csproj"/>
+    <Project Path="Catalyst.CCSC.Tests/Catalyst.CCSC.Tests.csproj"/>
 </Solution>

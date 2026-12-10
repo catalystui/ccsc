@@ -37,19 +37,19 @@ namespace Catalyst.CCSC.Tests {
                 Assert.AreEqual(0, await Program.Main([ source, "--arch", "x64", "-o", obj ]));
                 byte[] data = await File.ReadAllBytesAsync(obj, TestContext.CancellationToken);
                 if (OperatingSystem.IsWindows()) {
-                    Assert.AreEqual((ushort)0x8664, BinaryPrimitives.ReadUInt16LittleEndian(data)); // COFF AMD64
+                    Assert.AreEqual((ushort) 0x8664, BinaryPrimitives.ReadUInt16LittleEndian(data)); // COFF AMD64
                 } else if (OperatingSystem.IsMacOS()) {
                     Assert.AreEqual(0xfeedfacfu, BinaryPrimitives.ReadUInt32LittleEndian(data)); // Mach-O 64
                     Assert.AreEqual(0x01000007u, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(4))); // CPU_TYPE_X86_64
                 } else {
-                    Assert.AreEqual((byte)2, data[4]); // ELFCLASS64
-                    Assert.AreEqual((ushort)62, BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(18))); // EM_X86_64
+                    Assert.AreEqual((byte) 2, data[4]); // ELFCLASS64
+                    Assert.AreEqual((ushort) 62, BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(18))); // EM_X86_64
                 }
             } finally {
                 output.Delete(true);
             }
         }
-
+        
         public TestContext TestContext { get; set; }
         
     }

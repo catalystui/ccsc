@@ -83,7 +83,7 @@ namespace Catalyst.CCSC.Backend {
             result.AddIncoming([ left, right ], [ start, rhsEnd ], 2);
             return result;
         }
-
+        
         private LLVMValueRef ConditionalValue(IConditionalOperation op) {
             LLVMBasicBlockRef yes = Block("cond.true"), no = Block("cond.false"), end = Block("cond.end");
             builder.BuildCondBr(Expression(op.Condition), yes, no);

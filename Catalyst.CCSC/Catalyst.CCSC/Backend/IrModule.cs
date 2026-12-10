@@ -52,16 +52,16 @@ namespace Catalyst.CCSC.Backend {
             try {
                 using LLVMBuilderRef builder = ir.context.CreateBuilder();
                 MethodEmitter emitter = new(ir.context, ir.Module, builder);
-                var byName = methods.ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
+                ILookup<string, SourceMethod> byName = methods.ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
                 HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
                     token.ThrowIfCancellationRequested();
                     IMethodSymbol symbol = method.Symbol;
                     // Keep the original C ABI for unique public entry points in global public classes.
                     bool legacy = symbol.DeclaredAccessibility == Accessibility.Public &&
-                        symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
-                        symbol.ContainingType.ContainingType == null && symbol.ContainingNamespace.IsGlobalNamespace &&
-                        byName[symbol.Name].Count() == 1;
+                                  symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
+                                  symbol.ContainingType.ContainingType == null && symbol.ContainingNamespace.IsGlobalNamespace &&
+                                  byName[symbol.Name].Count() == 1;
                     string name = method.NativeName ?? (legacy ? symbol.Name : Mangle(symbol));
                     if (!names.Add(name)) {
                         throw CompilationError.At(symbol.DeclaringSyntaxReferences[0].GetSyntax(token), $"Duplicate native symbol '{name}'.");
@@ -92,11 +92,11 @@ namespace Catalyst.CCSC.Backend {
             }
             return "ccsc." + string.Join(".", path) + "$" + string.Join("$", method.Parameters.Select(p => (p.RefKind == RefKind.None ? "" : p.RefKind + "_") + TypeName(p.Type)));
         }
-
-        private static string TypeName(ITypeSymbol type) => type is IPointerTypeSymbol pointer
-            ? "Ptr_" + TypeName(pointer.PointedAtType)
-            : type.SpecialType.ToString();
-
+        
+        private static string TypeName(ITypeSymbol type) {
+            return type is IPointerTypeSymbol pointer ? "Ptr_" + TypeName(pointer.PointedAtType) : type.SpecialType.ToString();
+        }
+        
         public void Dispose() {
             Module.Dispose();
             context.Dispose();

@@ -9,32 +9,32 @@ using Catalyst.CCSC.Backend;
 using Catalyst.CCSC.Frontend;
 
 namespace Catalyst.CCSC {
-
+    
     /// <summary>
     /// The main entry point for the Catalyst C# Compiler (ccsc).
     /// </summary>
     public static class Program {
-
+        
         private static readonly Argument<string[]> _source = new("source") {
             Description = "C# source files to compile together.", Arity = ArgumentArity.ZeroOrMore
         };
-
+        
         private static readonly Option<string?> _output = new("--output", "-o") {
             Description = "Output path for the native object or, with --ir-only, the LLVM IR."
         };
-
+        
         private static readonly Option<string?> _emitIr = new("--emit-ir") {
             Description = "Also write LLVM IR to this path."
         };
-
+        
         private static readonly Option<string?> _arch = new("--arch") {
             Description = "Object architecture (host or x64). Defaults to host."
         };
-
+        
         private static readonly Option<bool> _irOnly = new("--ir-only") {
             Description = "Write verified LLVM IR without generating a native object."
         };
-
+        
         /// <summary>
         /// The main entry point for the Catalyst C# Compiler (ccsc).
         /// </summary>
@@ -50,7 +50,7 @@ namespace Catalyst.CCSC {
             rootCommand.SetAction(RunRootCommandAsync);
             return await rootCommand.Parse(args).InvokeAsync();
         }
-
+        
         /// <summary>
         /// Compiles a source file to verified LLVM IR or a host-native object.
         /// </summary>
@@ -96,7 +96,7 @@ namespace Catalyst.CCSC {
                         throw new CompilationError($"error CCSC0002: Duplicate input file '{input}'.");
                     }
                 }
-                if ((output != null && inputs.Contains(output)) || (ir != null && inputs.Contains(ir)) || paths.Equals(ir, output)) {
+                if (output != null && inputs.Contains(output) || ir != null && inputs.Contains(ir) || paths.Equals(ir, output)) {
                     throw new CompilationError("error CCSC0002: Source, object and IR paths must be distinct.");
                 }
                 List<(string Path, string Text)> files = [ ];
@@ -129,7 +129,7 @@ namespace Catalyst.CCSC {
             }
             return 1;
         }
-
+        
         private static void WriteOutput(string path, Action<string> write) {
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try {
@@ -139,7 +139,7 @@ namespace Catalyst.CCSC {
                 File.Delete(temp);
             }
         }
-
+        
     }
-
+    
 }

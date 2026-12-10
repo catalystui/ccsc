@@ -20,7 +20,7 @@ namespace Catalyst.CCSC.Tests {
             string[] inputs = caller == null ? [ obj ] : [ caller, obj ];
             // Standalone COFF objects have no MSVC default CRT linker directive.
             string[] crt = caller == null ? [ "/link", "libcmt.lib" ] : [ ];
-            ProcessStartInfo compile = Command(cc, msvc ? [ "/nologo", ..inputs, "/Fe" + exe, ..crt ] : [ ..inputs, "-o", exe, "-lm" ]);
+            ProcessStartInfo compile = Command(cc, msvc ? [ "/nologo", .. inputs, "/Fe" + exe, .. crt ] : [ .. inputs, "-o", exe, "-lm" ]);
             try {
                 await Run(compile);
             } catch (Win32Exception error) when (error.NativeErrorCode == 2 && OperatingSystem.IsWindows() && configuredCompiler == null) {
@@ -29,7 +29,7 @@ namespace Catalyst.CCSC.Tests {
             ProcessStartInfo execute = Command(exe);
             execute.RedirectStandardOutput = true;
             return await Run(execute);
-
+            
             async Task CompileWithVisualStudio() {
                 string vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                     "Microsoft Visual Studio", "Installer", "vswhere.exe");
@@ -52,15 +52,17 @@ namespace Catalyst.CCSC.Tests {
                 shell.Arguments = $"/d /v:off /s /c \"\"%CCSC_DEV_CMD%\" -no_logo -arch={arch} && cl /nologo {source}\"%CCSC_OBJECT%\" /Fe\"%CCSC_EXE%\" {string.Join(' ', crt)}\"";
                 await Run(shell);
             }
-
+            
             ProcessStartInfo Command(string program, params string[] args) {
-                ProcessStartInfo start = new(program) { WorkingDirectory = directory, UseShellExecute = false };
+                ProcessStartInfo start = new(program) {
+                    WorkingDirectory = directory, UseShellExecute = false
+                };
                 foreach (string arg in args) {
                     start.ArgumentList.Add(arg);
                 }
                 return start;
             }
-
+            
             async Task<string> Run(ProcessStartInfo start) {
                 using Process process = Process.Start(start)!;
                 Task<string>? output = start.RedirectStandardOutput ? process.StandardOutput.ReadToEndAsync() : null;

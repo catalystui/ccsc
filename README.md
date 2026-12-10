@@ -19,13 +19,13 @@ public static class Arithmetic {
 }
 ```
 
-| Command | Output |
-| --- | --- |
-| `ccsc Arithmetic.cs` | Host object beside the source (`.o` on macOS/Linux, `.obj` on Windows) |
-| `ccsc Arithmetic.cs --arch x64` | x86-64 object for the host operating system |
-| `ccsc Arithmetic.cs --ir-only` | `Arithmetic.ll` beside the source, with no object or target-machine initialization |
-| `ccsc Arithmetic.cs --emit-ir Arithmetic.ll` | Host object and the same target-independent IR |
-| `ccsc Procedures.cs Numbers.cs --ir-only -o procedures.ll` | One module containing methods from both files |
+| Command                                                    | Output                                                                             |
+|------------------------------------------------------------|------------------------------------------------------------------------------------|
+| `ccsc Arithmetic.cs`                                       | Host object beside the source (`.o` on macOS/Linux, `.obj` on Windows)             |
+| `ccsc Arithmetic.cs --arch x64`                            | x86-64 object for the host operating system                                        |
+| `ccsc Arithmetic.cs --ir-only`                             | `Arithmetic.ll` beside the source, with no object or target-machine initialization |
+| `ccsc Arithmetic.cs --emit-ir Arithmetic.ll`               | Host object and the same target-independent IR                                     |
+| `ccsc Procedures.cs Numbers.cs --ir-only -o procedures.ll` | One module containing methods from both files                                      |
 
 Use `-o <path>` to change the primary output path in either mode. The first
 input supplies the default output name. Methods can call across files in any input order.
@@ -179,7 +179,8 @@ shows scoped variables, reassignment, and primitive conversions.
 [PrimitiveControlFlow.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs)
 demonstrates operators, short-circuit side effects, and nested loops. Run the tests
 from the repository root with `dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release`.
-The native execution tests link generated objects to small C callers. Floating-point remainder may require the platform math library when linking (e.g. `-lm` on Linux).
+The native execution tests link generated objects to small C callers. Floating-point remainder may require the platform
+math library when linking (e.g. `-lm` on Linux).
 The tests use `cc` on macOS/Linux and `cl` on Windows. If `cl` is absent
 from PATH, the tests use `vswhere` to locate Visual Studio C++ Build Tools
 and load the developer environment for the test runner's architecture. Install

@@ -23,7 +23,7 @@ namespace Catalyst.CCSC.Backend {
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
         
         private readonly Dictionary<IMethodSymbol, LLVMValueRef> functions = new(SymbolEqualityComparer.Default);
-
+        
         internal void Declare(IMethodSymbol symbol, string name, bool externalLinkage) {
             SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
             LLVMTypeRef result = StorageType(symbol.ReturnType, symbol.RefKind, declaration);
@@ -35,7 +35,7 @@ namespace Catalyst.CCSC.Backend {
             }
             ApplyAbi(declared, symbol, false);
         }
-
+        
         internal void EmitBody(IMethodSymbol symbol, IBlockOperation body) {
             function = functions[symbol];
             returnsReference = symbol.RefKind != RefKind.None;
@@ -93,9 +93,13 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    if (expression.Operation is IInvocationOperation call) Call(call);
-                    else if (expression.Operation is ISimpleAssignmentOperation { IsRef: true } rebind) Address(rebind);
-                    else Expression(expression.Operation);
+                    if (expression.Operation is IInvocationOperation call) {
+                        Call(call);
+                    } else if (expression.Operation is ISimpleAssignmentOperation { IsRef: true } rebind) {
+                        Address(rebind);
+                    } else {
+                        Expression(expression.Operation);
+                    }
                     break;
                 case IReturnOperation ret:
                     if (ret.ReturnedValue == null) {
@@ -128,12 +132,16 @@ namespace Catalyst.CCSC.Backend {
         
         // Narrow integers use extension attributes at the C ABI boundary.
         private void ApplyAbi(LLVMValueRef value, IMethodSymbol symbol, bool callSite) {
-            if (symbol.RefKind == RefKind.None) ExtendAbi(value, symbol.ReturnType.SpecialType, 0, callSite);
+            if (symbol.RefKind == RefKind.None) {
+                ExtendAbi(value, symbol.ReturnType.SpecialType, 0, callSite);
+            }
             foreach (IParameterSymbol parameter in symbol.Parameters) {
-                if (parameter.RefKind == RefKind.None) ExtendAbi(value, parameter.Type.SpecialType, parameter.Ordinal + 1, callSite);
+                if (parameter.RefKind == RefKind.None) {
+                    ExtendAbi(value, parameter.Type.SpecialType, parameter.Ordinal + 1, callSite);
+                }
             }
         }
-
+        
         private void ExtendAbi(LLVMValueRef value, SpecialType type, int index, bool callSite) {
             string? attribute = type switch {
                 System_SByte or System_Int16 => "signext",
@@ -200,7 +208,9 @@ namespace Catalyst.CCSC.Backend {
                 case { Kind: OperationKind.None } when IsIndirect(op):
                     return Load(type, Address(op));
                 case ILiteralOperation or IDefaultValueOperation:
-                    if (op.Type is IPointerTypeSymbol) return LLVMValueRef.CreateConstNull(Pointer);
+                    if (op.Type is IPointerTypeSymbol) {
+                        return LLVMValueRef.CreateConstNull(Pointer);
+                    }
                     object? value = op.ConstantValue.Value;
                     if (Floating(kind)) {
                         return LLVMValueRef.CreateConstReal(type, Convert.ToDouble(value));
@@ -265,7 +275,7 @@ namespace Catalyst.CCSC.Backend {
             builder.BuildUnreachable();
             builder.PositionAtEnd(valid);
         }
-
+        
         private LLVMValueRef Divide(LLVMValueRef left, LLVMValueRef right, LLVMTypeRef type, bool signed, bool remainder) {
             // LLVM integer division by zero and signed division overflow are undefined.
             LLVMValueRef invalid = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, 0));
