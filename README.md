@@ -22,10 +22,13 @@ public static class Arithmetic {
 | Command | Output |
 | --- | --- |
 | `ccsc Arithmetic.cs` | Host object beside the source (`.o` on macOS/Linux, `.obj` on Windows) |
+| `ccsc Arithmetic.cs --arch x64` | x86-64 object for the host operating system |
 | `ccsc Arithmetic.cs --ir-only` | `Arithmetic.ll` beside the source, with no object or target-machine initialization |
 | `ccsc Arithmetic.cs --emit-ir Arithmetic.ll` | Host object and the same target-independent IR |
 
 Use `-o <path>` to change the primary output path in either mode.
+The default architecture is `host`. Architecture selection affects only object
+emission. Both IR output modes remain target-independent.
 IR-only compilation uses the LLVM library but requires no host code generator or linker.
 A C caller can declare
 `extern int32_t DifferenceOfSquares(int32_t, int32_t);` using `<stdint.h>`
@@ -78,8 +81,12 @@ dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
 dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release
 ```
 
+Builds and test runs select the .NET SDK host's runtime identifier automatically
+so NuGet includes its native LLVM libraries. In Rider, leave the unit test
+session platform on **Automatic**.
+
 Rider and the CLI write to `artifacts/` by default. Run the published compiler
-from `artifacts/publish/Catalyst.CCSC/release/` with its LLVM native libraries
+from the Release output under `artifacts/publish/Catalyst.CCSC/` with its LLVM native libraries
 alongside it. Roslyn reference metadata is embedded in the compiler. On macOS,
 if the packaged LLVM library cannot load its dependencies, ccsc also looks
 for Homebrew’s `llvm@23` in its standard location.
@@ -92,5 +99,8 @@ shows scoped variables, reassignment, and primitive conversions.
 demonstrates operators, short-circuit side effects, and nested loops. Run the tests
 from the repository root with `dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release`.
 The native execution tests link generated objects to small C callers. Floating-point remainder may require the platform math library when linking (e.g. `-lm` on Linux).
-The tests use `cc` on macOS/Linux or `cl` in a Windows developer shell. Set `CC`
-to choose a different host C compiler executable.
+The tests use `cc` on macOS/Linux and `cl` on Windows. If `cl` is absent
+from PATH, the tests use `vswhere` to locate Visual Studio C++ Build Tools
+and load the developer environment for the test runner's architecture. Install
+the matching C++ tools and Windows SDK. Rider can then run the tests without a
+developer shell. Set `CC` to use a different configured host C compiler.

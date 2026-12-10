@@ -5,6 +5,8 @@
     <PropertyGroup>
         <!-- Build Properties -->
         <TargetFramework>net11.0</TargetFramework>
+        <!-- Restore LLVM's native libraries for the SDK host on ordinary builds and test runs. -->
+        <UseCurrentRuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(UseCurrentRuntimeIdentifier)' == ''">true</UseCurrentRuntimeIdentifier>
         <UseArtifactsOutput>true</UseArtifactsOutput>
         <ArtifactsPath>$(MSBuildThisFileDirectory)../artifacts</ArtifactsPath>
         <LangVersion>latest</LangVersion>

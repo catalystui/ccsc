@@ -1,6 +1,8 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,19 +14,50 @@ namespace Catalyst.CCSC.Tests {
         
         internal static async Task LinkAndRun(string directory, string caller, string obj, CancellationToken token) {
             string exe = Path.Combine(directory, OperatingSystem.IsWindows() ? "caller.exe" : "caller");
-            string cc = Environment.GetEnvironmentVariable("CC") ?? (OperatingSystem.IsWindows() ? "cl" : "cc");
+            string? configuredCompiler = Environment.GetEnvironmentVariable("CC");
+            string cc = configuredCompiler ?? (OperatingSystem.IsWindows() ? "cl" : "cc");
             bool msvc = Path.GetFileNameWithoutExtension(cc).ToLowerInvariant() is "cl" or "clang-cl";
-            await Run(cc, msvc ? [ "/nologo", caller, obj, "/Fe" + exe ] : [ caller, obj, "-o", exe, "-lm" ]);
-            await Run(exe, [ ]);
-            
-            async Task Run(string program, string[] args) {
-                ProcessStartInfo start = new(program) {
-                    WorkingDirectory = directory, UseShellExecute = false
-                };
+            ProcessStartInfo compile = Command(cc, msvc ? [ "/nologo", caller, obj, "/Fe" + exe ] : [ caller, obj, "-o", exe, "-lm" ]);
+            try {
+                await Run(compile);
+            } catch (Win32Exception error) when (error.NativeErrorCode == 2 && OperatingSystem.IsWindows() && configuredCompiler == null) {
+                await CompileWithVisualStudio();
+            }
+            await Run(Command(exe));
+
+            async Task CompileWithVisualStudio() {
+                string vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    "Microsoft Visual Studio", "Installer", "vswhere.exe");
+                string arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+                string component = arch == "arm64" ? "ARM64" : "x86.x64";
+                const string missing = "Install Visual Studio C++ Build Tools with the Windows SDK, or set CC to a configured C compiler.";
+                Assert.IsTrue(File.Exists(vswhere), missing);
+                ProcessStartInfo locate = Command(vswhere, "-latest", "-products", "*", "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools." + component, "-property", "installationPath", "-utf8");
+                locate.RedirectStandardOutput = true;
+                locate.StandardOutputEncoding = System.Text.Encoding.UTF8;
+                string install = (await Run(locate)).Trim();
+                Assert.IsFalse(string.IsNullOrEmpty(install), missing);
+                ProcessStartInfo shell = Command(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+                shell.Environment["CCSC_DEV_CMD"] = Path.Combine(install, "Common7", "Tools", "VsDevCmd.bat");
+                shell.Environment["CCSC_CALLER"] = caller;
+                shell.Environment["CCSC_OBJECT"] = obj;
+                shell.Environment["CCSC_EXE"] = exe;
+                shell.Arguments = $"/d /v:off /s /c \"\"%CCSC_DEV_CMD%\" -no_logo -arch={arch} && cl /nologo \"%CCSC_CALLER%\" \"%CCSC_OBJECT%\" /Fe\"%CCSC_EXE%\"\"";
+                await Run(shell);
+            }
+
+            ProcessStartInfo Command(string program, params string[] args) {
+                ProcessStartInfo start = new(program) { WorkingDirectory = directory, UseShellExecute = false };
                 foreach (string arg in args) {
                     start.ArgumentList.Add(arg);
                 }
+                return start;
+            }
+
+            async Task<string> Run(ProcessStartInfo start) {
                 using Process process = Process.Start(start)!;
+                Task<string>? output = start.RedirectStandardOutput ? process.StandardOutput.ReadToEndAsync() : null;
                 using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 try {
@@ -35,7 +68,8 @@ namespace Catalyst.CCSC.Tests {
                     }
                     throw;
                 }
-                Assert.AreEqual(0, process.ExitCode, program);
+                Assert.AreEqual(0, process.ExitCode, start.FileName);
+                return output == null ? "" : await output;
             }
         }
         

@@ -16,20 +16,25 @@ namespace Catalyst.CCSC.Backend {
         internal LLVMModuleRef Module { get; }
         
         static IrModule() {
-            if (!OperatingSystem.IsMacOS()) {
-                return;
-            }
             Lazy<IntPtr> library = new(() => {
-                string bundled = Path.Combine(AppContext.BaseDirectory, "libLLVM.dylib");
-                if (NativeLibrary.TryLoad(bundled, out IntPtr handle)) {
-                    return handle;
+                if (OperatingSystem.IsMacOS()) {
+                    string bundled = Path.Combine(AppContext.BaseDirectory, "libLLVM.dylib");
+                    if (NativeLibrary.TryLoad(bundled, out IntPtr handle)) {
+                        return handle;
+                    }
+                    // The bundled dylib can depend on an older Homebrew Z3. Prefer an installed
+                    // LLVM of the same ABI version when those dependencies are unavailable.
+                    string prefix = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "/opt/homebrew" : "/usr/local";
+                    string version = $"{LLVM.MajorVersion}.{LLVM.MinorVersion}";
+                    string installed = Path.Combine(prefix, "opt", $"llvm@{LLVM.MajorVersion}", "lib", $"libLLVM.{version}.dylib");
+                    return NativeLibrary.TryLoad(installed, out handle) ? handle : IntPtr.Zero;
+                } else if (OperatingSystem.IsWindows()) {
+                    string bundled = Path.Combine(AppContext.BaseDirectory, "libLLVM.dll");
+                    if (NativeLibrary.TryLoad(bundled, out IntPtr handle)) {
+                        return handle;
+                    }
                 }
-                // The bundled dylib can depend on an older Homebrew Z3. Prefer an installed
-                // LLVM of the same ABI version when those dependencies are unavailable.
-                string prefix = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "/opt/homebrew" : "/usr/local";
-                string version = $"{LLVM.MajorVersion}.{LLVM.MinorVersion}";
-                string installed = Path.Combine(prefix, "opt", $"llvm@{LLVM.MajorVersion}", "lib", $"libLLVM.{version}.dylib");
-                return NativeLibrary.TryLoad(installed, out handle) ? handle : IntPtr.Zero;
+                return IntPtr.Zero;
             });
             LLVM.ResolveLibrary += (name, _, _) => name == "libLLVM" ? library.Value : IntPtr.Zero;
         }

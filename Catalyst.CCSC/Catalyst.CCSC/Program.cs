@@ -27,6 +27,10 @@ namespace Catalyst.CCSC {
             Description = "Also write LLVM IR to this path."
         };
 
+        private static readonly Option<string?> _arch = new("--arch") {
+            Description = "Object architecture (host or x64). Defaults to host."
+        };
+
         private static readonly Option<bool> _irOnly = new("--ir-only") {
             Description = "Write verified LLVM IR without generating a native object."
         };
@@ -42,6 +46,7 @@ namespace Catalyst.CCSC {
             rootCommand.Options.Add(_output);
             rootCommand.Options.Add(_emitIr);
             rootCommand.Options.Add(_irOnly);
+            rootCommand.Options.Add(_arch);
             rootCommand.SetAction(RunRootCommandAsync);
             return await rootCommand.Parse(args).InvokeAsync();
         }
@@ -56,15 +61,19 @@ namespace Catalyst.CCSC {
             string? source = parseResult.GetValue(_source);
             string? ir = parseResult.GetValue(_emitIr);
             string? output = parseResult.GetValue(_output);
+            string? arch = parseResult.GetValue(_arch);
             bool irOnly = parseResult.GetValue(_irOnly);
             TextWriter diagnostics = parseResult.InvocationConfiguration.Error;
-            if (source == null && output == null && ir == null && !irOnly) {
+            if (source == null && output == null && ir == null && arch == null && !irOnly) {
                 await parseResult.InvocationConfiguration.Output.WriteLineAsync(parseResult.CommandResult.Command.Description.AsMemory(), cancellationToken);
                 return 0;
             }
             try {
                 if (source == null) {
                     throw new CompilationError("error CCSC0002: Expected a C# source file.");
+                }
+                if (arch is not (null or "host" or "x64")) {
+                    throw new CompilationError($"error CCSC0002: Unknown architecture '{arch}'. Expected host or x64.");
                 }
                 source = Path.GetFullPath(source);
                 if (irOnly) {
@@ -93,7 +102,7 @@ namespace Catalyst.CCSC {
                 string? irText = ir == null ? null : compiled.Module.PrintToString();
                 if (output != null) {
                     WriteOutput(output, temp => {
-                        ObjectEmitter.Emit(compiled.Module, temp);
+                        ObjectEmitter.Emit(compiled.Module, temp, arch == "x64");
                         if (ir != null) {
                             WriteOutput(ir, path => File.WriteAllText(path, irText));
                         }
