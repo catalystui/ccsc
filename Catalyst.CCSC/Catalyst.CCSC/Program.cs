@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.CommandLine;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -20,7 +21,7 @@ namespace Catalyst.CCSC {
         };
         
         private static readonly Option<string?> _output = new("--output", "-o") {
-            Description = "Output path for the native object or, with --ir-only, the LLVM IR."
+            Description = "Output path for the executable, native object or, with --ir-only, the LLVM IR."
         };
         
         private static readonly Option<string?> _emitIr = new("--emit-ir") {
@@ -30,6 +31,25 @@ namespace Catalyst.CCSC {
         private static readonly Option<string?> _arch = new("--arch") {
             Description = "Object architecture (host or x64). Defaults to host."
         };
+        
+        private static readonly Option<bool> _exe = new("--exe") {
+            Description = "Link a CRT-free Windows x64 console executable."
+        };
+        
+        private static readonly Option<string?> _entry = new("--entry") {
+            Description = "Exported parameterless void entry point for --exe."
+        };
+        
+        private static readonly Option<string[]> _libs = new("--lib") {
+            Description = "Native import library for --exe (repeatable).", Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false
+        };
+        
+        private static readonly Option<bool>[] _levels = new[] {
+                "O0", "O1", "O2", "O3", "Os", "Oz"
+            }
+            .Select(level => new Option<bool>("-" + level) {
+                Description = $"Use the LLVM {level} optimization pipeline for native output."
+            }).ToArray();
         
         private static readonly Option<bool> _irOnly = new("--ir-only") {
             Description = "Write verified LLVM IR without generating a native object."
@@ -47,6 +67,12 @@ namespace Catalyst.CCSC {
             rootCommand.Options.Add(_emitIr);
             rootCommand.Options.Add(_irOnly);
             rootCommand.Options.Add(_arch);
+            rootCommand.Options.Add(_exe);
+            rootCommand.Options.Add(_entry);
+            rootCommand.Options.Add(_libs);
+            foreach (Option<bool> opt in _levels) {
+                rootCommand.Options.Add(opt);
+            }
             rootCommand.SetAction(RunRootCommandAsync);
             return await rootCommand.Parse(args).InvokeAsync();
         }
@@ -63,8 +89,12 @@ namespace Catalyst.CCSC {
             string? output = parseResult.GetValue(_output);
             string? arch = parseResult.GetValue(_arch);
             bool irOnly = parseResult.GetValue(_irOnly);
+            bool exe = parseResult.GetValue(_exe);
+            string? entry = parseResult.GetValue(_entry);
+            string[] libs = parseResult.GetValue(_libs) ?? [ ];
+            Option<bool>[] selected = _levels.Where(o => parseResult.GetValue(o)).ToArray();
             TextWriter diagnostics = parseResult.InvocationConfiguration.Error;
-            if (sources.Length == 0 && output == null && ir == null && arch == null && !irOnly) {
+            if (sources.Length == 0 && output == null && ir == null && arch == null && !irOnly && !exe && entry == null && libs.Length == 0 && selected.Length == 0) {
                 await parseResult.InvocationConfiguration.Output.WriteLineAsync(parseResult.CommandResult.Command.Description.AsMemory(), cancellationToken);
                 return 0;
             }
@@ -75,6 +105,16 @@ namespace Catalyst.CCSC {
                 if (arch is not (null or "host" or "x64")) {
                     throw new CompilationError($"error CCSC0002: Unknown architecture '{arch}'. Expected host or x64.");
                 }
+                if (selected.Length > 1) {
+                    throw new CompilationError("error CCSC0002: Choose one optimization level.");
+                }
+                string optimization = selected.Length == 0 ? "O0" : selected[0].Name.TrimStart('-');
+                if (exe && (irOnly || string.IsNullOrWhiteSpace(entry)) || !exe && (entry != null || libs.Length != 0)) {
+                    throw new CompilationError("error CCSC0002: Use --exe with --entry and optional --lib. --ir-only cannot be combined with --exe.");
+                }
+                if (exe && (!OperatingSystem.IsWindows() || arch == "host" && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)) {
+                    throw new CompilationError("error CCSC0002: Executable output requires Windows and targets x64.");
+                }
                 sources = Array.ConvertAll(sources, Path.GetFullPath);
                 string source = sources[0];
                 if (irOnly) {
@@ -84,7 +124,7 @@ namespace Catalyst.CCSC {
                     ir ??= output ?? Path.ChangeExtension(source, ".ll");
                     output = null;
                 } else {
-                    output = Path.GetFullPath(output ?? Path.ChangeExtension(source, OperatingSystem.IsWindows() ? ".obj" : ".o"));
+                    output = Path.GetFullPath(output ?? Path.ChangeExtension(source, exe ? ".exe" : OperatingSystem.IsWindows() ? ".obj" : ".o"));
                 }
                 if (ir != null) {
                     ir = Path.GetFullPath(ir);
@@ -112,7 +152,11 @@ namespace Catalyst.CCSC {
                 string? irText = ir == null ? null : compiled.Module.PrintToString();
                 if (output != null) {
                     WriteOutput(output, temp => {
-                        ObjectEmitter.Emit(compiled.Module, temp, arch == "x64");
+                        if (exe) {
+                            WindowsLinker.Emit(compiled.Module, temp, entry!, libs, optimization, cancellationToken);
+                        } else {
+                            ObjectEmitter.Emit(compiled.Module, temp, arch == "x64", optimization, null);
+                        }
                         if (ir != null) {
                             WriteOutput(ir, path => File.WriteAllText(path, irText));
                         }

@@ -153,13 +153,17 @@ namespace Catalyst.CCSC.Backend {
             IOperation.OperationList.Enumerator children = op.ChildOperations.GetEnumerator();
             children.MoveNext();
             LLVMValueRef count = builder.BuildZExt(Expression(children.Current), context.Int64Type);
-            // Allocation size must fit the destination address space on both 32- and 64-bit targets.
-            LLVMValueRef bytes = builder.BuildMul(count, element.SizeOf);
-            LLVMValueRef lastAddress = builder.BuildGEP2(context.Int8Type, LLVMValueRef.CreateConstNull(Pointer),
-                [ LLVMValueRef.CreateConstInt(context.Int64Type, ulong.MaxValue) ]);
-            LLVMValueRef tooLarge = builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, bytes, builder.BuildPtrToInt(lastAddress, context.Int64Type));
-            TrapIf(builder.BuildOr(tooLarge, builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, count,
-                LLVMValueRef.CreateConstInt(context.Int64Type, int.MaxValue))), "stackalloc");
+            // All supported scalar elements occupy at most eight bytes on supported targets.
+            // A proven-small constant needs no guard block before its allocation.
+            if (children.Current.ConstantValue is not { HasValue: true, Value: int known } || known < 0 || known > uint.MaxValue / 8) {
+                // Allocation size must fit the destination address space on both 32- and 64-bit targets.
+                LLVMValueRef bytes = builder.BuildMul(count, element.SizeOf);
+                LLVMValueRef lastAddress = builder.BuildGEP2(context.Int8Type, LLVMValueRef.CreateConstNull(Pointer),
+                    [ LLVMValueRef.CreateConstInt(context.Int64Type, ulong.MaxValue) ]);
+                LLVMValueRef tooLarge = builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, bytes, builder.BuildPtrToInt(lastAddress, context.Int64Type));
+                TrapIf(builder.BuildOr(tooLarge, builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, count,
+                    LLVMValueRef.CreateConstInt(context.Int64Type, int.MaxValue))), "stackalloc");
+            }
             LLVMValueRef storage = builder.BuildArrayAlloca(element, count, "stack.buffer");
             ulong i = 0;
             while (children.MoveNext()) {
