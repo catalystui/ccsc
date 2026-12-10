@@ -15,6 +15,12 @@ namespace Catalyst.CCSC.Backend {
     internal sealed partial class MethodEmitter {
         
         private LLVMValueRef ConvertValue(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, SyntaxNode syntax) {
+            if (from is IPointerTypeSymbol) {
+                return to is IPointerTypeSymbol ? value : builder.BuildPtrToInt(value, TypeOf(to, syntax));
+            }
+            if (to is IPointerTypeSymbol) {
+                return builder.BuildIntToPtr(WideIndex(value, from), Pointer);
+            }
             if (from.SpecialType == to.SpecialType) {
                 return value;
             }
@@ -33,28 +39,38 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
+            LLVMValueRef slot = Address(op.Target);
+            LLVMValueRef old = Load(TypeOf(op.Target.Type!, op.Syntax), slot);
+            if (op.Target.Type is IPointerTypeSymbol pointer) {
+                LLVMValueRef updated = Offset(pointer, old, WideIndex(Expression(op.Value), op.Value.Type!), op.OperatorKind == Subtract, op.Syntax);
+                Store(updated, slot);
+                return updated;
+            }
             // Roslyn's built-in operator signature includes the promoted left operand.
             if (op.SemanticModel!.GetSymbolInfo(op.Syntax).Symbol is not IMethodSymbol { MethodKind: MethodKind.BuiltinOperator } symbol) {
                 throw CompilationError.At(op.Syntax, "Expected a built-in compound assignment operator.");
             }
             ITypeSymbol storageType = op.Target.Type!;
             ITypeSymbol promoted = symbol.Parameters[0].Type;
-            LLVMValueRef slot = Slot(op.Target);
-            LLVMValueRef old = builder.BuildLoad2(TypeOf(storageType, op.Syntax), slot);
             LLVMValueRef left = ConvertValue(old, storageType, promoted, op.Syntax);
             LLVMValueRef result = Binary(op.OperatorKind, left, Expression(op.Value), promoted, op.Syntax);
             LLVMValueRef assigned = ConvertValue(result, symbol.ReturnType, storageType, op.Syntax);
-            builder.BuildStore(assigned, slot);
+            Store(assigned, slot);
             return assigned;
         }
         
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
             LLVMTypeRef type = TypeOf(op.Type!, op.Syntax);
-            LLVMValueRef slot = Slot(op.Target);
-            LLVMValueRef old = builder.BuildLoad2(type, slot);
+            LLVMValueRef slot = Address(op.Target);
+            LLVMValueRef old = Load(type, slot);
+            if (op.Type is IPointerTypeSymbol pointer) {
+                LLVMValueRef updated = Offset(pointer, old, LLVMValueRef.CreateConstInt(context.Int64Type, 1), op.Kind == OperationKind.Decrement, op.Syntax);
+                Store(updated, slot);
+                return op.IsPostfix ? old : updated;
+            }
             LLVMValueRef one = Floating(op.Type!.SpecialType) ? LLVMValueRef.CreateConstReal(type, 1) : LLVMValueRef.CreateConstInt(type, 1);
             LLVMValueRef next = Binary(op.Kind == OperationKind.Increment ? Add : Subtract, old, one, op.Type, op.Syntax);
-            builder.BuildStore(next, slot);
+            Store(next, slot);
             return op.IsPostfix ? old : next;
         }
         

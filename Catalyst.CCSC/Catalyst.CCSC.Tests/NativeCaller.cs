@@ -12,18 +12,23 @@ namespace Catalyst.CCSC.Tests {
     
     internal static class NativeCaller {
         
-        internal static async Task LinkAndRun(string directory, string caller, string obj, CancellationToken token) {
+        internal static async Task<string> LinkAndRun(string directory, string? caller, string obj, CancellationToken token) {
             string exe = Path.Combine(directory, OperatingSystem.IsWindows() ? "caller.exe" : "caller");
             string? configuredCompiler = Environment.GetEnvironmentVariable("CC");
             string cc = configuredCompiler ?? (OperatingSystem.IsWindows() ? "cl" : "cc");
             bool msvc = Path.GetFileNameWithoutExtension(cc).ToLowerInvariant() is "cl" or "clang-cl";
-            ProcessStartInfo compile = Command(cc, msvc ? [ "/nologo", caller, obj, "/Fe" + exe ] : [ caller, obj, "-o", exe, "-lm" ]);
+            string[] inputs = caller == null ? [ obj ] : [ caller, obj ];
+            // Standalone COFF objects have no MSVC default CRT linker directive.
+            string[] crt = caller == null ? [ "/link", "libcmt.lib" ] : [ ];
+            ProcessStartInfo compile = Command(cc, msvc ? [ "/nologo", ..inputs, "/Fe" + exe, ..crt ] : [ ..inputs, "-o", exe, "-lm" ]);
             try {
                 await Run(compile);
             } catch (Win32Exception error) when (error.NativeErrorCode == 2 && OperatingSystem.IsWindows() && configuredCompiler == null) {
                 await CompileWithVisualStudio();
             }
-            await Run(Command(exe));
+            ProcessStartInfo execute = Command(exe);
+            execute.RedirectStandardOutput = true;
+            return await Run(execute);
 
             async Task CompileWithVisualStudio() {
                 string vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
@@ -43,7 +48,8 @@ namespace Catalyst.CCSC.Tests {
                 shell.Environment["CCSC_CALLER"] = caller;
                 shell.Environment["CCSC_OBJECT"] = obj;
                 shell.Environment["CCSC_EXE"] = exe;
-                shell.Arguments = $"/d /v:off /s /c \"\"%CCSC_DEV_CMD%\" -no_logo -arch={arch} && cl /nologo \"%CCSC_CALLER%\" \"%CCSC_OBJECT%\" /Fe\"%CCSC_EXE%\"\"";
+                string source = caller == null ? "" : "\"%CCSC_CALLER%\" ";
+                shell.Arguments = $"/d /v:off /s /c \"\"%CCSC_DEV_CMD%\" -no_logo -arch={arch} && cl /nologo {source}\"%CCSC_OBJECT%\" /Fe\"%CCSC_EXE%\" {string.Join(' ', crt)}\"";
                 await Run(shell);
             }
 

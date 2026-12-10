@@ -42,7 +42,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("{ int x = 1; } return x;", "CS0103")]
         [DataRow("byte x = p; return x;", "CS0266")]
         [DataRow("int x = p; return checked(x + 1);", "CCSC1001")]
-        [DataRow("int x = p; ref int alias = ref x; return alias;", "CCSC1001")]
+        [DataRow("ref int alias = ref (p + 1); return alias;", "CS1510")]
         [DataRow("return p; switch (p) { default: return 1; }", "CCSC1001")]
         [DoNotParallelize]
         public async Task InvalidBodyPreservesExistingOutput(string body, string expectedDiagnostic) {

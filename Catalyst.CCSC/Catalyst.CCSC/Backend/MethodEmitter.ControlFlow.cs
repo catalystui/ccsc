@@ -83,6 +83,23 @@ namespace Catalyst.CCSC.Backend {
             result.AddIncoming([ left, right ], [ start, rhsEnd ], 2);
             return result;
         }
+
+        private LLVMValueRef ConditionalValue(IConditionalOperation op) {
+            LLVMBasicBlockRef yes = Block("cond.true"), no = Block("cond.false"), end = Block("cond.end");
+            builder.BuildCondBr(Expression(op.Condition), yes, no);
+            builder.PositionAtEnd(yes);
+            LLVMValueRef first = op.IsRef ? Address(op.WhenTrue) : Expression(op.WhenTrue);
+            LLVMBasicBlockRef firstEnd = builder.InsertBlock;
+            builder.BuildBr(end);
+            builder.PositionAtEnd(no);
+            LLVMValueRef second = op.IsRef ? Address(op.WhenFalse!) : Expression(op.WhenFalse!);
+            LLVMBasicBlockRef secondEnd = builder.InsertBlock;
+            builder.BuildBr(end);
+            builder.PositionAtEnd(end);
+            LLVMValueRef result = builder.BuildPhi(first.TypeOf);
+            result.AddIncoming([ first, second ], [ firstEnd, secondEnd ], 2);
+            return result;
+        }
         
     }
     

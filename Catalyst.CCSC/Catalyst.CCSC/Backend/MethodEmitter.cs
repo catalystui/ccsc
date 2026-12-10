@@ -8,6 +8,8 @@ using LLVMSharp.Interop;
 
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 using static Microsoft.CodeAnalysis.SpecialType;
 
@@ -16,14 +18,16 @@ namespace Catalyst.CCSC.Backend {
     internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
         
         private LLVMValueRef function;
+        private bool returnsReference;
+        private LLVMTypeRef Pointer => context.CreatePointerType(0);
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
         
         private readonly Dictionary<IMethodSymbol, LLVMValueRef> functions = new(SymbolEqualityComparer.Default);
 
         internal void Declare(IMethodSymbol symbol, string name, bool externalLinkage) {
             SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
-            LLVMTypeRef result = TypeOf(symbol.ReturnType, declaration);
-            LLVMTypeRef[] parameters = symbol.Parameters.Select(p => TypeOf(p.Type, p.DeclaringSyntaxReferences[0].GetSyntax())).ToArray();
+            LLVMTypeRef result = StorageType(symbol.ReturnType, symbol.RefKind, declaration);
+            LLVMTypeRef[] parameters = symbol.Parameters.Select(p => StorageType(p.Type, p.RefKind, declaration)).ToArray();
             LLVMValueRef declared = module.AddFunction(name, LLVMTypeRef.CreateFunction(result, parameters));
             functions.Add(symbol, declared);
             if (!externalLinkage) {
@@ -34,6 +38,7 @@ namespace Catalyst.CCSC.Backend {
 
         internal void EmitBody(IMethodSymbol symbol, IBlockOperation body) {
             function = functions[symbol];
+            returnsReference = symbol.RefKind != RefKind.None;
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
             foreach (IParameterSymbol parameter in symbol.Parameters) {
@@ -43,12 +48,15 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildStore(argument, slot);
             }
             // Storage belongs to the invocation. Initializers still execute at the declaration.
-            foreach (IVariableDeclaratorOperation variable in body.Descendants().OfType<IVariableDeclaratorOperation>()) {
-                ILocalSymbol local = variable.Symbol;
-                if (local.RefKind != RefKind.None) {
-                    throw CompilationError.At(variable.Syntax, "Reference locals are unsupported.");
+            foreach (IOperation op in body.Descendants()) {
+                ILocalSymbol? local = op switch {
+                    IVariableDeclaratorOperation variable => variable.Symbol,
+                    ILocalReferenceOperation { IsDeclaration: true } declared => declared.Local,
+                    _ => null
+                };
+                if (local != null && !slots.ContainsKey(local)) {
+                    slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
                 }
-                slots.Add(local, builder.BuildAlloca(TypeOf(local.Type, variable.Syntax), local.Name));
             }
             Statement(body);
             if (builder.InsertBlock.Terminator.Handle == 0) {
@@ -79,19 +87,21 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
-                                builder.BuildStore(Expression(initializer.Value), slots[variable.Symbol]);
+                                Store(variable.Symbol.RefKind == RefKind.None ? Expression(initializer.Value) : Address(initializer.Value), slots[variable.Symbol]);
                             }
                         }
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    Expression(expression.Operation);
+                    if (expression.Operation is IInvocationOperation call) Call(call);
+                    else if (expression.Operation is ISimpleAssignmentOperation { IsRef: true } rebind) Address(rebind);
+                    else Expression(expression.Operation);
                     break;
                 case IReturnOperation ret:
                     if (ret.ReturnedValue == null) {
                         builder.BuildRetVoid();
                     } else {
-                        builder.BuildRet(Expression(ret.ReturnedValue));
+                        builder.BuildRet(returnsReference ? Address(ret.ReturnedValue) : Expression(ret.ReturnedValue));
                     }
                     break;
                 case IConditionalOperation conditional when conditional.Type == null:
@@ -116,19 +126,11 @@ namespace Catalyst.CCSC.Backend {
             }
         }
         
-        private LLVMValueRef Slot(IOperation reference) {
-            return reference switch {
-                ILocalReferenceOperation local => slots[local.Local],
-                IParameterReferenceOperation parameter => slots[parameter.Parameter],
-                _ => throw CompilationError.At(reference.Syntax, "Expected a local variable or a by-value parameter.")
-            };
-        }
-        
         // Narrow integers use extension attributes at the C ABI boundary.
         private void ApplyAbi(LLVMValueRef value, IMethodSymbol symbol, bool callSite) {
-            ExtendAbi(value, symbol.ReturnType.SpecialType, 0, callSite);
+            if (symbol.RefKind == RefKind.None) ExtendAbi(value, symbol.ReturnType.SpecialType, 0, callSite);
             foreach (IParameterSymbol parameter in symbol.Parameters) {
-                ExtendAbi(value, parameter.Type.SpecialType, parameter.Ordinal + 1, callSite);
+                if (parameter.RefKind == RefKind.None) ExtendAbi(value, parameter.Type.SpecialType, parameter.Ordinal + 1, callSite);
             }
         }
 
@@ -149,7 +151,12 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private LLVMTypeRef TypeOf(ITypeSymbol type, SyntaxNode node) {
+            if (type is IPointerTypeSymbol pointer) {
+                TypeOf(pointer.PointedAtType, node);
+                return Pointer;
+            }
             return type.SpecialType switch {
+                System_IntPtr or System_UIntPtr => throw CompilationError.At(node, "Native-sized integer values require a target-specific integer type and are unsupported in portable IR."),
                 System_Void => context.VoidType,
                 System_Boolean => context.Int1Type,
                 System_Byte or System_SByte => context.Int8Type,
@@ -177,20 +184,23 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef type = TypeOf(op.Type, op.Syntax);
             SpecialType kind = op.Type.SpecialType;
             switch (op) {
+                case IConditionalOperation conditional:
+                    LLVMValueRef selected = ConditionalValue(conditional);
+                    return conditional.IsRef ? Load(type, selected) : selected;
                 case IInvocationOperation invocation:
-                    IMethodSymbol callee = invocation.TargetMethod;
-                    if (!functions.TryGetValue(callee, out LLVMValueRef targetFunction)) {
-                        throw CompilationError.At(op.Syntax, $"Call to '{callee}' requires a supported static definition or native import.");
-                    }
-                    LLVMValueRef[] arguments = new LLVMValueRef[callee.Parameters.Length];
-                    // Roslyn provides arguments in evaluation order, including named arguments.
-                    foreach (IArgumentOperation argument in invocation.Arguments) {
-                        arguments[argument.Parameter!.Ordinal] = Expression(argument.Value);
-                    }
-                    LLVMValueRef call = builder.BuildCall2(targetFunction.GlobalValueType, targetFunction, arguments);
-                    ApplyAbi(call, callee, true);
-                    return call;
+                    LLVMValueRef call = Call(invocation);
+                    return invocation.TargetMethod.RefKind == RefKind.None ? call : Load(type, call);
+                case IAddressOfOperation address:
+                    return Address(address.Reference);
+                case ISizeOfOperation size:
+                    LLVMTypeRef sized = size.TypeOperand.SpecialType is System_IntPtr or System_UIntPtr ? Pointer : TypeOf(size.TypeOperand, op.Syntax);
+                    return builder.BuildIntCast2(sized.SizeOf, context.Int32Type, false);
+                case { Kind: OperationKind.None, Syntax: StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax }:
+                    return StackAlloc(op);
+                case { Kind: OperationKind.None } when IsIndirect(op):
+                    return Load(type, Address(op));
                 case ILiteralOperation or IDefaultValueOperation:
+                    if (op.Type is IPointerTypeSymbol) return LLVMValueRef.CreateConstNull(Pointer);
                     object? value = op.ConstantValue.Value;
                     if (Floating(kind)) {
                         return LLVMValueRef.CreateConstReal(type, Convert.ToDouble(value));
@@ -198,15 +208,20 @@ namespace Catalyst.CCSC.Backend {
                     ulong bits = Signed(kind) ? unchecked((ulong) Convert.ToInt64(value)) : Convert.ToUInt64(value);
                     return LLVMValueRef.CreateConstInt(type, bits);
                 case IParameterReferenceOperation or ILocalReferenceOperation:
-                    return builder.BuildLoad2(type, Slot(op));
-                case ISimpleAssignmentOperation assignment when !assignment.IsRef:
-                    LLVMValueRef target = Slot(assignment.Target);
+                    return Load(type, Address(op));
+                case ISimpleAssignmentOperation { IsRef: true } rebind:
+                    return Load(type, Address(rebind));
+                case ISimpleAssignmentOperation assignment:
+                    LLVMValueRef target = Address(assignment.Target);
                     LLVMValueRef assigned = Expression(assignment.Value);
-                    builder.BuildStore(assigned, target);
+                    Store(assigned, target);
                     return assigned;
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
+                    if (op.Type is IPointerTypeSymbol && cast.Operand.ConstantValue is { HasValue: true, Value: null }) {
+                        return LLVMValueRef.CreateConstNull(Pointer);
+                    }
                     return ConvertValue(Expression(cast.Operand), cast.Operand.Type!, op.Type, op.Syntax);
                 case ICompoundAssignmentOperation compound when !compound.IsChecked && compound.OperatorMethod == null:
                     return Compound(compound);
@@ -225,23 +240,20 @@ namespace Catalyst.CCSC.Backend {
                     if (binary.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr) {
                         return ShortCircuit(binary, left);
                     }
-                    return Binary(binary.OperatorKind, left, Expression(binary.RightOperand), binary.LeftOperand.Type!, binary.Syntax);
+                    LLVMValueRef right = Expression(binary.RightOperand);
+                    if (binary.OperatorKind is BinaryOperatorKind.Add or BinaryOperatorKind.Subtract &&
+                        (binary.LeftOperand.Type is IPointerTypeSymbol || binary.RightOperand.Type is IPointerTypeSymbol)) {
+                        return PointerArithmetic(binary, left, right);
+                    }
+                    return Binary(binary.OperatorKind, left, right, binary.LeftOperand.Type!, binary.Syntax);
                 default:
                     throw CompilationError.At(op.Syntax, $"Unsupported expression '{op.Syntax}' ({op.Kind}).");
             }
         }
         
-        private LLVMValueRef Divide(LLVMValueRef left, LLVMValueRef right, LLVMTypeRef type, bool signed, bool remainder) {
-            // LLVM integer division by zero and signed division overflow are undefined.
-            LLVMValueRef invalid = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, 0));
-            if (signed) {
-                LLVMValueRef min = LLVMValueRef.CreateConstInt(type, 1UL << (int) type.IntWidth - 1);
-                LLVMValueRef overflow = builder.BuildAnd(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, left, min),
-                    builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, ulong.MaxValue)));
-                invalid = builder.BuildOr(invalid, overflow);
-            }
-            LLVMBasicBlockRef trap = context.AppendBasicBlock(function, "arith.error");
-            LLVMBasicBlockRef valid = context.AppendBasicBlock(function, "arith.ok");
+        private void TrapIf(LLVMValueRef invalid, string name) {
+            LLVMBasicBlockRef trap = context.AppendBasicBlock(function, name + ".error");
+            LLVMBasicBlockRef valid = context.AppendBasicBlock(function, name + ".ok");
             builder.BuildCondBr(invalid, trap, valid);
             builder.PositionAtEnd(trap);
             LLVMTypeRef signature = LLVMTypeRef.CreateFunction(context.VoidType, Array.Empty<LLVMTypeRef>());
@@ -252,6 +264,18 @@ namespace Catalyst.CCSC.Backend {
             builder.BuildCall2(signature, intrinsic, Array.Empty<LLVMValueRef>());
             builder.BuildUnreachable();
             builder.PositionAtEnd(valid);
+        }
+
+        private LLVMValueRef Divide(LLVMValueRef left, LLVMValueRef right, LLVMTypeRef type, bool signed, bool remainder) {
+            // LLVM integer division by zero and signed division overflow are undefined.
+            LLVMValueRef invalid = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, 0));
+            if (signed) {
+                LLVMValueRef min = LLVMValueRef.CreateConstInt(type, 1UL << (int) type.IntWidth - 1);
+                LLVMValueRef overflow = builder.BuildAnd(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, left, min),
+                    builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, right, LLVMValueRef.CreateConstInt(type, ulong.MaxValue)));
+                invalid = builder.BuildOr(invalid, overflow);
+            }
+            TrapIf(invalid, "arith");
             if (remainder) {
                 return signed ? builder.BuildSRem(left, right) : builder.BuildURem(left, right);
             }

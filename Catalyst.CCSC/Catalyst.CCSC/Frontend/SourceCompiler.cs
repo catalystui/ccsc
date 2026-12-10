@@ -38,12 +38,14 @@ namespace Catalyst.CCSC.Frontend {
             """;
 
         internal static List<SourceMethod>? Bind(List<(string Path, string Text)> files, TextWriter diagnostics, CancellationToken token) {
-            SyntaxTree[] trees = files.Select(f => CSharpSyntaxTree.ParseText(f.Text, path: f.Path, cancellationToken: token)).ToArray();
+            SyntaxTree[] trees = files.Select(f => ParseUnsafe(f.Path, f.Text, token)).ToArray();
             SyntaxTree attributes = CSharpSyntaxTree.ParseText(NativeAttributes, cancellationToken: token);
             using Stream metadata = typeof(SourceCompiler).Assembly.GetManifestResourceStream("ccsc.System.Runtime.dll")
                                     ?? throw new CompilationError("error CCSC0001: Missing embedded C# reference metadata.");
             CSharpCompilation compilation = CSharpCompilation.Create("ccsc_input", [ ..trees, attributes ],
-                [ MetadataReference.CreateFromStream(metadata) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+                [ MetadataReference.CreateFromStream(metadata) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true,
+                    // Unsafe contexts downgrade ref-escape errors to CS9080–CS9097 warnings.
+                    specificDiagnosticOptions: Enumerable.Range(9080, 18).ToDictionary(id => $"CS{id}", _ => ReportDiagnostic.Error)));
             bool failed = false;
             foreach (Diagnostic diagnostic in compilation.GetDiagnostics(token)) {
                 if (diagnostic.Severity < DiagnosticSeverity.Warning) {
@@ -94,13 +96,27 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
         
+        private static SyntaxTree ParseUnsafe(string path, string text, CancellationToken token) {
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(text, path: path, cancellationToken: token);
+            var root = tree.GetCompilationUnitRoot(token);
+            // A zero-width modifier establishes the Roslyn context without shifting source spans or trivia.
+            var aliases = root.DescendantNodes().OfType<UsingDirectiveSyntax>().Where(u => u.Alias != null && u.UnsafeKeyword.RawKind == 0);
+            root = root.ReplaceNodes(aliases, (_, u) => u.WithUnsafeKeyword(SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)));
+            var classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>()
+                .Where(c => !c.Ancestors().OfType<ClassDeclarationSyntax>().Any() && !c.Modifiers.Any(SyntaxKind.UnsafeKeyword));
+            return tree.WithRootAndOptions(root.ReplaceNodes(classes, (_, c) =>
+                c.WithModifiers(c.Modifiers.Insert(0, SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)))), tree.Options);
+        }
+
         private static SourceMethod BindMethod(MethodDeclarationSyntax method, SemanticModel model, CancellationToken token) {
             IMethodSymbol symbol = model.GetDeclaredSymbol(method, token)!;
             if (!symbol.IsStatic || symbol.IsGenericMethod || symbol.IsAsync || symbol.IsVararg
-                || symbol.ReturnsByRef || symbol.ReturnsByRefReadonly || symbol.GetReturnTypeAttributes().Length != 0
+                || symbol.GetReturnTypeAttributes().Length != 0
                 || method.Modifiers.Any(SyntaxKind.PartialKeyword)
-                || method.ParameterList.Parameters.Any(p => p.Modifiers.Count != 0 || p.AttributeLists.Count != 0 || p.Default != null)) {
-                throw CompilationError.At(method, "Expected a non-generic static method with ordinary by-value parameters.");
+                || method.ParameterList.Parameters.Any(p => p.AttributeLists.Count != 0 || p.Default != null ||
+                    p.Modifiers.Any(m => m.Kind() is not (SyntaxKind.RefKeyword or SyntaxKind.InKeyword or
+                        SyntaxKind.OutKeyword or SyntaxKind.ReadOnlyKeyword or SyntaxKind.ScopedKeyword)))) {
+                throw CompilationError.At(method, "Expected a non-generic static method with supported value or reference parameters.");
             }
             string? nativeName = null;
             bool import = false;

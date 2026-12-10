@@ -46,9 +46,24 @@ compilation. The [procedure tests](Catalyst.CCSC/Catalyst.CCSC.Tests/ProcedureTe
 link it with a C caller, parse and verify the emitted IR in a fresh LLVM context,
 and check diagnostics for inaccessible, ambiguous, unsupported, and invalid calls or declarations.
 
+## Phase 6 — Memory and pointers
+
+- [x] Implicit unsafe contexts, typed and void pointers, multiple indirection,
+  address-of, dereferencing, indexing, comparisons, conversions and pointer arithmetic.
+- [x] Shared address generation for locals, reference arguments and returns,
+  ref rebinding, and indirect reads, writes and updates.
+- [x] Layout-dependent `sizeof`, element strides, and explicit stack allocation
+  with dynamic counts or ordered initializers.
+- [x] Native pointer and reference signatures, structural overload names, and
+  a standalone [HelloWorld.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs)
+  linked to the C runtime.
+
+[Memory.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Memory.cs) and the
+[memory tests](Catalyst.CCSC/Catalyst.CCSC.Tests/MemoryTests.cs) exercise aliasing,
+unaligned storage, ref returns, overloads, evaluation order, stack lifetime,
+C interoperability and rejected programs. They reparse portable IR and
+evaluate pointer-size expressions under 32-bit and 64-bit layouts.
+
 ## Planned features
 
-These are proposed milestones for expanding the unmanaged subset. Each can have a small example under [Programs/](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/) as support lands.
-
-- [ ] Take addresses and dereference pointers inside unsafe code.
-- [ ] Write a greeting to standard output from a standalone `HelloWorld.cs` example.
+- [ ] Add fields, structures, and instance members in Phase 7.

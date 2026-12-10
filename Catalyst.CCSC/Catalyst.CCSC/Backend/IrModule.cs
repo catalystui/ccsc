@@ -90,8 +90,12 @@ namespace Catalyst.CCSC.Backend {
             for (ISymbol? scope = method; scope is IMethodSymbol or INamedTypeSymbol or INamespaceSymbol { IsGlobalNamespace: false }; scope = scope.ContainingSymbol) {
                 path.Push(scope.MetadataName);
             }
-            return "ccsc." + string.Join(".", path) + "$" + string.Join("$", method.Parameters.Select(p => p.Type.SpecialType));
+            return "ccsc." + string.Join(".", path) + "$" + string.Join("$", method.Parameters.Select(p => (p.RefKind == RefKind.None ? "" : p.RefKind + "_") + TypeName(p.Type)));
         }
+
+        private static string TypeName(ITypeSymbol type) => type is IPointerTypeSymbol pointer
+            ? "Ptr_" + TypeName(pointer.PointedAtType)
+            : type.SpecialType.ToString();
 
         public void Dispose() {
             Module.Dispose();

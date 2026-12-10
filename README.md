@@ -65,14 +65,15 @@ called from C#. The attributes add no runtime dependency or marshaling.
 Use a unique ASCII C identifier for each native name.
 
 Other functions have LLVM internal linkage and deterministic names derived
-from their namespace, containing types, method name and ordered parameter types.
+from their namespace, containing types, method name and ordered parameter types,
+including pointer depth, pointee type, and reference parameter modifiers.
 For compatibility, a public method on a public top-level class in the global
 namespace still exports its C# name when that method name is unique in the
 compilation. Use an explicit export to keep a stable C name when adding overloads.
 
 ## Initial language subset
 
-- Non-generic static methods in classes, with ordinary by-value parameters.
+- Non-generic static methods in classes, with value, `ref`, `out`, and `in` parameters.
   Methods can use expression bodies or blocks containing multiple statements.
 - Declare primitive locals with explicit types or `var`, assign to locals and
   by-value parameters with `=`, nest blocks, and return a value or `void`.
@@ -98,13 +99,58 @@ compilation. Use an explicit export to keep a stable C name when adding overload
 - Unchecked integer addition, subtraction, and multiplication wrap. Integer
   division or remainder by zero, and signed minimum divided or reduced modulo
   minus one, trap. Managed exceptions and checked arithmetic are unsupported.
-- Unsafe compilation is enabled by default. Pointer operations, allocation,
-  fields, instance calls, generics, optional or by-reference parameters, and managed types
-  are outside this subset.
+- Fields, structures, instance members, generics, optional parameters, managed
+  objects, pinning, and spans are outside this subset.
 
 Errors go to standard error and return a nonzero exit code. Roslyn diagnostics
 retain their `CS` codes. Subset diagnostics use `CCSC1001` and identify the
 offending source location. Backend diagnostics use `CCSC2xxx`.
+
+## Memory and pointers
+
+CCSC source has an implicit unsafe context. Use pointers to supported primitive
+types, `void*`, and pointers to pointers in signatures and locals. Roslyn checks
+pointer conversions, definite assignment, readonly references, and ref escapes.
+Use `&x`, `*p`, and `p[i]` for addressable storage. Assignments, compound
+assignments and prefix/postfix updates evaluate the target address once.
+Pointer arithmetic and subtraction use element units. Comparisons use addresses.
+Null, pointer-to-pointer casts, and casts between pointers and supported
+fixed-width integers are available.
+
+A `ref` local binds to a storage location. Ordinary assignment writes through it,
+and `= ref` changes the binding. Methods can return `ref` or `ref readonly`.
+Native imports and exports pass reference parameters and reference returns as
+addresses with no marshaling. For example, C can declare a CCSC
+`ref int Cell(int* p, int index)` export as `int32_t *Cell(int32_t *p, int32_t index)`.
+
+Use `sizeof(T)` for primitive and pointer sizes. Use `T* p = stackalloc T[n]`
+for uninitialized storage, or `int* p = stackalloc[] { 2, 3, 5 };` to initialize
+elements in source order. Ordinary local slots are allocated once per call.
+Each execution of a stack allocation reserves storage until that call returns,
+including allocations made inside loops. Raw pointers carry no lifetime or bounds
+checks. The caller is responsible for supplying valid storage.
+
+Portable IR uses LLVM element types and the consuming target’s data layout for
+pointer strides and sizes. Indirect loads and stores permit byte alignment.
+Supported targets have integral 32- or 64-bit pointers. Native-sized integer
+values (`nint` and `nuint`) and checked arithmetic are currently diagnosed.
+There is no heap allocator or managed runtime.
+
+### Run HelloWorld
+
+[HelloWorld.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs)
+exports `main` and calls the C library’s `puts` with a null-terminated byte
+buffer on the stack. From the repository root, with `ccsc` on PATH, run
+
+```sh
+ccsc Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs -o hello.o
+cc hello.o -o hello
+./hello
+```
+
+In a Windows Visual Studio developer shell, use `-o hello.obj`, then
+`cl /nologo hello.obj /Fehello.exe /link libcmt.lib` and run `.\hello.exe`.
+The expected output is `Hello, world!` followed by a newline.
 
 ## Build and publish
 
