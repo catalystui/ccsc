@@ -94,7 +94,7 @@ No additional context.
 
 ## 8. Compiler-specific Context
 
-### Current contracts (Phase 6.5)
+### Current contracts
 
 - Supported: non-generic static methods in classes, namespaces, primitive locals and parameters, `bool`, `char`, fixed-width signed/unsigned integers (8–64 bits), `float`, `double`, `void` returns, expression bodies, blocks, arithmetic, bitwise/Boolean operations, comparisons, shifts, conditional expressions, assignments/updates, `if`/`else`, `for`/`while`, `break`/`continue`, static calls, recursion, overloads, and multi-file compilations. Roslyn enforces accessibility and argument binding. Consult the emitters for exact operator/conversion coverage.
 - Unchecked integer addition, subtraction, and multiplication wrap. Integer division/remainder by zero and signed minimum divided/reduced modulo minus one trap. Floating-point comparisons follow C# NaN rules. Integer widening/narrowing, integer-to-floating-point and floating-point-width conversions are supported; do not assume floating-to-integer or checked conversions.
@@ -126,4 +126,5 @@ No additional context.
 - Phase 10: single inheritance, virtual dispatch, overrides, abstract/sealed classes.
 - Phase 11: interfaces and native interface dispatch without runtime type discovery.
 - Phase 12 (future): compile-time generic specialization.
-- Fields, structures, instance members, classes with instances, interfaces, generics, managed objects, optional parameters, pinning, spans, managed exceptions, and runtime type discovery remain outside the currently implemented subset. Class allocation/destruction contracts, composite ABI, virtual table layout, and interface representation require owner-approved design decisions before implementation.
+- Field-only source classes support compiler-directed storage under the approved private layout and internal by-value borrowing/caller-result convention. Keep object provenance on Roslyn operations until storage selection. Do not expose the layout through the native ABI. See the language reference for supported constructions and escape checks.
+- Heap support is deferred by owner decision. Diagnose lifetimes that require unsupported storage. Structures, general instance members, reference fields, interfaces, generics, optional parameters, pinning, spans, exceptions, and runtime type discovery remain unsupported. Heap allocation and failure contracts, dynamic reclamation, composite native ABI, virtual tables, and interface representation require separate approval.

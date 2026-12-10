@@ -39,7 +39,7 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
-            LLVMValueRef slot = Address(op.Target);
+            LLVMValueRef slot = AssignmentAddress(op.Target);
             LLVMValueRef old = Load(TypeOf(op.Target.Type!, op.Syntax), slot);
             if (op.Target.Type is IPointerTypeSymbol pointer) {
                 LLVMValueRef updated = Offset(pointer, old, WideIndex(Expression(op.Value), op.Value.Type!), op.OperatorKind == Subtract, op.Syntax);
@@ -61,7 +61,7 @@ namespace Catalyst.CCSC.Backend {
         
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
             LLVMTypeRef type = TypeOf(op.Type!, op.Syntax);
-            LLVMValueRef slot = Address(op.Target);
+            LLVMValueRef slot = AssignmentAddress(op.Target);
             LLVMValueRef old = Load(type, slot);
             if (op.Type is IPointerTypeSymbol pointer) {
                 LLVMValueRef updated = Offset(pointer, old, LLVMValueRef.CreateConstInt(context.Int64Type, 1), op.Kind == OperationKind.Decrement, op.Syntax);

@@ -15,7 +15,7 @@ using static Microsoft.CodeAnalysis.SpecialType;
 
 namespace Catalyst.CCSC.Backend {
     
-    internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder) {
+    internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder, HashSet<IMethodSymbol> borrowedResults) {
         
         private LLVMValueRef function;
         private bool returnsReference;
@@ -26,8 +26,16 @@ namespace Catalyst.CCSC.Backend {
         
         internal void Declare(IMethodSymbol symbol, string name, bool externalLinkage) {
             SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
-            LLVMTypeRef result = StorageType(symbol.ReturnType, symbol.RefKind, declaration);
+            bool fresh = NeedsResultStorage(symbol);
+            if (SourceCompiler.IsObject(symbol.ReturnType) && (externalLinkage || symbol.RefKind != RefKind.None) ||
+                symbol.Parameters.Any(p => SourceCompiler.IsObject(p.Type) && (externalLinkage || p.RefKind != RefKind.None))) {
+                throw CompilationError.At(declaration, "Object references are supported only on internal by-value calls.");
+            }
+            LLVMTypeRef result = fresh ? context.VoidType : StorageType(symbol.ReturnType, symbol.RefKind, declaration);
             LLVMTypeRef[] parameters = symbol.Parameters.Select(p => StorageType(p.Type, p.RefKind, declaration)).ToArray();
+            if (fresh) {
+                parameters = [ .. parameters, Pointer ];
+            }
             LLVMValueRef declared = module.AddFunction(name, LLVMTypeRef.CreateFunction(result, parameters));
             functions.Add(symbol, declared);
             if (!externalLinkage) {
@@ -36,11 +44,12 @@ namespace Catalyst.CCSC.Backend {
             ApplyAbi(declared, symbol, false);
         }
         
-        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body) {
+        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body, ObjectPlan plan) {
             function = functions[symbol];
             returnsReference = symbol.RefKind != RefKind.None;
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
+            PrepareObjects(plan, symbol);
             foreach (IParameterSymbol parameter in symbol.Parameters) {
                 LLVMValueRef argument = function.GetParam((uint) parameter.Ordinal);
                 LLVMValueRef slot = builder.BuildAlloca(argument.TypeOf, parameter.Name);
@@ -54,7 +63,7 @@ namespace Catalyst.CCSC.Backend {
                     ILocalReferenceOperation { IsDeclaration: true } declared => declared.Local,
                     _ => null
                 };
-                if (local != null && !slots.ContainsKey(local)) {
+                if (local != null && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
                     slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
                 }
             }
@@ -87,13 +96,19 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
+                                if (_scalarFields.TryGetValue(variable.Symbol, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {
+                                    InitializeObject((IObjectCreationOperation) initializer.Value, default, fields);
+                                    continue;
+                                }
                                 Store(variable.Symbol.RefKind == RefKind.None ? Expression(initializer.Value) : Address(initializer.Value), slots[variable.Symbol]);
                             }
                         }
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    if (expression.Operation is IInvocationOperation call) {
+                    if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type)) {
+                        InitializeObject(creation, default, null);
+                    } else if (expression.Operation is IInvocationOperation call) {
                         Call(call);
                     } else if (expression.Operation is ISimpleAssignmentOperation { IsRef: true } rebind) {
                         Address(rebind);
@@ -103,6 +118,9 @@ namespace Catalyst.CCSC.Backend {
                     break;
                 case IReturnOperation ret:
                     if (ret.ReturnedValue == null) {
+                        builder.BuildRetVoid();
+                    } else if (_resultStorage.Handle != 0) {
+                        Expression(ret.ReturnedValue);
                         builder.BuildRetVoid();
                     } else {
                         builder.BuildRet(returnsReference ? Address(ret.ReturnedValue) : Expression(ret.ReturnedValue));
@@ -159,7 +177,13 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private LLVMTypeRef TypeOf(ITypeSymbol type, SyntaxNode node) {
+            if (SourceCompiler.IsObject(type)) {
+                return Pointer;
+            }
             if (type is IPointerTypeSymbol pointer) {
+                if (SourceCompiler.IsObject(pointer.PointedAtType)) {
+                    throw CompilationError.At(node, "Raw pointers to object references are unsupported.");
+                }
                 TypeOf(pointer.PointedAtType, node);
                 return Pointer;
             }
@@ -192,6 +216,14 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef type = TypeOf(op.Type, op.Syntax);
             SpecialType kind = op.Type.SpecialType;
             switch (op) {
+                case IObjectCreationOperation creation when SourceCompiler.IsObject(creation.Type):
+                    LLVMValueRef storage = _objectStorage[op];
+                    InitializeObject(creation, storage, null);
+                    return storage;
+                case IFieldReferenceOperation { Field.IsStatic: true } field:
+                    return StaticObject(field);
+                case IFieldReferenceOperation field:
+                    return Load(type, FieldAddress(field));
                 case IConditionalOperation conditional:
                     LLVMValueRef selected = ConditionalValue(conditional);
                     return conditional.IsRef ? Load(type, selected) : selected;
@@ -199,8 +231,14 @@ namespace Catalyst.CCSC.Backend {
                     LLVMValueRef call = Call(invocation);
                     return invocation.TargetMethod.RefKind == RefKind.None ? call : Load(type, call);
                 case IAddressOfOperation address:
+                    if (SourceCompiler.IsObject(address.Reference.Type)) {
+                        throw CompilationError.At(op.Syntax, "Taking an object reference address is unsupported.");
+                    }
                     return Address(address.Reference);
                 case ISizeOfOperation size:
+                    if (SourceCompiler.IsObject(size.TypeOperand)) {
+                        throw CompilationError.At(op.Syntax, "Object layout is private.");
+                    }
                     LLVMTypeRef sized = size.TypeOperand.SpecialType is System_IntPtr or System_UIntPtr ? Pointer : TypeOf(size.TypeOperand, op.Syntax);
                     return builder.BuildIntCast2(sized.SizeOf, context.Int32Type, false);
                 case { Kind: OperationKind.None, Syntax: StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax }:
@@ -222,7 +260,7 @@ namespace Catalyst.CCSC.Backend {
                 case ISimpleAssignmentOperation { IsRef: true } rebind:
                     return Load(type, Address(rebind));
                 case ISimpleAssignmentOperation assignment:
-                    LLVMValueRef target = Address(assignment.Target);
+                    LLVMValueRef target = AssignmentAddress(assignment.Target);
                     LLVMValueRef assigned = Expression(assignment.Value);
                     Store(assigned, target);
                     return assigned;
@@ -246,6 +284,10 @@ namespace Catalyst.CCSC.Backend {
                         _ => throw CompilationError.At(op.Syntax, $"Unsupported unary operator '{unary.OperatorKind}'.")
                     };
                 case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
+                    if (binary.OperatorKind is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals &&
+                        ObjectIdentityOperand(binary.LeftOperand) is { } first && ObjectIdentityOperand(binary.RightOperand) is { } second) {
+                        return builder.BuildICmp(binary.OperatorKind == BinaryOperatorKind.Equals ? LLVMIntPredicate.LLVMIntEQ : LLVMIntPredicate.LLVMIntNE, Expression(first), Expression(second));
+                    }
                     LLVMValueRef left = Expression(binary.LeftOperand);
                     if (binary.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr) {
                         return ShortCircuit(binary, left);

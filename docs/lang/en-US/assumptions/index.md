@@ -42,7 +42,7 @@ The compiler is itself written in ordinary .NET C#. Its dependencies do not impl
 
 Unsafe contexts are implicit in CCSC source. Raw pointers do not carry automatic lifetime or bounds checks. The application establishes valid storage, extents, ownership, and resource lifetimes.
 
-Managed execution, garbage collection, automatic reference counting, runtime reflection, runtime type identification, and implicit boxing are not part of the intended execution model. Compile-time type information and native dispatch are compatible with that model; future object and interface layouts are not yet established contracts.
+Generated programs require no managed runtime, garbage collector, or automatic reference counting. CCSC can prove storage and lifetimes for a [subset of source classes](../language-reference/index.md#compiler-directed-object-storage). Its object layout and borrowing convention are private to compiled C# methods. Runtime reflection, runtime type identification, and implicit boxing remain outside the execution model.
 
 Native platform support routines may still be necessary. For example, Windows stack probing protects stack growth and must not be removed merely to eliminate a linker dependency. Explicitly selected native libraries and operating system APIs remain available.
 

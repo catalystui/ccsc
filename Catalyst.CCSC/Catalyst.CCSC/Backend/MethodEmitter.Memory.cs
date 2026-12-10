@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 
 using Catalyst.CCSC.Frontend;
@@ -13,6 +14,126 @@ namespace Catalyst.CCSC.Backend {
     
     internal sealed partial class MethodEmitter {
         
+        private readonly Dictionary<ITypeSymbol, LLVMTypeRef> _layouts = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<IFieldSymbol, int> _fieldIndices = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<IFieldSymbol, LLVMValueRef> _staticObjects = new(SymbolEqualityComparer.Default);
+        private readonly Dictionary<IOperation, LLVMValueRef> _objectStorage = [];
+        private readonly Dictionary<ILocalSymbol, Dictionary<IFieldSymbol, LLVMValueRef>> _scalarFields = new(SymbolEqualityComparer.Default);
+        private LLVMValueRef _resultStorage;
+
+        private bool NeedsResultStorage(IMethodSymbol method) {
+            return SourceCompiler.IsObject(method.ReturnType) && !borrowedResults.Contains(method);
+        }
+
+        private LLVMTypeRef Layout(ITypeSymbol type, SyntaxNode node) {
+            if (!_layouts.TryGetValue(type, out LLVMTypeRef layout)) {
+                List<LLVMTypeRef> elements = [];
+                foreach (IFieldSymbol field in ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)) {
+                    _fieldIndices.Add(field, elements.Count);
+                    elements.Add(TypeOf(field.Type, node));
+                }
+                // Even an empty materialized object needs a distinct identity.
+                layout = context.GetStructType(elements.Count == 0 ? [ context.Int8Type ] : elements.ToArray(), false);
+                _layouts.Add(type, layout);
+            }
+            return layout;
+        }
+
+        private void PrepareObjects(ObjectPlan plan, IMethodSymbol symbol) {
+            _objectStorage.Clear();
+            _scalarFields.Clear();
+            _resultStorage = NeedsResultStorage(symbol) ? function.GetParam((uint) symbol.Parameters.Length) : default;
+            foreach (IOperation site in plan.CallerSites) {
+                _objectStorage.Add(site, _resultStorage);
+            }
+            foreach ((ILocalSymbol local, HashSet<IFieldSymbol> used) in plan.Scalars) {
+                Dictionary<IFieldSymbol, LLVMValueRef> slotsByField = new(SymbolEqualityComparer.Default);
+                foreach (IFieldSymbol field in used) {
+                    slotsByField.Add(field, builder.BuildAlloca(TypeOf(field.Type, field.DeclaringSyntaxReferences[0].GetSyntax()), local.Name + "." + field.Name));
+                }
+                _scalarFields.Add(local, slotsByField);
+            }
+            if (plan.FrameSites.Count == 0) {
+                return;
+            }
+            LLVMTypeRef[] elements = plan.FrameSites.Select(site => Layout(site.Type!, site.Syntax)).ToArray();
+            if (elements.Length == 1) {
+                _objectStorage.Add(plan.FrameSites[0], builder.BuildAlloca(elements[0], "object.frame"));
+                return;
+            }
+            LLVMTypeRef region = context.GetStructType(elements, false);
+            LLVMValueRef storage = builder.BuildAlloca(region, "object.region");
+            for (int i = 0; i < elements.Length; i++) {
+                _objectStorage.Add(plan.FrameSites[i], MemberAddress(region, storage, i));
+            }
+        }
+
+        private LLVMValueRef MemberAddress(LLVMTypeRef layout, LLVMValueRef storage, int index) {
+            return builder.BuildGEP2(layout, storage, [ LLVMValueRef.CreateConstInt(context.Int32Type, 0), LLVMValueRef.CreateConstInt(context.Int32Type, (uint) index) ]);
+        }
+
+        private LLVMValueRef StaticObject(IFieldReferenceOperation field) {
+            if (!SourceCompiler.IsObject(field.Type) || !field.Field.IsReadOnly || field.Field.DeclaringSyntaxReferences.Length == 0) {
+                throw CompilationError.At(field.Syntax, "Unsupported static field.");
+            }
+            if (!_staticObjects.TryGetValue(field.Field, out LLVMValueRef storage)) {
+                LLVMTypeRef layout = Layout(field.Type!, field.Syntax);
+                storage = module.AddGlobal(layout, "ccsc.static." + field.Field.Name);
+                storage.Linkage = LLVMLinkage.LLVMPrivateLinkage;
+                storage.IsGlobalConstant = true;
+                storage.Initializer = LLVMValueRef.CreateConstNull(layout);
+                _staticObjects.Add(field.Field, storage);
+            }
+            return storage;
+        }
+
+        private LLVMValueRef FieldAddress(IFieldReferenceOperation field) {
+            if (field.Instance == null || !SourceCompiler.IsObject(field.Instance.Type)) {
+                throw CompilationError.At(field.Syntax, "Expected an instance field of a source class.");
+            }
+            if (field.Instance is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {
+                return fields[field.Field];
+            }
+            LLVMValueRef instance = Expression(field.Instance);
+            LLVMTypeRef layout = Layout(field.Instance.Type!, field.Syntax);
+            return MemberAddress(layout, instance, _fieldIndices[field.Field]);
+        }
+
+        private LLVMValueRef AssignmentAddress(IOperation target) {
+            return target is IFieldReferenceOperation field ? FieldAddress(field) : Address(target);
+        }
+
+        private static IOperation? ObjectIdentityOperand(IOperation operand) {
+            if (operand is IConversionOperation { IsImplicit: true, Conversion.IsReference: true, Type.SpecialType: SpecialType.System_Object } conversion) {
+                operand = conversion.Operand;
+            }
+            return SourceCompiler.IsObject(operand.Type) ? operand : null;
+        }
+
+        private void InitializeObject(IObjectCreationOperation creation, LLVMValueRef storage, Dictionary<IFieldSymbol, LLVMValueRef>? scalars) {
+            LLVMTypeRef layout = default;
+            if (storage.Handle != 0) {
+                layout = Layout(creation.Type!, creation.Syntax);
+                Store(LLVMValueRef.CreateConstNull(layout), storage);
+            } else if (scalars != null) {
+                foreach ((IFieldSymbol field, LLVMValueRef member) in scalars) {
+                    Store(LLVMValueRef.CreateConstNull(TypeOf(field.Type, creation.Syntax)), member);
+                }
+            }
+            if (creation.Initializer == null) {
+                return;
+            }
+            foreach (ISimpleAssignmentOperation assignment in creation.Initializer.Initializers.Cast<ISimpleAssignmentOperation>()) {
+                IFieldSymbol field = ((IFieldReferenceOperation) assignment.Target).Field;
+                LLVMValueRef value = Expression(assignment.Value);
+                if (storage.Handle != 0) {
+                    Store(value, MemberAddress(layout, storage, _fieldIndices[field]));
+                } else if (scalars != null && scalars.TryGetValue(field, out LLVMValueRef slot)) {
+                    Store(value, slot);
+                }
+            }
+        }
+
         private LLVMTypeRef StorageType(ITypeSymbol type, RefKind kind, SyntaxNode syntax) {
             LLVMTypeRef value = TypeOf(type, syntax);
             return kind == RefKind.None ? value : Pointer;
@@ -39,7 +160,7 @@ namespace Catalyst.CCSC.Backend {
         
         private static bool HasAddress(IOperation op) {
             return op switch {
-                ILocalReferenceOperation or IParameterReferenceOperation or IDeclarationExpressionOperation or IDiscardOperation => true,
+                IFieldReferenceOperation or ILocalReferenceOperation or IParameterReferenceOperation or IDeclarationExpressionOperation or IDiscardOperation => true,
                 IInvocationOperation invocation => invocation.TargetMethod.RefKind != RefKind.None,
                 ISimpleAssignmentOperation { IsRef: true } or IConditionalOperation { IsRef: true } => true,
                 IParenthesizedOperation parens => HasAddress(parens.Operand),
@@ -102,7 +223,11 @@ namespace Catalyst.CCSC.Backend {
             if (!functions.TryGetValue(callee, out LLVMValueRef target)) {
                 throw CompilationError.At(invocation.Syntax, $"Call to '{callee}' requires a supported static definition or native import.");
             }
-            LLVMValueRef[] args = new LLVMValueRef[callee.Parameters.Length];
+            bool fresh = NeedsResultStorage(callee);
+            LLVMValueRef[] args = new LLVMValueRef[callee.Parameters.Length + (fresh ? 1 : 0)];
+            if (fresh) {
+                args[^1] = _objectStorage[invocation];
+            }
             foreach (IArgumentOperation argument in invocation.Arguments) {
                 IParameterSymbol parameter = argument.Parameter!;
                 IOperation operand = argument.Value;
@@ -121,7 +246,7 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMValueRef call = builder.BuildCall2(target.GlobalValueType, target, args);
             ApplyAbi(call, callee, true);
-            return call;
+            return fresh ? args[^1] : call;
         }
         
         private LLVMValueRef WideIndex(LLVMValueRef value, ITypeSymbol type) {

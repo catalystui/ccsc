@@ -27,7 +27,7 @@
 
 The Catalyst C# Compiler (`ccsc`) is a native compiler for an unmanaged subset of the C# programming language, developed as part of the [CatalystUI](https://catalystui.org/) ecosystem.
 
-CCSC aims to combine the expressiveness, readability, and organizational capabilities of modern C# with the explicit memory management, native interoperability, and minimal execution overhead traditionally associated with C and C++.
+CCSC aims to combine the expressiveness, readability, and organizational capabilities of modern C# with direct memory access, native interoperability, and compiler-directed object storage.
 
 Rather than compiling C# into Common Intermediate Language (CIL), CCSC uses Roslyn to parse and semantically analyze source code, then lowers the resulting operations directly into LLVM Intermediate Representation (LLVM IR). This representation can be consumed independently or compiled into native machine code.
 
@@ -42,7 +42,7 @@ CCSC is not intended to replace the .NET ecosystem or reproduce its managed exec
 
 The current compiler supports primitive types, variables, arithmetic, control flow, static methods, recursion, overloads, multiple source files, pointers, reference parameters, stack allocation, native imports and exports, and optimized native code generation.
 
-Structures, instance members, classes with instance semantics, inheritance, interfaces, and compile-time generics are planned.
+Field-only classes support [compiler-directed object storage](language-reference/index.md#compiler-directed-object-storage) and internal calls with reference semantics. Structures, instance methods, heap-backed objects, inheritance, interfaces, and compile-time generics remain planned.
 
 Runtime reflection, runtime type identification, garbage collection, and mandatory managed execution are outside the intended scope of CCSC.
 

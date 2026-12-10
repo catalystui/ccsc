@@ -51,7 +51,9 @@ namespace Catalyst.CCSC.Backend {
             IrModule ir = new(source);
             try {
                 using LLVMBuilderRef builder = ir.context.CreateBuilder();
-                MethodEmitter emitter = new(ir.context, ir.Module, builder);
+                HashSet<IMethodSymbol> borrowedResults = new(methods.Where(ObjectPlan.ReturnsBorrowed).Select(m => m.Symbol), SymbolEqualityComparer.Default);
+                ObjectPlan[] plans = methods.Select(m => ObjectPlan.Analyze(m, borrowedResults)).ToArray();
+                MethodEmitter emitter = new(ir.context, ir.Module, builder, borrowedResults);
                 ILookup<string, SourceMethod> byName = methods.ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
                 HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
@@ -68,10 +70,11 @@ namespace Catalyst.CCSC.Backend {
                     }
                     emitter.Declare(symbol, name, legacy || method.NativeName != null);
                 }
-                foreach (SourceMethod method in methods) {
+                for (int i = 0; i < methods.Count; i++) {
+                    SourceMethod method = methods[i];
                     token.ThrowIfCancellationRequested();
                     if (method.Body != null) {
-                        emitter.EmitBody(method.Symbol, method.Body);
+                        emitter.EmitBody(method.Symbol, method.Body, plans[i]);
                     }
                 }
                 if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
@@ -94,6 +97,13 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private static string TypeName(ITypeSymbol type) {
+            if (SourceCompiler.IsObject(type)) {
+                Stack<string> parts = new();
+                for (ISymbol? scope = type; scope is INamedTypeSymbol or INamespaceSymbol { IsGlobalNamespace: false }; scope = scope.ContainingSymbol) {
+                    parts.Push(scope.MetadataName.Length + "_" + scope.MetadataName);
+                }
+                return "Class_" + string.Concat(parts);
+            }
             return type is IPointerTypeSymbol pointer ? "Ptr_" + TypeName(pointer.PointedAtType) : type.SpecialType.ToString();
         }
         

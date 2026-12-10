@@ -87,6 +87,14 @@ evaluate pointer-size expressions under 32-bit and 64-bit layouts.
 
 Local experiments produced 2 KiB Hello World and 3.5 KiB Mandelbrot executables. These are example measurements, not comprehensive verification. Compiler-generated platform support such as `__chkstk` may require explicit library linkage.
 
+## Compiler-directed object storage
+
+CCSC now compiles field-only classes with primitive members, implicit parameterless construction, and object initializers. Bound reference uses determine when storage can be eliminated, split into scalars, held in an invocation or its fixed-size region, supplied by a caller, or represented by an immutable static object. Internal calls support borrowing and fresh factory results. The native ABI is unchanged.
+
+[Objects.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Objects.cs) and the [memory tests](Catalyst.CCSC/Catalyst.CCSC.Tests/MemoryTests.cs) cover initializer effects, shared mutations, borrowed results, distinct identities, forwarding caller storage, loop reuse, recursion, and rejected escapes. They inspect portable IR under 32- and 64-bit pointer layouts, run native callers at O0, O2, and Oz, and inspect the import directory of a freestanding Windows x64 object example. The layout checks do not execute a 32-bit program. On the Windows x64 verification host, both an import-free object example and an empty returning entry remained alive. The object example exited successfully with explicit `ExitProcess`.
+
+See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the proof rules and limitations. Compiler-managed heap storage and release, counting and cycle reclamation, and concurrent mutable ownership remain deferred. There is no allocator or reclamation dependency in generated object code for this subset.
+
 ## Planned features
 
-- [ ] Add fields, structures, and instance members in Phase 7.
+- [ ] Add structures and general instance members in Phase 7.
