@@ -1,0 +1,129 @@
+# Compiler Reference
+
+## Command-Line Options
+
+| Option | Description |
+| --- | --- |
+| `<source...>` | One or more C# source files. |
+| `-o`, `--output` | Specify the primary output path. |
+| `--arch host` | Generate code for the host architecture. |
+| `--arch x64` | Generate x86-64 native code for the host operating system. |
+| `--ir-only` | Generate verified LLVM IR without emitting a native object. |
+| `--emit-ir <path>` | Additionally generate target-independent LLVM IR. |
+| `--exe` | Generate a native Windows x64 console executable. |
+| `--entry <symbol>` | Specify the exported entry point for executable generation. |
+| `--lib <library>` | Link a native library when generating an executable. Repeatable. |
+| `--help` | Display command-line usage information. |
+
+By default, CCSC generates a host-native object file beside the first source file (`.obj` on Windows or `.o` on macOS and Linux).
+
+## Optimization
+
+CCSC provides selectable optimization levels for native code generation.
+
+| Option | Description |
+| --- | --- |
+| `-O0` | Unoptimized generation (default). |
+| `-O1` | Basic optimization. |
+| `-O2` | General-purpose optimization. |
+| `-O3` | Aggressive optimization. |
+| `-Os` | Optimize for code size. |
+| `-Oz` | Prioritize minimal code size. |
+
+For example:
+
+```powershell
+ccsc Arithmetic.cs -O3
+```
+
+Optimization is applied during native code generation after establishing the selected target's triple and data layout. With LLVM 23, the current size modes use the O2 pass pipeline with per-function `optsize` (Os) or `optsize` and `minsize` (Oz) attributes. Independently emitted LLVM IR remains target-independent.
+
+## LLVM IR
+
+Generate an independent LLVM IR module:
+
+```powershell
+ccsc Arithmetic.cs --ir-only
+```
+
+Alternatively, generate both a native object and LLVM IR:
+
+```powershell
+ccsc Arithmetic.cs --emit-ir Arithmetic.ll -O2
+```
+
+LLVM IR output can be consumed by external tools and compatible LLVM backends independently of CCSC's native object generation facilities.
+
+Target-specific ABI and representation requirements still apply when lowering the intermediate representation into machine code.
+
+## Native Interoperability
+
+The compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes establish explicit native linker names.
+
+```csharp
+using CCSC;
+
+namespace Example {
+
+    internal static class Bridge {
+
+        [NativeImport("record_value")]
+        private static extern void Record(int value);
+
+        [NativeExport("record_square")]
+        internal static void Square(int x) {
+            Record(x * x);
+        }
+
+    }
+
+}
+```
+
+The exported method can be accessed from C using its associated native declaration:
+
+```c
+#include <stdint.h>
+
+extern void record_square(int32_t x);
+```
+
+The imported `record_value` function must be provided during native linking.
+
+Use unique ASCII C identifiers for native names. Imports are extern declarations without bodies; exports have defined bodies and remain subject to C# accessibility checks. Internal methods use deterministic structural symbol names. For compatibility, uniquely named public methods on public top-level global-namespace classes are exported by their C# names; explicit exports are preferable for stable symbols.
+
+Native imports and exports use the supported target's C calling convention and do not introduce runtime marshaling. Pointer and reference parameters can be passed directly across compatible native boundaries.
+
+## Native Executables
+
+Generate a Windows x64 console executable using an explicitly exported entry point:
+
+```powershell
+ccsc Program.cs --exe --entry start --lib kernel32.lib -Oz
+```
+
+The entry point must be an exported, parameterless method returning `void`; `--exe` requires `--entry` and cannot be combined with `--ir-only`. `--lib` accepts repeatable `.lib` names or paths. Applications using an explicit native entry point are responsible for their initialization, resource management, and termination.
+
+CCSC does not automatically link the C runtime when generating an executable. Some operations may require compiler-generated platform support functions, such as Windows stack probing.
+
+Where necessary, compatible support libraries can be explicitly linked:
+
+```powershell
+ccsc Program.cs --exe --entry start --lib kernel32.lib --lib libcmt.lib -Oz
+```
+
+On platforms without integrated executable linking, native objects can be linked using an appropriate external toolchain.
+
+
+## Diagnostics
+
+Errors are written to standard error and return a nonzero exit code.
+
+| Code | Meaning |
+| --- | --- |
+| `CS...` | Roslyn source diagnostics |
+| `CCSC000x` | Command-line, file, or configuration errors |
+| `CCSC1001` | Unsupported language construct or type |
+| `CCSC2xxx` | Backend or native linking failures |
+
+For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.

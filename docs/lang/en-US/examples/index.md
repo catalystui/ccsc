@@ -1,0 +1,98 @@
+# Examples and Verification
+
+## Hello World on Windows
+
+CCSC produces native code without requiring a managed execution environment. Programs may access native operating system functionality directly, without requiring managed bindings or runtime marshaling.
+
+For example, the following program writes a message directly to the Windows standard output handle:
+
+```csharp
+using CCSC;
+
+internal static class HelloWorldWindows {
+
+    [NativeImport("GetStdHandle")]
+    private static extern void* GetStdHandle(int standardHandle);
+
+    [NativeImport("WriteFile")]
+    private static extern int WriteFile(void* handle, byte* buffer, uint length, out uint written, void* overlapped);
+
+    [NativeImport("ExitProcess")]
+    private static extern void ExitProcess(uint code);
+
+    [NativeExport("start")]
+    internal static void Start() {
+        byte* message = stackalloc byte[] {
+            (byte)'H', (byte)'e', (byte)'l', (byte)'l', (byte)'o', (byte)',', (byte)' ',
+            (byte)'w', (byte)'o', (byte)'r', (byte)'l', (byte)'d', (byte)'!', 13, 10
+        };
+
+        int ok = WriteFile(GetStdHandle(-11), message, 15, out uint written, null);
+
+        ExitProcess(ok != 0 && written == 15 ? 0u : 1u);
+    }
+
+}
+```
+
+Compile and execute the program:
+
+```powershell
+ccsc HelloWorldWindows.cs --exe --entry start --lib kernel32.lib -Oz
+.\HelloWorldWindows.exe
+```
+
+```text
+Hello, world!
+```
+
+The resulting executable requires Windows system libraries but does not require the .NET runtime or C runtime initialization.
+
+## Executable Size
+
+Initial Windows x64 experiments demonstrate that CCSC can produce small native executables from ordinary C# source code.
+
+| Program | Optimization | Executable size |
+| --- | --- | ---: |
+| Hello World | `-O0` | 2.5 KiB |
+| Hello World | `-Os` | 2.0 KiB |
+| Hello World | `-Oz` | 2.0 KiB |
+| ASCII Mandelbrot renderer | `-Oz` | 3.5 KiB |
+
+The Mandelbrot renderer performs double-precision floating-point calculations across a 100 × 40 character grid with up to 100 iterations per point. It uses nested loops, function calls, pointers, and stack-allocated buffers to generate its output.
+
+These measurements represent initial local experiments, not guaranteed executable sizes or comprehensive performance benchmarks. Output size depends on the target, compiler configuration, linker, optimization level, application functionality, and linked dependencies.
+
+
+The locally tested Mandelbrot renderer used the explicitly linked static support library `libcmt.lib` to resolve stack probing; it did not rely on managed execution. Its source is not currently included in the repository.
+
+## Repository Examples and Tests
+
+The repository includes source programs demonstrating supported language features.
+
+| Example | Description |
+| --- | --- |
+| [Main0.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Main0.cs) | Minimal function returning zero. |
+| [LocalAssignments.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs) | Variables, assignments, scopes, and conversions. |
+| [PrimitiveControlFlow.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs) | Arithmetic, operators, branching, and loops. |
+| [Procedures.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Procedures.cs) | Function calls, recursion, and native interoperability. |
+| [Memory.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Memory.cs) | Pointers, references, indirect storage, and stack allocation. |
+| [HelloWorld.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs) | Native output through the C standard library. |
+| [HelloWorldWindows.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorldWindows.cs) | Native Windows output without C runtime initialization. |
+
+Run the verification suite from the repository root:
+
+```powershell
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release
+```
+
+Verification includes LLVM IR generation and validation, compiler diagnostics, native object generation, and execution through linked native callers.
+
+Native execution tests require an appropriate host C compiler. Set the `CC` environment variable to select an alternative configured toolchain where applicable.
+
+
+The tests exercise positive and negative source cases, portable IR reparsing, 32- and 64-bit pointer layouts, and linked native execution. On Windows, native tests can discover the installed C++ toolchain automatically. In Rider, use the Automatic test session platform. Floating-point remainder may require `-lm` on Linux.
+
+These checks do not establish complete language or platform coverage. No CI status is asserted here.
+
+For build requirements see [Getting Started](../getting-started/index.md).

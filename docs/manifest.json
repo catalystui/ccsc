@@ -1,0 +1,36 @@
+{
+    "navigation": [
+        {
+            "title": "Overview",
+            "path": "/",
+            "alignment": "block",
+            "children": [
+                {
+                    "title": "Assumptions",
+                    "path": "/assumptions",
+                    "alignment": "block"
+                }
+            ]
+        },
+        {
+            "title": "Getting Started",
+            "path": "/getting-started",
+            "alignment": "block"
+        },
+        {
+            "title": "Examples and Verification",
+            "path": "/examples",
+            "alignment": "block"
+        },
+        {
+            "title": "Language Reference",
+            "path": "/language-reference",
+            "alignment": "block"
+        },
+        {
+            "title": "Compiler Reference",
+            "path": "/compiler-reference",
+            "alignment": "block"
+        }
+    ]
+}

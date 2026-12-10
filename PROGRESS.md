@@ -1,7 +1,7 @@
 # Catalyst C# Compiler progress
 
 `ccsc` targets an unmanaged subset of C#. Generated code uses the host C calling convention and requires no .NET runtime
-or garbage collector. See the [README](README.md) for build and usage instructions.
+or garbage collector. See the [documentation](docs/lang/en-US/index.md) for build and usage instructions.
 
 ## Supported today
 
@@ -37,7 +37,7 @@ or garbage collector. See the [README](README.md) for build and usage instructio
 
 The smallest example is [Main0.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Main0.cs). Its parameterless `Main`
 returns zero. The [corresponding test](Catalyst.CCSC/Catalyst.CCSC.Tests/Main0Tests.cs) checks the emitted object and
-LLVM IR. Producing a runnable executable still requires a separate link step.
+LLVM IR. This example uses an integer-returning entry point and can be linked externally. Direct Windows executable generation uses a parameterless void entry point as described below.
 
 [LocalAssignments.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs) exercises sibling scopes, chained
 assignment, and numeric conversions. Its [tests](Catalyst.CCSC/Catalyst.CCSC.Tests/LocalAssignmentsTests.cs) check
@@ -77,6 +77,15 @@ and check diagnostics for inaccessible, ambiguous, unsupported, and invalid call
 unaligned storage, ref returns, overloads, evaluation order, stack lifetime,
 C interoperability and rejected programs. They reparse portable IR and
 evaluate pointer-size expressions under 32-bit and 64-bit layouts.
+
+## Phase 6.5 — Native executable output and optimization
+
+- [x] Select native optimization levels O0, O1, O2, O3, Os, and Oz.
+- [x] Emit Windows x64 console executables with an explicit exported entry point and selected native import libraries.
+- [x] Discover the installed Visual Studio C++ toolchain and preserve Win64 unwind information.
+- [x] Include [HelloWorldWindows.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorldWindows.cs), which calls Windows APIs directly.
+
+Local experiments produced 2 KiB Hello World and 3.5 KiB Mandelbrot executables. These are example measurements, not comprehensive verification. Compiler-generated platform support such as `__chkstk` may require explicit library linkage.
 
 ## Planned features
 

@@ -1,0 +1,55 @@
+# Assumptions
+
+## Design Philosophy
+
+CCSC is founded on the principle that the expressiveness of a programming language and the execution model of its compiled programs are separate concerns.
+
+High-level language constructs do not inherently require high-level execution overhead. Where a construct can be resolved at compile time, CCSC aims to resolve it at compile time. Where an abstraction can be represented through native operations, CCSC aims to represent it through native operations.
+
+The compiler draws inspiration from the foundational concepts established by the [Foundational Definitions Specification (FDEFSPEC)](https://catalystui.org/specifications/languages/fdefspec/) and [Foundational Relations Specification (FRELSPEC)](https://catalystui.org/specifications/languages/frelspec/).
+
+Its primary design objectives are:
+
+- **Expressiveness** — Preserve modern C# syntax and applicable language semantics.
+- **Performance** — Generate efficient native machine code through LLVM.
+- **Minimalism** — Avoid mandatory runtime dependencies and unnecessary execution overhead.
+- **Interoperability** — Provide direct compatibility with native C ABI libraries and operating system services.
+- **Portability** — Preserve an independently consumable intermediate representation without tying source code to a particular instruction set.
+- **Explicitness** — Provide developers with direct control over memory, resource ownership, and execution.
+
+
+## Compilation Model
+
+CCSC separates source semantics, portable intermediate representation, and target-specific machine code generation.
+
+<div style="box-sizing:border-box;padding:1rem;border:1px solid color-mix(in srgb, currentColor 19%, transparent);border-radius:12px;background:color-mix(in srgb, currentColor 3%, transparent);margin:1rem 0;text-align:center;">
+<div style="max-width:30rem;margin:auto;">
+<div style="padding:0.65rem;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:6px;"><strong>C# source</strong><br/><small>One or more source files</small></div>
+<div style="padding:0.3rem 0;opacity:0.75;" aria-hidden="true">↓</div>
+<div style="padding:0.65rem;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:6px;"><strong>Roslyn</strong><br/><small>Parsing, binding, and semantic validation</small></div>
+<div style="padding:0.3rem 0;opacity:0.75;" aria-hidden="true">↓</div>
+<div style="padding:0.65rem;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:6px;"><strong>Verified portable LLVM IR</strong><br/><small>Independent output contract</small></div>
+<div style="padding:0.3rem 0;opacity:0.75;" aria-hidden="true">↓</div>
+<div style="padding:0.65rem;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:6px;"><strong>LLVM target and optimization</strong><br/><small>Target triple, layout, and native object emission</small></div>
+<div style="padding:0.3rem 0;opacity:0.75;" aria-hidden="true">↓</div>
+<div style="padding:0.65rem;border:1px solid color-mix(in srgb, currentColor 22%, transparent);border-radius:6px;"><strong>Native linker</strong><br/><small>Executable or application integration</small></div>
+</div>
+</div>
+
+The compiler is itself written in ordinary .NET C#. Its dependencies do not imply corresponding dependencies in the programs it generates.
+
+## Execution and Memory
+
+Unsafe contexts are implicit in CCSC source. Raw pointers do not carry automatic lifetime or bounds checks. The application establishes valid storage, extents, ownership, and resource lifetimes.
+
+Managed execution, garbage collection, automatic reference counting, runtime reflection, runtime type identification, and implicit boxing are not part of the intended execution model. Compile-time type information and native dispatch are compatible with that model; future object and interface layouts are not yet established contracts.
+
+Native platform support routines may still be necessary. For example, Windows stack probing protects stack growth and must not be removed merely to eliminate a linker dependency. Explicitly selected native libraries and operating system APIs remain available.
+
+## Portability and Interoperability
+
+Portable IR is emitted before a target triple, data layout, or native optimization is applied. Pointer strides and sizes depend on the consuming target's layout. Current pointer support is limited to integral 32- and 64-bit pointers. Backend availability is not proof of correct execution on every target.
+
+Native calls use the supported target's C calling convention without marshaling. Signatures must match the actual native ABI; exact numeric widths, alignment, calling conventions, and ownership remain important.
+
+See the [Language Reference](../language-reference/index.md) and [Compiler Reference](../compiler-reference/index.md) for current behavior and limitations.

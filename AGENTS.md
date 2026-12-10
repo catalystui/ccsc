@@ -105,6 +105,10 @@ No additional context.
 - LLVM 23 size modes currently use an O2 pass pipeline with `optsize` (`Os`) or `optsize` and `minsize` (`Oz`) attributes. Do not misrepresent the current implementation as a distinct LLVM `default<Oz>` pipeline.
 - Known issue: Windows stack allocation may generate `__chkstk`; explicitly linking a compatible support library (e.g. `--lib libcmt.lib` in the owner's tested workflow) can resolve it. Do not make this a mandatory default or suppress stack probing. No intrinsic heap allocator or managed standard library exists.
 
+### Documentation layout
+
+- Website documentation lives in `docs/lang/en-US/`, with `docs/manifest.json` defining navigation and `"alignment": "block"` on each page. README.md is a concise human-facing introduction and quick start; detailed usage, language contracts, compiler options, and examples belong in website documentation. Synchronize affected documentation with approved changes under Section 3. Use relative links between documentation pages and absolute GitHub links for repository files outside the documentation tree.
+
 ### Build and verification
 
 - .NET 11 SDK; existing NativeAOT prerequisites and target toolchain. Package versions are defined by the project files. `dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release`; `dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release`; `dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release` from repository root.
