@@ -17,10 +17,10 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | `ref`, `out`, and `in` parameters | Implemented |
 | Reference locals and returns | Implemented |
 | `sizeof` and `stackalloc` | Implemented |
-| Field-only classes with primitive instance fields | Implemented |
+| Source classes with primitive or source-class reference fields | Implemented |
 | Structures | Planned |
-| Instance methods | Planned |
-| Constructors and properties | Planned |
+| Nonvirtual instance methods and instance constructors | Implemented for the subset below |
+| Properties | Planned |
 | Operator overloading | Planned |
 | Compiler-directed object storage and borrowing | Implemented for the subset below |
 | Single inheritance and virtual dispatch | Planned |
@@ -56,7 +56,7 @@ Heap allocation may be provided through native library imports. CCSC does not cu
 
 ### Compiler-directed object storage
 
-Source classes can have primitive instance fields, an implicit parameterless constructor, and ordinary field initializers in a construction expression. Each construction starts with zero-valued fields. Initializer expressions run once in source order, even when the object itself disappears.
+Source classes can have primitive and nullable source-class fields, instance constructors without explicit constructor initializers, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
 
 ```csharp
 internal sealed class Counter {
@@ -82,19 +82,24 @@ Before LLVM lowering, CCSC examines Roslyn's bound operations and symbols across
 
 | What the compiler can establish | Representation and lifetime |
 | --- | --- |
-| A discarded construction or unused local has no observable identity | No object storage. Initializer side effects still execute. |
-| A local initialized with `new` is used only through its fields | Independent slots for referenced fields. LLVM can promote these to SSA values and choose registers. Physical register allocation is target-dependent. |
+| A discarded construction or unused local uses an implicit constructor and has no observable identity | No object storage. Initializer side effects still execute. |
+| An implicitly constructed local and its proven aliases are used only to access fields | Independent slots for referenced fields. LLVM can promote these to SSA values and choose registers. Physical register allocation is target-dependent. |
 | One materialized construction or factory call site fits the current invocation | A typed frame slot. All exits from the invocation release its storage implicitly. |
-| Several materialized sites belong to the same invocation | A fixed-size frame region with a distinct, typed member for each site. LLVM lays out the members and their padding. There is no arena allocator or cursor. |
+| Several materialized sites belong to the same invocation | A fixed-size frame region with a distinct, typed member for each site. LLVM lays out the members and their padding. Loop-carried references can require additional slots as described below. |
 | A factory returns a fresh object | The caller passes a hidden result address. A factory may forward that destination or construct into it and return a stable local alias. |
 | A call only needs access to an existing object | By-value internal parameters borrow the object. A result may select an unrebound input parameter or an immutable static object. No retain, release, or atomic operation is emitted. |
-| A `static readonly` field is initialized directly with `new()` of its own class, with only readonly instance fields and no initializers | Each such static field has a distinct immutable object with program lifetime. Reading it requires no runtime initialization. |
+| A `static readonly` field is initialized directly with `new()` of its own class, with only readonly primitive instance fields and supported constant declaration initializers | Each such static field has a distinct immutable object with program lifetime. Reading it requires no runtime initialization. |
 
-Materialized objects with observable identity have distinct addresses while live, even when their classes are empty. Entry-block storage bounds repeated construction by the number and sizes of proven sites per invocation. Initialization still runs at each evaluation. If an enclosing loop could retain a previous reference in an outer binding, compilation fails. The check is conservative and may reject unrelated assignments in that loop. Large fixed frames and recursion still consume the target's stack.
+Materialized objects have distinct addresses while simultaneously live, including empty objects. Roslyn control flow and interprocedural reference summaries distinguish fresh results, borrowed inputs, and references reached through fields. An internal method can conditionally return a fresh object in its caller's destination or return an existing reference. Each recursive invocation owns its frame.
 
-**Current boundaries.** Object types are internal to the generated call graph. Native signatures, raw pointers to object references, by-reference object bindings, and interior field references are unsupported. So are nullable object values, reference-valued instance fields, user-defined constructors, field declaration initializers, and mixed fresh/borrowed returns. A static object may be shared because it is immutable. Mutable concurrent ownership has no implementation.
+For repeated construction, the compiler accounts for earlier objects that can still be reached when execution returns to a site.
 
-A factory with an unknown result origin, or a construction whose references may survive the available storage, receives a diagnostic. Heap allocation with static release, dynamic arenas, reference counting and its optimization, cycles, weak references, finalization, and exception unwinding remain unimplemented. Future heap and reclamation policies belong at the bound-operation ownership and escape analysis, before references become LLVM pointers. The current subset emits no dynamic lifetime operations at any optimization level.
+- A site with one surviving owner can select between two slots by comparing the owner's address. Temporary aliases and borrowed calls need no count.
+- For several independently reassigned owners, a region can reserve one slot per possible surviving binding plus a slot for construction. Separate non-atomic counts track owning locals and stable member bindings. An assignment that changes the reference retains the new region member and releases the old one. Equal values skip both operations. A recognized local move followed by clearing the source transfers its ownership. A zero count permits slot reuse.
+- When edges stay within one loop iteration's group of objects, external owners keep the entire group live. The group's storage can be reused once its last external owner disappears, even if members point to one another.
+- For supported cross-iteration chains, a proven trip bound permits sequential construction into a fixed-size region. The invocation reclaims the whole region on exit. Recursion and large regions still consume target stack space.
+
+Object layout and hidden caller storage are private to compiled methods. Native object signatures, unsafe interior escapes, finalizers, weak references, exception unwinding, and mutable cross-thread ownership remain outside the subset. Complex interprocedural member writes and graphs without a proven capacity or safe reuse point can receive a diagnostic. A future heap policy belongs in the bound-operation storage plan, before the emitter chooses an address. The present compiler supplies no heap allocator.
 
 ## Primitive Types
 

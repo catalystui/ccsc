@@ -17,14 +17,14 @@
 
 ## About CCSC
 
-The Catalyst C# Compiler (`ccsc`) compiles an unmanaged subset of modern C# directly into LLVM IR and native machine code. It combines the expressiveness of C# with direct native memory access, compiler-directed object storage, and native C ABI interoperability, without requiring the .NET runtime or a garbage collector in generated programs.
+The Catalyst C# Compiler (`ccsc`) compiles a subset of modern C# directly into LLVM IR and native machine code. It combines the expressiveness of C# with direct native memory access, compiler-directed object storage, and native C ABI interoperability, without requiring the .NET runtime or a garbage collector in generated programs.
 
 CCSC is developed as part of the [CatalystUI](https://catalystui.org/) ecosystem. It is not a replacement for the managed .NET ecosystem.
 
 ## Development Status
 
 > [!NOTE]
-> CCSC is in early experimental development. Primitive operations, control flow, static methods, pointers, references, and optimized native output are implemented. Field-only classes support construction, aliasing, and [compiler-directed lifetimes](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage). Heap-backed objects, structures, instance methods, inheritance, interfaces, and compile-time generics remain unimplemented. Language coverage and ABI stability are not yet guaranteed.
+> CCSC is in early experimental development. Primitive operations, control flow, static methods, pointers, references, and optimized native output are implemented. Source classes support constructors, instance methods, nullable reference fields, and [compiler-directed lifetimes](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage). The compiler can reuse bounded frame storage for shared objects and closed cyclic graphs. Heap-backed objects, structures, inheritance, interfaces, and compile-time generics remain unimplemented. Language coverage and ABI stability are not yet guaranteed.
 
 ## Native Execution
 
