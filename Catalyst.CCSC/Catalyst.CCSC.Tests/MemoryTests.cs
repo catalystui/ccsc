@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 
 using LLVMSharp.Interop;
 
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
@@ -147,6 +149,10 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<50000;i++) for(int j=0;j<50000;j++) x=new C {next=x}; } }", "portable index", "CCSC1002")]
         [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<400000000;i++) x=new C {next=x}; } }", "32-bit object size", "CCSC1002")]
         [DataRow("class A { public int x; } class C { readonly A child; C(A a) { child=a; } static readonly C root=new C(new A()); }", "immutable object", "CCSC1001")]
+        [DataRow("class C { C next; static void Bad(int n) { C x=null; if(n>32)return; n=100000; for(int i=0;i<n;i++)x=new C{next=x}; } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad(int n) { C x=null; while(n-->0) { C y=new C{next=x}; if(x!=null && n>1)x.next=null; x=y; } } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad() { C a=null,b=null; for(int i=0;i<150000000;i++) { a=new C{next=a}; b=new C{next=b}; } } }", "combined object frame", "CCSC1002")]
+        [DataRow("class C { static readonly C First=Second; static readonly C Second=new C(); }", "immutable object", "CCSC1001")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -284,6 +290,190 @@ namespace Catalyst.CCSC.Tests {
                                       }
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task CompareOwnershipWithDotNet(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "stable.obj" : "stable.o");
+            string[] inputs = [ ProgramFile("Stability.cs"), ProgramFile("Graphs.cs") ];
+            Assert.AreEqual(0, await Program.Main([ .. inputs, optimization, "-o", obj ]));
+
+            // Compile the identical source under CLR object identity and lifetime semantics.
+            string oracle = """
+                namespace CCSC {
+                    public sealed class NativeExportAttribute(string name) : System.Attribute {}
+                }
+                public static class Oracle {
+                    public static int[] Run(int n, uint seed) => [
+                        Graphs.Check(n), Graphs.LoopScope(n), Graphs.FieldOwner(n), Graphs.Snapshots(n), Graphs.Loop(n),
+                        Graphs.NestedGraphs(n), Graphs.Bounded(n), Graphs.SeparateGroups(n), Graphs.Wrapped(n),
+                        Graphs.Overwrite(n), Graphs.RecursiveGraph(n), Graphs.Branches(n), Graphs.SlidingCycle(n), Graphs.Churn(n, seed),
+                        Stability.Projection(n), Stability.Unobserved(n), Stability.Provenance(n), Stability.Configuration(n),
+                        Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed)
+                    ];
+                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n)];
+                }
+                """;
+            CSharpCompilation compilation = CSharpCompilation.Create("OwnershipOracle",
+                [ CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[0])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[1])), CSharpSyntaxTree.ParseText(oracle) ],
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using MemoryStream image = new();
+            Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
+            Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Type type = System.Reflection.Assembly.Load(image.ToArray()).GetType("Oracle")!;
+            Func<int, uint, int[]> reference = type.GetMethod("Run")!.CreateDelegate<Func<int, uint, int[]>>();
+            Func<int, uint, int[]> stress = type.GetMethod("Stress")!.CreateDelegate<Func<int, uint, int[]>>();
+
+            string caller = PathInOutput("compare.c");
+            File.WriteAllText(caller, """
+                #include <stdio.h>
+                #include <stdint.h>
+                #ifdef _WIN32
+                #include <windows.h>
+                #define WORKER DWORD WINAPI
+                #else
+                #include <pthread.h>
+                #define WORKER void *
+                #endif
+                extern int graphs(int), loop_scope(int), field_owner(int), snapshots(int), graph_loop(int), nested_graphs(int),
+                    bounded(int), separate_groups(int), wrapped(int), overwrite(int), recursive_graph(int), branches(int), sliding_cycle(int),
+                    churn(int,unsigned), projection(int), unobserved(int), provenance(int), configuration(int), observe(int,unsigned),
+                    window(int,unsigned), ranges(int), copies(int,unsigned);
+                static int results[4][3];
+                static WORKER run(void *arg) {
+                    int k = (int)(uintptr_t)arg, n = 500000 + k;
+                    results[k][0] = window(n, k);
+                    results[k][1] = observe(n, k);
+                    results[k][2] = configuration(n);
+                    return 0;
+                }
+                int main(void) {
+                    unsigned seed = 1847;
+                    for (int i = 0; i < 4096; ++i) {
+                        seed = seed * 1664525u + 1013904223u;
+                        int n = (int)((seed >> 8) % 562) - 50;
+                        int values[] = {graphs(n),loop_scope(n),field_owner(n),snapshots(n),graph_loop(n),nested_graphs(n),bounded(n),
+                            separate_groups(n),wrapped(n),overwrite(n),recursive_graph(n),branches(n),sliding_cycle(n),churn(n,seed),
+                            projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed)};
+                        for (size_t j = 0; j < sizeof(values)/sizeof(values[0]); ++j) printf("%d%c",values[j],j+1==sizeof(values)/sizeof(values[0])?'\n':' ');
+                    }
+                #ifdef _WIN32
+                    HANDLE threads[4];
+                    for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,run,(void*)i,0,NULL))) return 1;
+                    if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
+                    for (int i=0;i<4;i++) CloseHandle(threads[i]);
+                #else
+                    pthread_t threads[4];
+                    for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,run,(void*)i)) return 1;
+                    for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
+                #endif
+                    for (int i=0;i<4;i++) printf("%d %d %d\n", results[i][0],results[i][1],results[i][2]);
+                    return 0;
+                }
+                """);
+            using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
+            uint seed = 1847;
+            for (int i = 0; i < 4096; i++) {
+                seed = unchecked(seed * 1664525u + 1013904223u);
+                int n = (int) ((seed >> 8) % 562) - 50;
+                Assert.AreEqual(string.Join(" ", reference(n, seed)), rows.ReadLine(), $"{optimization}, i={i}, n={n}, seed={seed}");
+            }
+            for (int i = 0; i < 4; i++) {
+                Assert.AreEqual(string.Join(" ", stress(500000 + i, (uint) i)), rows.ReadLine(), $"Worker {i}");
+            }
+            Assert.IsNull(rows.ReadLine());
+        }
+
+        [TestMethod]
+        public async Task StabilizedStorageLayouts() {
+            string ir = PathInOutput("stable.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Stability.cs"), "--ir-only", "-o", ir ]));
+            foreach (int bits in new[] { 32, 64 }) {
+                using LLVMContextRef context = LLVMContextRef.Create();
+                using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+                module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
+                Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+                string Function(string name) => module.GetNamedFunction(name).PrintToString();
+                Assert.DoesNotContain("getelementptr", Function("projection"));
+                Assert.Contains("select i1", Function("projection"));
+                Assert.DoesNotContain("object.", Function("unobserved"));
+                Assert.DoesNotContain("region.", Function("copies"));
+                Assert.Contains("region.objects = alloca [18 x", Function("ranges"));
+                Assert.Contains("region.objects = alloca [3 x", Function("window"));
+                Assert.Contains("shl i64", Function("observe"));
+                Assert.DoesNotContain("region.counts", Function("observe"));
+                Assert.Contains("@ccsc.static.Root", module.GetNamedGlobal("ccsc.static.Linked").PrintToString());
+                Assert.AreEqual(IntPtr.Zero, module.GetNamedGlobal("ccsc.static.Alias").Handle);
+                LLVMTypeRef array = module.GetNamedFunction("window").EntryBasicBlock.FirstInstruction.AllocatedType;
+                Assert.AreEqual(6UL * (ulong) (bits / 8), module.DataLayoutObject.ABISizeOfType(array));
+            }
+        }
+
+        [TestMethod]
+        [DataRow(63)]
+        [DataRow(64)]
+        public async Task OccupancyMaskBoundary(int owners) {
+            string source = PathInOutput("slots.cs"), ir = PathInOutput("slots.ll");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "slots.obj" : "slots.o");
+            System.Text.StringBuilder code = new("class N { public N Next; public int Id; } class Slots { static void Set(N to, N from) { to.Next=from; } [CCSC.NativeExport(\"check_slots\")] static int Run(int n) {");
+            for (int i = 0; i < owners; i++) {
+                code.Append($"N a{i}=new N();");
+            }
+            code.Append("for (int i=0;i<n;i++) { N x=new N { Id=i };");
+            for (int i = 0; i < owners; i++) {
+                code.Append($"if (i%{owners}=={i}) Set(a{i},x);");
+            }
+            code.Append("} int sum=0;");
+            for (int i = 0; i < owners; i++) {
+                code.Append($"N p{i}=a{i}.Next; if (p{i}!=null) sum+=p{i}.Id;");
+            }
+            File.WriteAllText(source, code.Append("return sum; } }").ToString());
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "--emit-ir", ir, "-o", obj ]));
+            string text = File.ReadAllText(ir);
+            Assert.Contains($"region.objects = alloca [{owners + 1} x", text);
+            Assert.AreEqual(owners == 63, text.Contains("shl i64", StringComparison.Ordinal));
+            string caller = PathInOutput("slots.c");
+            File.WriteAllText(caller, $"extern int check_slots(int); int main(void) {{return check_slots(4096)!={owners * (8191 - owners) / 2};}}");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        public async Task WindowsEntryTermination() {
+            if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) {
+                Assert.Inconclusive("Requires a Windows x64 loader and linker.");
+            }
+            string source = PathInOutput("Entry.cs");
+            foreach (bool explicitExit in new[] { true, false }) {
+                string exe = PathInOutput(explicitExit ? "exit.exe" : "return.exe");
+                string import = explicitExit ? "[CCSC.NativeImport(\"ExitProcess\")] static extern void Exit(uint code);" : "";
+                string body = explicitExit ? "Exit(37u);" : "";
+                File.WriteAllText(source, $"class Entry {{ {import} [CCSC.NativeExport(\"start\")] static void Start() {{ {body} }} }}");
+                string[] libraries = explicitExit ? [ "--lib", "kernel32.lib" ] : [];
+                Assert.AreEqual(0, await Program.Main([ source, "--exe", "--entry", "start", .. libraries, "-Oz", "-o", exe ]));
+                using System.Diagnostics.Process child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = false })!;
+                using System.Threading.CancellationTokenSource timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                try {
+                    await child.WaitForExitAsync(timeout.Token);
+                } catch (OperationCanceledException) when (!child.HasExited) {
+                    try {
+                        Assert.Fail($"{exe} still running with {child.Threads.Count} threads after cancellation.");
+                    } finally {
+                        child.Kill(true);
+                        await child.WaitForExitAsync();
+                    }
+                }
+                // A void return has no specified process status.
+                if (explicitExit) {
+                    Assert.AreEqual(37, child.ExitCode);
+                }
+            }
         }
 
         [TestMethod]

@@ -69,14 +69,14 @@ namespace Catalyst.CCSC.Frontend {
         // whose destination must be supplied by a caller. At a call, substitute actuals for formals.
         // A field path is rooted in a formal parameter or this. A repeated read
         // operation widens the path so recursive summaries converge.
-        private sealed record ReadPath(int? Receiver, IFieldReferenceOperation Read, ReadPath? Parent = null) {
-            internal ReadPath Append(IFieldReferenceOperation read) {
+        private sealed record ReadPath(int? Receiver, IFieldReferenceOperation Read, ReadPath? Parent = null, IOperation? Via = null) {
+            internal ReadPath Append(IFieldReferenceOperation read, IOperation? via) {
                 for (ReadPath? current = this; current != null; current = current.Parent) {
-                    if (current.Read == read) {
+                    if (current.Read == read && current.Via == via) {
                         return new(null, read);
                     }
                 }
-                return new(Receiver, read, this);
+                return new(Receiver, read, this, via);
             }
         }
 
@@ -387,10 +387,13 @@ namespace Catalyst.CCSC.Frontend {
                 return true;
             }
 
-            internal Origins Source(Capture capture) => Resolve(Value(capture.Source), capture.Path);
+            internal Origins Source(Capture capture) => Resolve(Value(capture.Source), capture.Path, capture.Call);
 
-            private Origins Resolve(Origins root, ReadPath? path) {
-                return path == null ? root : ReadMember(Resolve(root, path.Parent), path.Read);
+            private Origins Resolve(Origins root, ReadPath? path, IOperation call) {
+                // Bind the first step to this call, retaining the distinct
+                // inner call sites for subsequent steps. The set of pairs
+                // (read, call) is finite even across recursive summaries.
+                return path == null ? root : ReadMember(Resolve(root, path.Parent, call), path.Read, path.Parent == null ? call : path.Via);
             }
 
             private bool WriteMember(IOperation? receiver, IFieldSymbol field, Origins value) {
@@ -403,17 +406,17 @@ namespace Catalyst.CCSC.Frontend {
 
             // A formal may alias another formal but cannot alias an unrelated
             // allocation in this invocation. Only published writes can affect it.
-            private Origins ReadMember(Origins receiver, IFieldReferenceOperation read) {
+            private Origins ReadMember(Origins receiver, IFieldReferenceOperation read, IOperation? via = null) {
                 IFieldSymbol field = read.Field;
                 Origins value = new() { Interior = true, Null = true };
                 foreach (IOperation site in receiver.Sites) {
                     value.Merge(Member(site, field));
                 }
                 foreach (int argument in receiver.Arguments) {
-                    value.Reads.Add(new(argument, read));
+                    value.Reads.Add(new(argument, read, Via: via));
                 }
                 foreach (ReadPath path in receiver.Reads) {
-                    value.Reads.Add(path.Append(read));
+                    value.Reads.Add(path.Append(read, via));
                 }
                 if (receiver.Unknown) {
                     value.Reads.Add(new(null, read));
@@ -463,7 +466,7 @@ namespace Catalyst.CCSC.Frontend {
                         Origins Actual(int ordinal) => Value(ordinal < 0 ? call.Instance : call.Arguments.First(a => a.Parameter!.Ordinal == ordinal).Value);
                         Origins actual = new() { Static = result.Static, Null = result.Null, Interior = result.Interior, Unknown = result.Unknown };
                         foreach (ReadPath path in result.Reads) {
-                            actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path));
+                            actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path, call));
                         }
                         if (result.Sites.Count != 0) {
                             actual.Sites.Add(call);

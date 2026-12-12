@@ -147,7 +147,7 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 
 ### Follow-up analysis
 
-The following changes passed Release builds. The execution and measurement results above predate these changes.
+The following changes originally had build evidence only. See the stabilization results below for subsequent verification.
 
 - Nested field reads retain the original argument or receiver. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads.
 - Scalar replacement covers eligible instance methods and field-only conditional aliases. Read-only loop owners propagate required fields backwards through copies and preserve nullness without counts.
@@ -172,6 +172,21 @@ The following changes passed Release builds. The execution and measurement resul
 - Branch comparisons refine bounds on unchanged integer inputs. A join widens to cover all incoming ranges before the compiler sizes the region.
 - A local reachability walk removes unobserved reference stores, including closed cycles between stable locals. Observed components keep their links.
 
+### Stabilization from `18eb54d`
+
+The unchanged Release suite on macOS ARM64 passed 96 tests with two Windows-only skips. Review of the 28 commits after `a8af04b` exposed a precision defect in nested borrows. Two distinct calls to the same field reader widened as though the path were recursive. The summary now distinguishes bound reads by their call sites.
+
+After the fix, 109 tests passed with three Windows-only skips. The differential test compiles the same Graphs and Stability sources with Roslyn for .NET and with CCSC for native execution. At O0, O1, O2, O3, Os and Oz each run matched 22 results for 4,096 seeded inputs plus three results on each of four concurrent workers (540,744 comparisons). Each level processes 2,000,006 generations per stress workload. New checks cover mask capacities 64 and 65, guarded bounds, aggregate overflow, static aliases, nested borrows, recursion, snapshots, conditional receivers, closed links and circular regions.
+
+Run from the root with PowerShell 7.3 or later and LLVM 23 tools on PATH.
+
+```powershell
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release
+pwsh -NoProfile -File Catalyst.CCSC/Catalyst.CCSC.Tests/VerifyPortable.ps1
+```
+
+The independent script assembled 12 modules, verified portable IR and optimized 32-/64-bit layouts, and generated 36 objects for i386 Linux, x64 Linux and x64 Windows. Only the ARM64 macOS host executed native code. The Windows-only termination probe compares an explicit ExitProcess status with a bare void entry return under a timeout. It has not run here.
+
 ### Pre-heap scope and limits
 
 | Boundary | Consequence |
@@ -181,7 +196,7 @@ The following changes passed Release builds. The execution and measurement resul
 | Reclamation | Closed groups and proven generation windows support cycles. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
 | Platform | A portable size bound cannot establish available thread stack space. Recursion still needs call frames. Runtime-sized object arenas need a backing source, safe extent and failure policy. |
 | Language and runtime | Mutable cross-thread publication, finalizers and exception cleanup have no supported contract. The private region policies assume thread confinement. |
-| Verification | The follow-up work has build evidence only. Its IR validity, native behavior, timing, stack use and binary sizes remain unverified. Windows process termination is still unresolved. |
+| Verification | Windows process termination remains unresolved. Cross-target objects and layout checks do not establish native behavior. |
 
 Heap work remains deferred. A growable provider would address variable live demand and independently lived objects. It would still need correct reachability, ownership transfer, failure handling and reclamation. The analysis and storage decisions are described in the [architecture notes](docs/lang/en-US/assumptions/index.md#execution-and-memory).
 
