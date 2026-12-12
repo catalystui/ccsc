@@ -97,31 +97,57 @@ CCSC compiles source classes with primitive and reference fields, instance const
 
 Before the bounded graph extension, the Windows x64 Release suite passed all 83 tests with .NET SDK 11.0.101. Native ownership examples ran at all six optimization levels. The 32-bit checks verified IR layout only.
 
-The bounded graph extension adds caller storage for reachable fresh nodes, distinct slots for simultaneously live result candidates, and propagation of reference writes through stable parameters. It also adds scalar lowering for eligible constructors, constant constructor evaluation for immutable statics, frame slot reuse across statements, checked region accounting and reuse of bounded inner graphs confined to an outer iteration.
+### Verified scope
 
-[Graphs.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Graphs.cs) exercises fresh children, alternative roots, interior results, forwarded writes, constructor effects and a million graph generations. On macOS ARM64 these positive cases passed at all six optimization levels. The initial extended suite passed 85 tests with two Windows-only skips.
+[Graphs.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Graphs.cs) exercises caller-owned children and alternative roots, embedded borrows, independent receivers, interior returns, static graph identity, recursive forwarding, constructor effects, nested exits and deterministic reassignment. The [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) describes the storage proofs. The [architecture notes](docs/lang/en-US/assumptions/index.md#execution-and-memory) distinguish ownership from backing storage.
 
-Native boundary cases on macOS ARM64 exercised 255 simultaneous owners with byte counters and 256 with 16-bit counters, including repeated release and reuse.
+- On macOS ARM64, the Release suite went from 79 passes, two stale rejection failures and two Windows-only skips at `e254c1b` to 96 passes, zero failures and the same two skips. The fresh-child and alternative-result cases now execute natively. A constructor that wraps an input is also covered positively.
+- The graph, ownership and cycle callers ran at O0, O1, O2, O3, Os and Oz. Tests exercise a million graph generations, two-slot reuse for a temporary cross-generation cycle, and 255 and 256 simultaneous owners at the byte-counter boundary. The counter boundary cases ran at O0. Negative cases cover a skipped reset, wrapping final induction updates and excessive capacity products.
+- Separate local checks compared 14 exported operations against conventional .NET for 4,096 seeded inputs per optimization level. All 344,064 results matched. Eight concurrent callers exercised separate invocation storage and immutable globals at each level. This does not test mutable cross-thread sharing.
+- LLVM 23.1.6 independently assembled and verified 11 portable fixture modules, verified O2 output under 32- and 64-bit layouts, and emitted i386 Linux, x86-64 Linux and Windows x64 objects from portable IR. Graphs.cs produced identical portable IR at all levels. Only macOS ARM64 executed natively.
+- In separate fault-injection copies of the IR, forcing invalid count or search state reached the overflow, underflow and exhaustion branches at LLVM code-generation levels 0 and 2. The guard under observation returned a sentinel instead of executing its trap. The committed boundary tests use valid inputs.
+- The empty Windows entry lowered to a single `retq` with LLVM's Windows x64 object backend. The cause of the earlier process lifetime issue remains unknown. The Hello World Windows source produced byte-identical portable IR and host Oz objects before and after this pass. The Windows PE size, imports, unwind records and termination were not retested here.
 
-[OwnershipBench.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/OwnershipBench.cs) compares the same selection and arithmetic using six representations. Eligible read-only loop owners now carry primitive fields and nullness across iterations. Native tests exercise conditional publication, clearing and initializer effects. LLVM O2 removes the remaining scalar slots in the shared benchmark.
+### Ownership measurements
 
-Receiver-specific field analysis and call summaries track borrowed fields in fresh results. Graphs.cs exercises wrapped arguments, forwarded children and independent same-field reads across all six native optimization levels.
+The [benchmark](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/OwnershipBench.cs) and [native driver](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/OwnershipBench.c) compute the same two selected values and checksum in six ways. The driver checks results against the primitive version for lengths 0 through 999. Times are median CPU nanoseconds per source iteration over seven batches of 10,004,950 iterations per case, with no per-iteration instrumentation. These are local measurements on an Apple M4 Max, macOS 27.2.1, .NET SDK 11.0.101 Release apphost, LLVMSharp 23.1.5 and Apple Clang 21.0.0 linking the driver at O2. Both compilers consumed the same benchmark source. The baseline compiler was built at `e254c1b`.
 
-Recursive and mutually recursive graph forwarding share one finite destination across eligible tail calls. Native tests cover independent destinations and a negative case rejects recursive graph growth.
+| Level | Primitive | Scalar | Borrow | Factory | Shared before → after | Cycle before → after | Object bytes before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| O0 | 2.235 | 2.143 | 2.907 | 2.724 | 5.969 → 2.117 | 7.010 → 7.057 | 5520 → 4408 |
+| O1 | 0.587 | 0.500 | 0.467 | 0.471 | 1.072 → 0.641 | 1.102 → 1.053 | 1784 → 1512 |
+| O2 | 0.599 | 0.498 | 0.477 | 0.482 | 1.072 → 0.278 | 1.105 → 0.984 | 1760 → 2536 |
+| O3 | 0.585 | 0.495 | 0.491 | 0.499 | 1.006 → 0.235 | 1.099 → 1.042 | 1792 → 2544 |
+| Os | 0.626 | 0.517 | 0.509 | 0.512 | 1.363 → 0.311 | 1.543 → 1.337 | 1704 → 2448 |
+| Oz | 0.630 | 0.531 | 0.508 | 0.506 | 1.455 → 0.612 | 1.468 → 1.514 | 1632 → 1392 |
 
-Backward control-flow analysis removes overwritten bindings from the region owner set. The transfer example uses two slots without counters. Mutually exclusive factory and construction sites share compatible frame storage. Tests check IR and execute the branch and overwrite cases at all six levels.
+Primitive, Scalar, Borrow and Factory show current timings. These functions each used 24 ARM64 instructions at O2, with equivalent arithmetic and branch structure and different register assignments. None needed a stack frame. Small timing differences are sensitive to code placement and system load.
 
-Loop regions are partitioned by reference edges. A temporary cross-generation cycle ran for a million iterations in two slots without counts at all six levels. Negative cases exercise a continue path bypassing the reset.
+The shared case went from three 16-byte object slots and 12 counter bytes to two observed fields and two presence bits in scalar IR. LLVM removed the scalar slots. Vectorization increased O2 native stack use from 64 to 192 bytes on the long path and increased object size at O2, O3 and Os. Oz used no stack frame for this function. The cycle case retained three two-node groups, at most two surviving generations plus one under construction. Counter storage fell from 12 to 3 bytes. Its O2 and Oz native frames stayed at 112 bytes. The shared case went from two retain and four release sites to zero. The cycle case went from three retain and five release sites to three of each. These counts describe static IR sites. Execution frequency depends on input. Neither module used atomics or imported an allocator.
 
-Region bounds support guarded ascending and descending constant strides. Negative cases cover wrapping final updates, nested capacity overflow and portable size limits. CCSC1003 identifies an unproven retained-chain capacity.
+The linked driver remained 33,880 bytes at optimized levels and 34,008 bytes at O0. The object had no undefined symbols. The driver linked libSystem for its C harness. O2 peak driver RSS was 1,818,624 bytes for both builds. Median O2 compiler wall time over five fresh processes including IR output went from 0.41 to 0.42 seconds and median peak RSS from 145,915,904 to 147,357,696 bytes. Process RSS includes toolchain and loader costs.
 
-Immutable static graphs support shared constructor arguments, distinct equal-valued children and self-references. Native tests cover identity at all levels and reject a mutable child.
+Run the current benchmark on macOS from the repository root with PowerShell and the host C toolchain. To compare a baseline, repeat the loop with `$ccsc` pointing to the Release apphost built at `e254c1b`, keeping the driver and input source unchanged.
 
-Ownership exits and last-use copies are planned before LLVM emission. Native tests compare deterministic reassignment sequences to a scalar model and exercise repeated inner-region resets.
+```powershell
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release --no-build
+$ccsc = "./artifacts/bin/Catalyst.CCSC/release/ccsc"
+$programs = "Catalyst.CCSC/Catalyst.CCSC.Tests/Programs"
+foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
+    $out = "./artifacts/ownership-$level"
+    & /usr/bin/time -l $ccsc "$programs/OwnershipBench.cs" "-$level" --emit-ir "$out.ll" -o "$out.o"
+    & /usr/bin/cc -O2 "$programs/OwnershipBench.c" "$out.o" -o $out
+    & /usr/bin/time -l $out
+    & /usr/bin/wc -c "$out.o" $out
+    & /usr/bin/nm -u "$out.o"
+    & /usr/bin/otool -L $out
+}
+```
 
-A single stable scalar field can select between two generations without a count. Entry-initialized owning locals avoid redundant release checks for null declarations outside loops.
+### Open limits
 
-The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
+The compiler still rejects some safe programs. In particular, field paths through unknown borrows lose precision. Direct recursive graph forwarding requires scalar-only static calls. A graph that grows recursively or retains arbitrary earlier generations needs another capacity proof. Runtime-sized object arenas have no approved safe backing or failure policy. The compiler does not implement dynamic cycle tracing, mutable cross-thread publication, finalizers or exception cleanup. Platform stack limits and recursion depth remain application constraints. Heap management is deferred.
 
 ## Planned features
 
