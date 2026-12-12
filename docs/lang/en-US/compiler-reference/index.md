@@ -38,7 +38,9 @@ ccsc Arithmetic.cs -O3
 
 Optimization is applied during native code generation after establishing the selected target's triple and data layout. With LLVM 23, the current size modes use the O2 pass pipeline with per-function `optsize` (Os) or `optsize` and `minsize` (Oz) attributes. Independently emitted LLVM IR remains target-independent.
 
-Storage selection and lifetime analysis run before native optimization. A smaller source-level region can still lead to a larger stack frame if the backend vectorizes a loop or spills registers. Compare native output for the intended target and workload. See the [ownership measurements](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#ownership-measurements) for a reproducible example.
+Storage selection and lifetime analysis run before native optimization. Even at `-O0`, portable IR can use individual fields for eligible instance calls, share caller storage across mutually exclusive branches and replace read-only loop owners with values and presence bits. See [compiler-directed object storage](../language-reference/index.md#compiler-directed-object-storage) for the conditions.
+
+A smaller source-level region can still lead to a larger stack frame if the backend vectorizes a loop or spills registers. Compare native output for the intended target and workload. See the [ownership measurements](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#ownership-measurements) for a reproducible example.
 
 ## LLVM IR
 

@@ -428,12 +428,17 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private void StoreSnapshot(ILocalSymbol local, IOperation value) {
+            LLVMValueRef present = Index(context.Int1Type, 0);
             if (value is ILocalReferenceOperation source) {
+                if (SymbolEqualityComparer.Default.Equals(local, source.Local)) {
+                    return;
+                }
+                present = _snapshots.Contains(source.Local) ? Load(context.Int1Type, slots[source.Local]) : Index(context.Int1Type, 1);
                 foreach ((IFieldSymbol field, LLVMValueRef destination) in _scalarFields[local]) {
                     Store(Load(TypeOf(field.Type, value.Syntax), _scalarFields[source.Local][field]), destination);
                 }
             }
-            Store(Index(context.Int1Type, value is ILocalReferenceOperation ? 1 : 0), slots[local]);
+            Store(present, slots[local]);
         }
 
         private LLVMValueRef EmitScalarMember(IMethodSymbol method, System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, IBlockOperation body, Dictionary<IFieldSymbol, LLVMValueRef> fields) {

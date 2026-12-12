@@ -1312,6 +1312,7 @@ namespace Catalyst.CCSC.Frontend {
             foreach (ILocalSymbol owner in region.Owners.Cast<ILocalSymbol>()) {
                 fields.Add(owner, new(SymbolEqualityComparer.Default));
             }
+            List<(ILocalSymbol From, ILocalSymbol To)> copies = [];
             foreach (IOperation op in flow.Operations) {
                 if (op is IVariableDeclaratorOperation variable && region.Owners.Contains(variable.Symbol) &&
                     variable.GetVariableInitializer() is { } init && init.Value.ConstantValue is not { HasValue: true, Value: null }) {
@@ -1325,14 +1326,17 @@ namespace Catalyst.CCSC.Frontend {
                     field.Parent is not (IIncrementOrDecrementOperation or IAddressOfOperation or IArgumentOperation or IParenthesizedOperation) &&
                     (field.Parent is not IAssignmentOperation assignment || assignment.Value == field)) {
                     used.Add(field.Field);
-                    fields[root.Symbol].Add(field.Field);
                     continue;
                 }
                 if (op.Parent is ISimpleAssignmentOperation { Parent: IExpressionStatementOperation, Target: ILocalReferenceOperation target } write &&
-                    region.Owners.Contains(target.Local) && (source && write.Value == op || !source && write.Target == op &&
-                    (write.Value.ConstantValue is { HasValue: true, Value: null } || write.Value is ILocalReferenceOperation from &&
-                    SymbolEqualityComparer.Default.Equals(from.Local, root.Symbol)))) {
-                    continue;
+                    region.Owners.Contains(target.Local)) {
+                    if (write.Value == op || write.Value.ConstantValue is { HasValue: true, Value: null }) {
+                        continue;
+                    }
+                    if (write.Value is ILocalReferenceOperation from && fields.ContainsKey(from.Local)) {
+                        copies.Add((from.Local, target.Local));
+                        continue;
+                    }
                 }
                 IOperation comparison = op.Parent is IConversionOperation { IsImplicit: true } conversion ? conversion : op;
                 if (!source && comparison.Parent is IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } test &&
@@ -1341,6 +1345,17 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 return false;
             }
+            // Propagate demand backwards through copies, including cycles.
+            // A binding may only forward a value that another binding reads.
+            bool changed;
+            do {
+                changed = false;
+                foreach ((ILocalSymbol from, ILocalSymbol to) in copies) {
+                    int before = fields[from].Count;
+                    fields[from].UnionWith(fields[to]);
+                    changed |= before != fields[from].Count;
+                }
+            } while (changed);
             foreach ((ILocalSymbol local, HashSet<IFieldSymbol> used) in fields) {
                 plan.Scalars.Add(local, used);
             }
