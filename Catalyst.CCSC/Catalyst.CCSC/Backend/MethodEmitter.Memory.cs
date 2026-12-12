@@ -116,7 +116,11 @@ namespace Catalyst.CCSC.Backend {
             if (region.Plan.Sequential) {
                 index = Load(context.Int32Type, region.Counts);
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
-                Store(builder.BuildAdd(index, one), region.Counts);
+                LLVMValueRef next = builder.BuildAdd(index, one);
+                if (region.Plan.Circular) {
+                    next = builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, next, Index(context.Int32Type, region.Plan.Capacity)), zero, next);
+                }
+                Store(next, region.Counts);
             } else if (region.Counts.Handle == 0 && region.Plan.Capacity == 2) {
                 LLVMValueRef owner = _ownerFields.TryGetValue(region.Plan, out List<LLVMValueRef>? fields) ? fields.Single() : slots[region.Plan.Owners.Single()];
                 LLVMValueRef current = Load(Pointer, owner);

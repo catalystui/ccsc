@@ -40,6 +40,7 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<ISymbol> Owners = new(SymbolEqualityComparer.Default);
             internal int Capacity;
             internal bool Sequential;
+            internal bool Circular;
             internal ILocalSymbol? ScalarHolder;
             internal bool ObserveFields;
             internal bool Counted => !Sequential && !ObserveFields && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null);
@@ -1039,8 +1040,8 @@ namespace Catalyst.CCSC.Frontend {
             // Only connected allocations need to share a lifetime. A retained chain
             // must not force an unrelated cycle in the same loop into a growing arena.
             foreach ((ILoopOperation loop, HashSet<IOperation> group) in RegionComponents(repeated, plan)) {
-                bool closed = group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s)) &&
-                    (!group.Overlaps(crossGeneration) || CutsPreviousGeneration(loop, group));
+                bool local = group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s));
+                bool closed = local && (!group.Overlaps(crossGeneration) || CutsPreviousGeneration(loop, group, false));
                 if (closed) {
                     Region graph = new() { GroupLoop = loop, SelectionLoop = loop };
                     graph.Sites.AddRange(operations.Where(group.Contains));
@@ -1054,6 +1055,13 @@ namespace Catalyst.CCSC.Frontend {
                     }
                     graph.Capacity = checked(1 + graph.Owners.Count + graph.Members.Count);
                     graph.Owners.UnionWith(graph.Members.Select(edge => edge.Item2));
+                } else if (local && group.Count == 1 && CutsPreviousGeneration(loop, group, true)) {
+                    // At entry only the last root and its predecessor can be
+                    // reachable. Construction needs one more distinct identity.
+                    Region window = plan.Regions[group.Single()];
+                    window.Sequential = true;
+                    window.Circular = true;
+                    window.Capacity = 3;
                 } else {
                     foreach (IOperation site in group) {
                         if (!plan.Regions.TryGetValue(site, out Region? policy) || policy.Capacity != 0) {
@@ -1144,7 +1152,7 @@ namespace Catalyst.CCSC.Frontend {
             // On every backedge the surviving roots must be fresh or null. A field
             // that may point backwards must be reset on every fresh receiver after
             // the last possible backward store. Break and return do not repeat.
-            bool CutsPreviousGeneration(ILoopOperation loop, HashSet<IOperation> group) {
+            bool CutsPreviousGeneration(ILoopOperation loop, HashSet<IOperation> group, bool keepPrevious) {
                 if (EnclosingLoop(loop) is { } enclosing && !ConfinedToIteration(enclosing) || loop.Body is not IBlockOperation body) {
                     return false;
                 }
@@ -1159,6 +1167,20 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         owners.UnionWith(policy.Owners.Where(o => o is not IFieldSymbol));
                     }
+                }
+                // For a two-generation window prove inductively that the old
+                // root loses every edge to its own predecessor before rebinding.
+                // Only the old root itself may flow back into the fresh node.
+                ILocalSymbol? oldRoot = null;
+                HashSet<IFieldSymbol> links = new(SymbolEqualityComparer.Default);
+                if (keepPrevious) {
+                    if (owners.Count != 1 || owners.Single() is not ILocalSymbol root ||
+                        !plan.Regions.TryGetValue(group.Single(), out Region? window) || window.Members.Count == 0 ||
+                        EnclosingLoop(loop) != null) {
+                        return false;
+                    }
+                    oldRoot = root;
+                    links.UnionWith(window.Members.Select(edge => edge.Item2));
                 }
                 foreach (Capture edge in flow.Captures) {
                     if (flow.Source(edge).Sites.Overlaps(group) && (edge.Path != null || !Current(edge.Source, loop))) {
@@ -1179,6 +1201,9 @@ namespace Catalyst.CCSC.Frontend {
                 foreach (ISymbol owner in owners) {
                     pending.Add((owner, null));
                 }
+                foreach (IFieldSymbol link in links) {
+                    pending.Add((link, null));
+                }
                 bool safe = true;
                 bool repeats = Visit(body, pending);
                 return safe && (!repeats || pending.Count == 0);
@@ -1194,7 +1219,14 @@ namespace Catalyst.CCSC.Frontend {
                             return true;
                         case IConditionalOperation { Type: null } branch:
                             RecordWrites(branch.Condition, state);
-                            HashSet<(ISymbol, IOperation?)> other = new(state);
+                            HashSet<(ISymbol Binding, IOperation? Site)> other = new(state);
+                            if (oldRoot != null && Unwrap(branch.Condition) is IBinaryOperation test &&
+                                SymbolEqualityComparer.Default.Equals(NullOperand(test), oldRoot)) {
+                                HashSet<(ISymbol Binding, IOperation? Site)> empty = test.OperatorKind == BinaryOperatorKind.Equals ? state : other;
+                                foreach (IFieldSymbol link in links) {
+                                    empty.Remove((link, null));
+                                }
+                            }
                             bool left = Visit(branch.WhenTrue, state);
                             bool right = branch.WhenFalse == null || Visit(branch.WhenFalse, other);
                             if (!left) {
@@ -1219,6 +1251,9 @@ namespace Catalyst.CCSC.Frontend {
                     if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation write } && Current(write.Value, loop)) {
                         if (BindingSymbol(write.Target) is { } target) {
                             state.Remove((target, null));
+                        } else if (oldRoot != null && write.Target is IFieldReferenceOperation { Instance: { } instance } reset &&
+                            SymbolEqualityComparer.Default.Equals(BindingSymbol(instance), oldRoot)) {
+                            state.Remove((reset.Field, null));
                         } else if (write.Target is IFieldReferenceOperation member && Current(member.Instance, loop)) {
                             Origins receiver = flow.Value(member.Instance);
                             if (receiver.Sites.Count == 1) {
@@ -1231,7 +1266,20 @@ namespace Catalyst.CCSC.Frontend {
 
                 void RecordWrites(IOperation expression, HashSet<(ISymbol Binding, IOperation? Site)> state) {
                     foreach (ISimpleAssignmentOperation write in expression.DescendantsAndSelf().OfType<ISimpleAssignmentOperation>()) {
-                        if (!SourceCompiler.IsObject(write.Type) || Current(write.Value, loop)) {
+                        if (!SourceCompiler.IsObject(write.Type)) {
+                            continue;
+                        }
+                        if (oldRoot != null && SymbolEqualityComparer.Default.Equals(BindingSymbol(write.Target), oldRoot) &&
+                            (state.Any(pair => pair.Binding is IFieldSymbol) || !Current(write.Value, loop))) {
+                            safe = false;
+                        }
+                        if (Current(write.Value, loop)) {
+                            continue;
+                        }
+                        if (oldRoot != null && write.Target is IFieldReferenceOperation link && links.Contains(link.Field)) {
+                            if (!SymbolEqualityComparer.Default.Equals(BindingSymbol(write.Value), oldRoot)) {
+                                safe = false;
+                            }
                             continue;
                         }
                         if (BindingSymbol(write.Target) is { } target && owners.Contains(target)) {
@@ -1814,15 +1862,9 @@ namespace Catalyst.CCSC.Frontend {
                         return;
                     }
                     HashSet<ISymbol> output = new(state, SymbolEqualityComparer.Default);
-                    if (block.BranchValue is IBinaryOperation { OperatorMethod: null } test &&
-                        test.OperatorKind == (positive ? BinaryOperatorKind.NotEquals : BinaryOperatorKind.Equals)) {
-                        IOperation? operand = test.LeftOperand.ConstantValue is { HasValue: true, Value: null } ? test.RightOperand : test.RightOperand.ConstantValue is { HasValue: true, Value: null } ? test.LeftOperand : null;
-                        while (operand is IConversionOperation { IsImplicit: true } cast) {
-                            operand = cast.Operand;
-                        }
-                        if (operand != null && BindingSymbol(operand) is { } checkedSymbol) {
-                            output.Add(checkedSymbol);
-                        }
+                    if (block.BranchValue is IBinaryOperation test && test.OperatorKind == (positive ? BinaryOperatorKind.NotEquals : BinaryOperatorKind.Equals) &&
+                        NullOperand(test) is { } checkedSymbol) {
+                        output.Add(checkedSymbol);
                     }
                     if (entries.TryGetValue(dest.Ordinal, out HashSet<ISymbol>? previous)) {
                         int before = previous.Count;
@@ -1837,6 +1879,18 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             return proven;
+        }
+
+        private static ISymbol? NullOperand(IBinaryOperation test) {
+            if (test.OperatorMethod != null || test.OperatorKind is not (BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals)) {
+                return null;
+            }
+            IOperation? operand = test.LeftOperand.ConstantValue is { HasValue: true, Value: null } ? test.RightOperand :
+                test.RightOperand.ConstantValue is { HasValue: true, Value: null } ? test.LeftOperand : null;
+            while (operand is IConversionOperation { IsImplicit: true } cast) {
+                operand = cast.Operand;
+            }
+            return operand == null ? null : BindingSymbol(operand);
         }
 
         private static bool IsDirectReturn(IOperation op) {

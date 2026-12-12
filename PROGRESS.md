@@ -159,6 +159,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Interprocedural field writes use incoming identities through aliases, conditional choices and reassignment between borrows. The analysis conservatively includes all possible pairings.
 - When helpers can update several stable frame fields, selection checks those fields and owning locals directly. This avoids caller counter updates from the helper. With many owners, the search can require a quadratic number of comparisons.
 - Frame storage uses transitive last uses for field stores and helper captures, including cyclic groups. Disjoint sites with matching field sequences can share storage across class types.
+- A single-site loop with one surviving local root can retain a changing pair of nodes when every repeating path severs older links. A three-slot circular region protects that pair during construction without reference counts.
 
 ### Open limits
 
