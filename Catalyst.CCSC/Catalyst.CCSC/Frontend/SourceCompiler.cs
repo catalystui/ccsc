@@ -1058,7 +1058,7 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         long capacity = 1;
                         for (ILoopOperation? outer = loop; outer != null; outer = EnclosingLoop(outer)) {
-                            if (outer != loop && ConfinedToIteration(outer)) {
+                            if (outer != loop && ConfinedToIteration(outer, allowReset: true)) {
                                 policy.ResetLoop = outer;
                                 break;
                             }
@@ -1244,9 +1244,9 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
 
-            // If no object created in this body can leave it, even cycles spanning
-            // multiple inner iterations die together on every exit from the body.
-            bool ConfinedToIteration(ILoopOperation outer) {
+            // A sequential cursor can restart when all roots are body locals
+            // or are definitely cleared before objects can be read or constructed.
+            bool ConfinedToIteration(ILoopOperation outer, bool allowReset = false) {
                 bool Inside(IOperation site) => outer.Body.Syntax.Span.Contains(site.Syntax.Span);
                 bool Escapes(IOperation? receiver, Origins value) {
                     if (!value.Sites.Any(Inside)) {
@@ -1258,6 +1258,19 @@ namespace Catalyst.CCSC.Frontend {
                 if (plan.CallerSites.Any(Inside) || flow.Captures.Any(edge => Escapes(edge.Receiver, flow.Source(edge)))) {
                     return false;
                 }
+                HashSet<ILocalSymbol> cleared = new(SymbolEqualityComparer.Default);
+                if (allowReset && EnclosingLoop(outer) == null && outer.Body is IBlockOperation body) {
+                    // An outermost loop cannot be re-entered after its final
+                    // exit. The last generation remains valid after that exit.
+                    foreach (IOperation statement in body.Operations) {
+                        if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation {
+                            IsRef: false, Target: ILocalReferenceOperation target, Value.ConstantValue: { HasValue: true, Value: null } } }) {
+                            cleared.Add(target.Local);
+                        } else if (statement.DescendantsAndSelf().Any(op => SourceCompiler.IsObject(op.Type) || op is IInvocationOperation)) {
+                            break;
+                        }
+                    }
+                }
                 foreach (ISimpleAssignmentOperation write in operations.OfType<ISimpleAssignmentOperation>()) {
                     if (!SourceCompiler.IsObject(write.Type) || !flow.Value(write.Value).Sites.Any(Inside)) {
                         continue;
@@ -1266,7 +1279,8 @@ namespace Catalyst.CCSC.Frontend {
                         if (Escapes(Receiver(field), flow.Value(write.Value))) {
                             return false;
                         }
-                    } else if (BindingSymbol(write.Target) is not ILocalSymbol local || !outer.Body.Syntax.Span.Contains(local.DeclaringSyntaxReferences[0].Span)) {
+                    } else if (BindingSymbol(write.Target) is not ILocalSymbol local ||
+                        !cleared.Contains(local) && !outer.Body.Syntax.Span.Contains(local.DeclaringSyntaxReferences[0].Span)) {
                         return false;
                     }
                 }

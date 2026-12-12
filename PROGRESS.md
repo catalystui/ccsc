@@ -147,7 +147,15 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 
 ### Follow-up analysis
 
-Nested field reads retain the argument or receiver they originate from. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads. Scalar replacement also covers eligible instance methods and field-only conditional aliases. Mutually exclusive graph members with matching layouts can reuse caller storage. Direct recursive graph forwarding can also carry external borrows, including the receiver. Read-only loop owners propagate the required fields backwards through local copies and preserve nullness without counts. Temporary cross-generation cycles can now be cut on different branches and before a `continue`. The proof tracks individual receivers and checks every repeating path. Bounded runtime loop limits and starts can use integer ranges. Region capacity remains static. A single stable field on a materialized frame object can select between two generations without counters, including after a proven helper write. Loop liveness excludes backedges outside the construction’s control-flow component. Recursive forwarding and loop liveness share an iterative strongly connected component analysis. These changes are build-only and are outside the verification results above.
+The following changes passed Release builds. The execution and measurement results above predate these changes.
+
+- Nested field reads retain the original argument or receiver. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads.
+- Scalar replacement covers eligible instance methods and field-only conditional aliases. Read-only loop owners propagate required fields backwards through copies and preserve nullness without counts.
+- Mutually exclusive graph members with matching layouts can reuse caller storage. Direct recursive graph forwarding can carry external borrows, including the receiver.
+- Recursive forwarding and loop liveness share an iterative strongly connected component analysis. Loop liveness excludes backedges outside the construction’s control-flow component.
+- A stable field on a materialized frame object can select between two generations without counters, including after a proven helper write.
+- Temporary cross-generation cycles can be cut on different branches and before a `continue`. The proof tracks individual receivers and checks every repeating path.
+- Integer ranges can bound variable loop starts and limits. Sequential storage for an inner graph can be reused when the outermost body clears all surviving local roots before object access. Region capacity remains static.
 
 ### Open limits
 
