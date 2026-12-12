@@ -1300,6 +1300,7 @@ namespace Catalyst.CCSC.Frontend {
                 plan.Regions.Add(site, region);
                 plan.FrameSites.Remove(site);
             }
+            Dictionary<ISymbol, Dictionary<SyntaxNode, (long Min, long Max)>> guards = new(SymbolEqualityComparer.Default);
             Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
             Dictionary<ILocalSymbol, IOperation> initializers = new(SymbolEqualityComparer.Default);
             if (crossGeneration.Count != 0) {
@@ -1398,7 +1399,13 @@ namespace Catalyst.CCSC.Frontend {
                             ranges[local.Local] = range;
                         }
                     }
+                    if (initializers.TryGetValue(local.Local, out IOperation? origin) && EnclosingLoop(origin) == null) {
+                        return Refine(local.Local, value.Syntax, range);
+                    }
                     return range;
+                }
+                if (value is IParameterReferenceOperation { Parameter.RefKind: RefKind.None } parameter) {
+                    return Refine(parameter.Parameter, value.Syntax, null);
                 }
                 if (value is IConditionalOperation { WhenFalse: { } other } choice &&
                     IntegerRange(choice.WhenTrue) is { } left && IntegerRange(other) is { } right) {
@@ -1425,6 +1432,26 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 (long min, long max) = binary.OperatorKind == BinaryOperatorKind.Add ? (a.Min + b.Min, a.Max + b.Max) : (a.Min - b.Max, a.Max - b.Min);
                 return min >= int.MinValue && max <= int.MaxValue ? (min, max) : null;
+            }
+
+            (long Min, long Max)? Refine(ISymbol symbol, SyntaxNode use, (long Min, long Max)? original) {
+                if (flow.Graph == null) {
+                    return original;
+                }
+                if (!guards.TryGetValue(symbol, out Dictionary<SyntaxNode, (long Min, long Max)>? facts)) {
+                    bool mutable = symbol is IParameterSymbol && operations.OfType<IParameterReferenceOperation>().Any(r =>
+                        SymbolEqualityComparer.Default.Equals(symbol, r.Parameter) && !ReadOnlyUse(r));
+                    facts = mutable ? [] : GuardedRanges(flow.Graph, symbol);
+                    guards.Add(symbol, facts);
+                }
+                if (!facts.TryGetValue(use, out (long Min, long Max) fact) || fact == (int.MinValue, int.MaxValue)) {
+                    return original;
+                }
+                if (original is not { } known) {
+                    return fact;
+                }
+                long min = Math.Max(known.Min, fact.Min), max = Math.Min(known.Max, fact.Max);
+                return min <= max ? (min, max) : original;
             }
 
             // On every backedge the surviving roots must be fresh or null. A field
@@ -2014,6 +2041,70 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             return null;
+        }
+
+        // Track one immutable int at a time. Each edge intersects the input
+        // with its comparison. A join must cover every incoming interval.
+        private static Dictionary<SyntaxNode, (long Min, long Max)> GuardedRanges(ControlFlowGraph graph, ISymbol symbol) {
+            Dictionary<int, (long Min, long Max)> entries = new() { [0] = (int.MinValue, int.MaxValue) };
+            Queue<int> work = new();
+            work.Enqueue(0);
+            while (work.TryDequeue(out int id)) {
+                BasicBlock block = graph.Blocks[id];
+                Propagate(block.ConditionalSuccessor, block.ConditionKind == ControlFlowConditionKind.WhenTrue);
+                Propagate(block.FallThroughSuccessor, block.ConditionKind == ControlFlowConditionKind.WhenFalse);
+
+                void Propagate(ControlFlowBranch? edge, bool positive) {
+                    if (edge?.Destination is not { } next) {
+                        return;
+                    }
+                    (long min, long max) = entries[id];
+                    if (block.ConditionKind != ControlFlowConditionKind.None && block.BranchValue is IBinaryOperation { OperatorMethod: null } test) {
+                        bool reversed = SymbolEqualityComparer.Default.Equals(BindingSymbol(test.RightOperand), symbol);
+                        if ((reversed || SymbolEqualityComparer.Default.Equals(BindingSymbol(test.LeftOperand), symbol)) &&
+                            (reversed ? test.LeftOperand : test.RightOperand).ConstantValue is { HasValue: true, Value: int limit }) {
+                            BinaryOperatorKind kind = test.OperatorKind;
+                            if (kind is BinaryOperatorKind.LessThan or BinaryOperatorKind.LessThanOrEqual or BinaryOperatorKind.GreaterThan or BinaryOperatorKind.GreaterThanOrEqual) {
+                                bool upper = (kind is BinaryOperatorKind.LessThan or BinaryOperatorKind.LessThanOrEqual) != reversed;
+                                bool inclusive = (kind is BinaryOperatorKind.LessThanOrEqual or BinaryOperatorKind.GreaterThanOrEqual) == positive;
+                                if (upper == positive) {
+                                    max = Math.Min(max, (long) limit - (inclusive ? 0 : 1));
+                                } else {
+                                    min = Math.Max(min, (long) limit + (inclusive ? 0 : 1));
+                                }
+                            } else if (kind == (positive ? BinaryOperatorKind.Equals : BinaryOperatorKind.NotEquals)) {
+                                min = Math.Max(min, limit);
+                                max = Math.Min(max, limit);
+                            }
+                        }
+                    }
+                    if (min > max) {
+                        return;
+                    }
+                    if (entries.TryGetValue(next.Ordinal, out (long Min, long Max) prior)) {
+                        min = Math.Min(min, prior.Min);
+                        max = Math.Max(max, prior.Max);
+                        if ((min, max) == prior) {
+                            return;
+                        }
+                    }
+                    entries[next.Ordinal] = (min, max);
+                    work.Enqueue(next.Ordinal);
+                }
+            }
+            Dictionary<SyntaxNode, (long Min, long Max)> facts = [];
+            foreach ((int id, (long Min, long Max) interval) in entries) {
+                BasicBlock block = graph.Blocks[id];
+                foreach (IOperation top in block.Operations.Concat(block.BranchValue == null ? [] : new[] { block.BranchValue })) {
+                    foreach (IOperation use in top.DescendantsAndSelf()) {
+                        if (SymbolEqualityComparer.Default.Equals(BindingSymbol(use), symbol)) {
+                            facts[use.Syntax] = facts.TryGetValue(use.Syntax, out (long Min, long Max) prior)
+                                ? (Math.Min(interval.Min, prior.Min), Math.Max(interval.Max, prior.Max)) : interval;
+                        }
+                    }
+                }
+            }
+            return facts;
         }
 
         private static bool ReadOnlyUse(IOperation op) {
