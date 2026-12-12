@@ -786,7 +786,7 @@ namespace Catalyst.CCSC.Frontend {
                             if (bound < 0) {
                                 if (outer is IWhileLoopOperation && site is IObjectCreationOperation { Initializer: { } init, Parent: ISimpleAssignmentOperation link } &&
                                     BindingSymbol(link.Target) is { } head && init.Initializers.OfType<ISimpleAssignmentOperation>().Any(a => SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Value), head))) {
-                                    throw CompilationError.At(site.Syntax, "This loop can retain every previous node. Without a proven bound this chain requires heap management.", "CCSC1003");
+                                    throw CompilationError.At(site.Syntax, "This chain can retain earlier generations. No finite capacity was established for the selected storage policy.", "CCSC1003");
                                 }
                                 throw CompilationError.At(site.Syntax, "Cannot bound the live reference graph or prove that earlier generations can be reused.", "CCSC1002");
                             }
@@ -1214,33 +1214,66 @@ namespace Catalyst.CCSC.Frontend {
         }
 
         private static int TripBound(ILoopOperation loop, IOperation site) {
-            if (loop is not IForLoopOperation { Condition: IBinaryOperation { OperatorKind: BinaryOperatorKind.LessThan, LeftOperand: ILocalReferenceOperation index, RightOperand.ConstantValue: { HasValue: true, Value: int end } } } counted ||
-                !loop.Body.Syntax.Span.Contains(site.Syntax.Span) || counted.Before.Length != 1 || counted.AtLoopBottom.Length != 1 ||
-                counted.AtLoopBottom[0] is not IExpressionStatementOperation { Operation: IIncrementOrDecrementOperation { Kind: OperationKind.Increment, Target: ILocalReferenceOperation step } } ||
-                index.Local.Type.SpecialType != SpecialType.System_Int32 || !SymbolEqualityComparer.Default.Equals(step.Local, index.Local)) {
+            if (loop is not IForLoopOperation { Condition: { } condition, Before.Length: 1, AtLoopBottom.Length: 1 } counted ||
+                !loop.Body.Syntax.Span.Contains(site.Syntax.Span) || counted.AtLoopBottom[0] is not IExpressionStatementOperation step ||
+                counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().ToArray() is not [ { } start ] ||
+                start.Symbol.Type.SpecialType != SpecialType.System_Int32 ||
+                start.GetVariableInitializer()?.Value.ConstantValue is not { HasValue: true, Value: int first }) {
                 return -1;
             }
-            IVariableDeclaratorOperation? start = counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().SingleOrDefault(v => SymbolEqualityComparer.Default.Equals(v.Symbol, index.Local));
-            if (counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().Count() != 1) {
+            long stride = step.Operation switch {
+                IIncrementOrDecrementOperation update when IsIndex(update.Target) => update.Kind == OperationKind.Increment ? 1 : -1,
+                ICompoundAssignmentOperation { OperatorKind: BinaryOperatorKind.Add, Value.ConstantValue: { HasValue: true, Value: int n } } add when IsIndex(add.Target) => n,
+                ICompoundAssignmentOperation { OperatorKind: BinaryOperatorKind.Subtract, Value.ConstantValue: { HasValue: true, Value: int n } } sub when IsIndex(sub.Target) => -(long) n,
+                _ => 0
+            };
+            if (stride == 0) {
                 return -1;
             }
-            if (start?.GetVariableInitializer()?.Value.ConstantValue is not { HasValue: true, Value: int first }) {
-                return -1;
-            }
-            // The induction variable must have no address-taking or mutating use in the body.
-            foreach (ILocalReferenceOperation use in counted.Body.DescendantsAndSelf().OfType<ILocalReferenceOperation>()) {
-                if (!SymbolEqualityComparer.Default.Equals(use.Local, index.Local)) {
-                    continue;
-                }
-                if (use.Parent is ISimpleAssignmentOperation { IsRef: false } assignment && assignment.Value == use) {
-                    continue;
-                }
-                if (use.Parent is not (IBinaryOperation or IConversionOperation) && use.Parent is not IArgumentOperation { Parameter.RefKind: RefKind.None }) {
+            // The bound must hold for every entry to the body, including when
+            // a runtime guard terminates the loop sooner. Exclude rebinding and escape.
+            foreach (IOperation op in condition.DescendantsAndSelf().Concat(counted.Body.DescendantsAndSelf())) {
+                if (IsIndex(op) && op.Parent is not (IBinaryOperation or IConversionOperation or IArgumentOperation { Parameter.RefKind: RefKind.None }) &&
+                    !(op.Parent is ISimpleAssignmentOperation { IsRef: false } assignment && assignment.Value == op)) {
                     return -1;
                 }
             }
-            long bound = Math.Max((long) end - first, 0);
-            return bound <= int.MaxValue ? (int) bound : -1;
+            long limit = Limit(condition);
+            if (limit == long.MaxValue) {
+                return -1;
+            }
+            long distance = stride > 0 ? limit - first : first - limit;
+            long bound = distance <= 0 ? 0 : 1 + (distance - 1) / Math.Abs(stride);
+            // A wrapping final update can keep the condition true indefinitely.
+            if (first + bound * stride is < int.MinValue or > int.MaxValue) {
+                return -1;
+            }
+            if (bound > int.MaxValue) {
+                throw CompilationError.At(site.Syntax, "The required region exceeds the portable index range.", "CCSC1002");
+            }
+            return (int) bound;
+
+            bool IsIndex(IOperation op) => op is ILocalReferenceOperation local && SymbolEqualityComparer.Default.Equals(local.Local, start.Symbol);
+
+            long Limit(IOperation op) {
+                if (Unwrap(op) is not IBinaryOperation test) {
+                    return long.MaxValue;
+                }
+                if (test.OperatorKind == BinaryOperatorKind.ConditionalAnd) {
+                    long a = Limit(test.LeftOperand), b = Limit(test.RightOperand);
+                    return a == long.MaxValue ? b : b == long.MaxValue ? a : stride > 0 ? Math.Min(a, b) : Math.Max(a, b);
+                }
+                if (!IsIndex(test.LeftOperand) || test.RightOperand.ConstantValue is not { HasValue: true, Value: int end }) {
+                    return long.MaxValue;
+                }
+                return test.OperatorKind switch {
+                    BinaryOperatorKind.LessThan when stride > 0 => end,
+                    BinaryOperatorKind.LessThanOrEqual when stride > 0 => (long) end + 1,
+                    BinaryOperatorKind.GreaterThan when stride < 0 => end,
+                    BinaryOperatorKind.GreaterThanOrEqual when stride < 0 => (long) end - 1,
+                    _ => long.MaxValue
+                };
+            }
         }
 
         // Forward must-analysis. A proof survives a join only if it holds on every incoming

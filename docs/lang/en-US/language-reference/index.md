@@ -105,6 +105,27 @@ For repeated construction, backward liveness over Roslyn control flow identifies
 - Independent connected groups in a loop can use different storage policies. A temporary cycle may link the current and previous generations when the compiler proves that all surviving roots are replaced and backward edges are cleared before the next iteration. A path that bypasses the reset invalidates this proof.
 - For supported cross-iteration chains and cycles, a proven trip bound permits sequential construction into a fixed-size region. If the graph is confined to one enclosing iteration, the next iteration can reuse the region. Otherwise the invocation reclaims the region on exit. Recursion and large regions still consume target stack space.
 
+For an `int` induction variable, a constant nonzero stride and an inclusive or exclusive bound can establish capacity in either direction. A runtime condition joined with `&&` may shorten the run. The compiler checks the final increment for wraparound, rejects potentially modified induction variables and checks nested capacity products before constructing the LLVM array. Fitting the portable layout does not guarantee that a particular thread has sufficient stack space.
+
+### Limits of bounded storage
+
+Consider an input stream that cannot be replayed. Each call to `Read()` returns an arbitrary integer, with a negative value signaling the end. Suppose the program must emit all preceding values in reverse order.
+
+```csharp
+Node? head = null;
+int value = Read();
+while (value >= 0) {
+    head = new Node { Value = value, Next = head };
+    value = Read();
+}
+while (head != null) {
+    Write(head.Value);
+    head = head.Next;
+}
+```
+
+If the input length has no contract bound, every earlier value may still be needed at the end. For a length of *n* even binary input has 2ⁿ distinguishable sequences. No fixed number of bits can represent every length. A growable store or external backing is necessary under those assumptions. Recursion consumes stack in proportion to input and does not remove the requirement. A known maximum or a replayable input changes the problem. A chain diagnostic alone does not prove these assumptions.
+
 Object layout and hidden caller storage are private to compiled methods. Native object signatures, unsafe interior escapes, finalizers, weak references, exception unwinding, and mutable cross-thread ownership remain outside the subset. Complex interprocedural member writes and graphs without a proven capacity or safe reuse point can receive a diagnostic. A future heap policy belongs in the bound-operation storage plan, before the emitter chooses an address. The present compiler supplies no heap allocator.
 
 ## Primitive Types

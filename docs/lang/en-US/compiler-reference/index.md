@@ -125,7 +125,9 @@ Errors are written to standard error and return a nonzero exit code.
 | `CCSC000x` | Command-line, file, or configuration errors |
 | `CCSC1001` | Unsupported language construct or type |
 | `CCSC1002` | CCSC could not prove an object access, escape, capacity, or storage reuse safe |
-| `CCSC1003` | A recognized unbounded chain of retained objects requires heap storage |
+| `CCSC1003` | A retained chain has no proven finite capacity under the current storage policy |
 | `CCSC2xxx` | Backend or native linking failures |
+
+`CCSC1002` distinguishes lifetime, nullness, capacity and portable index or layout failures in its message. `CCSC1003` calls out a possible accumulating chain. Neither establishes that an allocator is the only solution. A tighter lifetime proof, caller-owned buffer or explicit bound can change the result.
 
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.

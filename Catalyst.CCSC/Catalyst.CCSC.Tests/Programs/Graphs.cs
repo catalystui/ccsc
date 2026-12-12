@@ -166,6 +166,20 @@ public static class Graphs {
         return first + Bump(Make(3));
     }
 
+    [CCSC.NativeExport("bounded")]
+    public static int Bounded(int n) {
+        Node? head = null;
+        for (int i = 10; i >= 0 && i > n; i -= 2) {
+            head = new Node { Value = i, Next = head };
+        }
+        int sum = 0;
+        while (head != null) {
+            sum += head.Value;
+            head = head.Next;
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("sliding_cycle")]
     public static int SlidingCycle(int n) {
         Node? last = null;

@@ -138,10 +138,14 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { int x; static int Read(C? a) { if (a != null) { a = null; return a.x; } return 0; } }", "non-null", "CCSC1002")]
         [DataRow("class C { int x; static int Read(C a) => a.x; static int Bad() => Read(null); }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Set(C external) { external.next = new C(); } }", "borrowed or caller-owned", "CCSC1002")]
-        [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "heap management", "CCSC1003")]
+        [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "finite capacity", "CCSC1003")]
         [DataRow("class C { C next; static C Deep(int n) => new C { next = n > 0 ? Deep(n-1) : null }; }", "recursive caller-owned", "CCSC1002")]
         [DataRow("class C { C next; static C Bad(int n) { C x = null; while (n-- > 0) { C y = new C {next=x}; x=y; if (n>0) continue; y.next=null; } return x; } }", "caller destination", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C x = null; while (n-- > 0) { C y = new C {next=x}; x=y; if (n>0) continue; y.next=null; } } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<=2147483647;i++) x=new C {next=x}; } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<2147483647;i+=2) x=new C {next=x}; } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<50000;i++) for(int j=0;j<50000;j++) x=new C {next=x}; } }", "portable index", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<400000000;i++) x=new C {next=x}; } }", "32-bit object size", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -183,7 +187,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int);
+                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0, sum = 0;
@@ -196,6 +200,9 @@ namespace Catalyst.CCSC.Tests {
                                               if (overwrite(i) != sum) return 7;
                                               if (branches(i) != (i < 0 ? -i : i) + 5) return 8;
                                               if (separate_groups(i) != i + 66) return 9;
+                                              int total = 0;
+                                              for (int k = 10; k >= 0 && k > i; k -= 2) total += k;
+                                              if (bounded(i) != total) return 11;
                                               if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
                                               if (wrapped(i) != i + 1) return 5;
@@ -268,6 +275,7 @@ namespace Catalyst.CCSC.Tests {
             using LLVMContextRef context = LLVMContextRef.Create();
             using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
             Assert.Contains("object.frame = alloca", module.GetNamedFunction("branches").PrintToString());
+            Assert.Contains("region.objects = alloca [6 x", module.GetNamedFunction("bounded").PrintToString());
             string sliding = module.GetNamedFunction("sliding_cycle").PrintToString();
             Assert.Contains("region.objects = alloca [2 x", sliding);
             Assert.DoesNotContain("region.counts", sliding);
