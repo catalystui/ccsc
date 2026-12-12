@@ -2042,7 +2042,7 @@ namespace Catalyst.CCSC.Frontend {
                                 StaticValues(symbol, compilation) != null) {
                                 continue;
                             }
-                            throw CompilationError.At(variable, "Expected a primitive instance field, source-class reference, readonly primitive constant initializer or static readonly reference to a fresh immutable object.");
+                            throw CompilationError.At(variable, "Expected a primitive instance field, source-class reference, readonly primitive constant initializer or static readonly reference to an immutable object.");
                         }
                         break;
                     case ConstructorDeclarationSyntax { Initializer: null } ctor when !ctor.Modifiers.Any(SyntaxKind.StaticKeyword):
@@ -2057,7 +2057,8 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
         
-        internal sealed class StaticNode(INamedTypeSymbol type) {
+        internal sealed class StaticNode(INamedTypeSymbol type, IFieldSymbol? alias = null) {
+            internal readonly IFieldSymbol? Alias = alias;
             internal readonly INamedTypeSymbol Type = type;
             internal readonly Dictionary<IFieldSymbol, object?> Fields = new(SymbolEqualityComparer.Default);
         }
@@ -2066,11 +2067,28 @@ namespace Catalyst.CCSC.Frontend {
         // bodies can copy an argument more than once, including a shared child.
         internal static StaticNode? StaticValues(IFieldSymbol field, Compilation compilation) {
             VariableDeclaratorSyntax declaration = (VariableDeclaratorSyntax) field.DeclaringSyntaxReferences[0].GetSyntax();
-            if (declaration.Initializer == null || compilation.GetSemanticModel(declaration.SyntaxTree).GetOperation(declaration.Initializer.Value) is not
-                IObjectCreationOperation creation || !SymbolEqualityComparer.Default.Equals(field.Type, creation.Type)) {
+            if (declaration.Initializer == null || compilation.GetSemanticModel(declaration.SyntaxTree).GetOperation(declaration.Initializer.Value) is not { } value ||
+                !SymbolEqualityComparer.Default.Equals(field.Type, value.Type)) {
                 return null;
             }
-            return Evaluate(creation);
+            return Reference(value);
+
+            StaticNode? Reference(IOperation expression) {
+                if (expression is IObjectCreationOperation creation) {
+                    return Evaluate(creation);
+                }
+                // Earlier fields in this declaration have been initialized and
+                // are independently checked for immutable construction.
+                if (expression is IFieldReferenceOperation { Field: { IsStatic: true, IsReadOnly: true } earlier } &&
+                    earlier.Type is INamedTypeSymbol type && IsObject(type) &&
+                    SymbolEqualityComparer.Default.Equals(earlier.ContainingType, field.ContainingType) &&
+                    earlier.DeclaringSyntaxReferences is [ { } source ] && source.SyntaxTree == declaration.SyntaxTree &&
+                    source.Span.End <= declaration.SpanStart && source.GetSyntax().FirstAncestorOrSelf<ClassDeclarationSyntax>()?.Span ==
+                        declaration.FirstAncestorOrSelf<ClassDeclarationSyntax>()?.Span) {
+                    return new(type, earlier);
+                }
+                return null;
+            }
 
             StaticNode? Evaluate(IObjectCreationOperation node) {
                 if (node.Constructor is not { } ctor || node.Initializer != null || !IsObject(node.Type) ||
@@ -2085,7 +2103,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                     if (argument.Value.ConstantValue.HasValue && (IsObjectScalar(parameter.Type) || IsObject(parameter.Type))) {
                         arguments[parameter.Ordinal] = argument.Value.ConstantValue.Value;
-                    } else if (argument.Value is IObjectCreationOperation child && Evaluate(child) is { } constant) {
+                    } else if (IsObject(parameter.Type) && Reference(argument.Value) is { } constant) {
                         arguments[parameter.Ordinal] = constant;
                     } else {
                         return null;

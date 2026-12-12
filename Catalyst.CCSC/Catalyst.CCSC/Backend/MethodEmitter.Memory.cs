@@ -358,27 +358,33 @@ namespace Catalyst.CCSC.Backend {
             if (!SourceCompiler.IsObject(field.Type) || !field.Field.IsReadOnly || field.Field.DeclaringSyntaxReferences.Length == 0) {
                 throw CompilationError.At(field.Syntax, "Unsupported static field.");
             }
-            Dictionary<SourceCompiler.StaticNode, LLVMValueRef> nodes = [];
-            if (!_staticObjects.TryGetValue(field.Field, out LLVMValueRef storage)) {
-                SourceCompiler.StaticNode root = SourceCompiler.StaticValues(field.Field, _compilation) ?? throw CompilationError.At(field.Syntax, "Expected an immutable static graph.");
-                storage = Emit(root);
-                _staticObjects.Add(field.Field, storage);
-            }
-            return storage;
+            return Resolve(field.Field);
 
-            LLVMValueRef Emit(SourceCompiler.StaticNode node) {
+            LLVMValueRef Resolve(IFieldSymbol symbol) {
+                if (!_staticObjects.TryGetValue(symbol, out LLVMValueRef storage)) {
+                    SourceCompiler.StaticNode root = SourceCompiler.StaticValues(symbol, _compilation) ?? throw CompilationError.At(field.Syntax, "Expected an immutable static graph.");
+                    storage = Emit(root, symbol, []);
+                    _staticObjects.Add(symbol, storage);
+                }
+                return storage;
+            }
+
+            LLVMValueRef Emit(SourceCompiler.StaticNode node, IFieldSymbol symbol, Dictionary<SourceCompiler.StaticNode, LLVMValueRef> nodes) {
+                if (node.Alias != null) {
+                    return Resolve(node.Alias);
+                }
                 if (nodes.TryGetValue(node, out LLVMValueRef existing)) {
                     return existing;
                 }
                 LLVMTypeRef layout = Layout(node.Type, field.Syntax);
-                LLVMValueRef global = module.AddGlobal(layout, "ccsc.static." + field.Field.Name);
+                LLVMValueRef global = module.AddGlobal(layout, "ccsc.static." + symbol.Name);
                 nodes.Add(node, global);
                 global.Linkage = LLVMLinkage.LLVMPrivateLinkage;
                 global.IsGlobalConstant = true;
                 Dictionary<IFieldSymbol, LLVMValueRef> constants = new(SymbolEqualityComparer.Default);
                 foreach ((IFieldSymbol member, object? value) in node.Fields) {
                     constants.Add(member, value switch {
-                        SourceCompiler.StaticNode child => Emit(child),
+                        SourceCompiler.StaticNode child => Emit(child, symbol, nodes),
                         null => LLVMValueRef.CreateConstNull(Pointer),
                         _ => Literal(TypeOf(member.Type, field.Syntax), member.Type.SpecialType, value)
                     });
