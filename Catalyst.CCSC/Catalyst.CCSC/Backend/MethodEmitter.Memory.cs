@@ -356,6 +356,25 @@ namespace Catalyst.CCSC.Backend {
             }
         }
 
+        private void SelectFields(ILocalSymbol local, IConditionalOperation choice, HashSet<IFieldSymbol> fields) {
+            LLVMValueRef condition = Expression(choice.Condition);
+            Dictionary<IFieldSymbol, LLVMValueRef> selected = new(SymbolEqualityComparer.Default);
+            foreach (IFieldSymbol field in fields) {
+                LLVMValueRef left = FieldSlot((ILocalReferenceOperation) choice.WhenTrue, field);
+                LLVMValueRef right = FieldSlot((ILocalReferenceOperation) choice.WhenFalse!, field);
+                selected.Add(field, builder.BuildSelect(condition, left, right));
+            }
+            _scalarFields.Add(local, selected);
+
+            LLVMValueRef FieldSlot(ILocalReferenceOperation operand, IFieldSymbol field) {
+                if (_scalarFields.TryGetValue(operand.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? slotsByField)) {
+                    return slotsByField[field];
+                }
+                LLVMTypeRef layout = Layout(operand.Type!, operand.Syntax);
+                return MemberAddress(layout, Expression(operand), _fieldIndices[field]);
+            }
+        }
+
         private LLVMValueRef FieldAddress(IFieldReferenceOperation field) {
             if (field.Instance == null || !SourceCompiler.IsObject(field.Instance.Type)) {
                 throw CompilationError.At(field.Syntax, "Expected an instance field of a source class.");
@@ -393,7 +412,7 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
             if (storage.Handle == 0 && _scalarConstructors.TryGetValue(creation, out IBlockOperation? body)) {
-                EmitScalarConstructor(creation, body, scalars ?? new(SymbolEqualityComparer.Default));
+                EmitScalarMember(creation.Constructor!, creation.Arguments, body, scalars ?? new(SymbolEqualityComparer.Default));
             } else if (!creation.Constructor!.IsImplicitlyDeclared) {
                 Invoke(creation.Constructor, creation.Arguments, storage, default, creation.Syntax);
             }
@@ -420,10 +439,12 @@ namespace Catalyst.CCSC.Backend {
             Store(Index(context.Int1Type, value is ILocalReferenceOperation ? 1 : 0), slots[local]);
         }
 
-        private void EmitScalarConstructor(IObjectCreationOperation creation, IBlockOperation body, Dictionary<IFieldSymbol, LLVMValueRef> fields) {
-            LLVMValueRef[] values = new LLVMValueRef[creation.Arguments.Length];
-            EvaluateArguments(creation.Arguments, values);
-            foreach (IParameterSymbol parameter in creation.Constructor!.Parameters) {
+        private LLVMValueRef EmitScalarMember(IMethodSymbol method, System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, IBlockOperation body, Dictionary<IFieldSymbol, LLVMValueRef> fields) {
+            // Finish argument evaluation before binding formals. Nested calls may
+            // use the same method and mutate these same fields.
+            LLVMValueRef[] values = new LLVMValueRef[arguments.Length];
+            EvaluateArguments(arguments, values);
+            foreach (IParameterSymbol parameter in method.Parameters) {
                 LLVMValueRef value = values[parameter.Ordinal];
                 LLVMValueRef address = Temporary(value.TypeOf);
                 Store(value, address);
@@ -436,12 +457,18 @@ namespace Catalyst.CCSC.Backend {
                     Store(initial, fields[field.Field]);
                 }
             }
+            LLVMValueRef result = default;
             _scalarReceiver = fields;
-            Statement(body);
+            if (body.Operations is [IReturnOperation { ReturnedValue: { } expression }]) {
+                result = Expression(expression);
+            } else {
+                Statement(body);
+            }
             _scalarReceiver = null;
-            foreach (IParameterSymbol parameter in creation.Constructor.Parameters) {
+            foreach (IParameterSymbol parameter in method.Parameters) {
                 slots.Remove(parameter);
             }
+            return result;
         }
 
         private LLVMTypeRef StorageType(ITypeSymbol type, RefKind kind, SyntaxNode syntax) {
@@ -530,6 +557,10 @@ namespace Catalyst.CCSC.Backend {
         
         private LLVMValueRef Call(IInvocationOperation invocation) {
             IMethodSymbol callee = invocation.TargetMethod;
+            if (invocation.Instance is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields) &&
+                _plan.ScalarCalls.TryGetValue(invocation, out IBlockOperation? body)) {
+                return EmitScalarMember(callee, invocation.Arguments, body, fields);
+            }
             LLVMValueRef receiver = invocation.Instance == null ? default : Expression(invocation.Instance);
             return Invoke(callee, invocation.Arguments, receiver, NeedsResultStorage(callee) ? Destination(invocation) : default, invocation.Syntax);
         }

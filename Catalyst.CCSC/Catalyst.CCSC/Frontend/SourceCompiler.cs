@@ -28,6 +28,7 @@ namespace Catalyst.CCSC.Frontend {
     internal sealed class ObjectPlan {
         internal readonly List<IOperation> FrameSites = [];
         internal readonly Dictionary<IOperation, IOperation> ReusedSlots = [];
+        internal readonly Dictionary<IInvocationOperation, IBlockOperation> ScalarCalls = [];
         internal readonly Dictionary<IObjectCreationOperation, IBlockOperation> ScalarConstructors = [];
         internal readonly HashSet<IOperation> CallerSites = [];
         internal readonly List<IOperation> ResultMembers = [];
@@ -51,6 +52,7 @@ namespace Catalyst.CCSC.Frontend {
         internal readonly HashSet<ILocalSymbol> InitiallyEmpty = new(SymbolEqualityComparer.Default);
         internal readonly HashSet<SyntaxNode> LastUseCopies = [];
         internal readonly Dictionary<IOperation, List<ILocalSymbol>> EndBindings = [];
+        internal readonly Dictionary<ILocalSymbol, HashSet<IFieldSymbol>> ScalarChoices = new(SymbolEqualityComparer.Default);
         internal readonly HashSet<ILocalSymbol> Snapshots = new(SymbolEqualityComparer.Default);
         internal readonly Dictionary<ILocalSymbol, ILocalSymbol> ScalarAliases = new(SymbolEqualityComparer.Default);
         internal bool ReturnsBorrow;
@@ -368,10 +370,10 @@ namespace Catalyst.CCSC.Frontend {
             foreach (SourceMethod method in methods) {
                 summaries.Add(method.Symbol, new());
             }
-            Dictionary<IMethodSymbol, IBlockOperation> scalarConstructors = new(SymbolEqualityComparer.Default);
+            Dictionary<IMethodSymbol, IBlockOperation> scalarBodies = new(SymbolEqualityComparer.Default);
             foreach (SourceMethod method in methods) {
-                if (method.Symbol.MethodKind == MethodKind.Constructor && method.Body != null && CanSplitConstructor(method)) {
-                    scalarConstructors.Add(method.Symbol, method.Body);
+                if (!method.Symbol.IsStatic && method.Body != null && CanSplitReceiver(method)) {
+                    scalarBodies.Add(method.Symbol, method.Body);
                 }
             }
             Flow[] flows = methods.Select(m => new Flow(m, summaries)).ToArray();
@@ -411,7 +413,7 @@ namespace Catalyst.CCSC.Frontend {
             } while (changed);
             Dictionary<IMethodSymbol, ObjectPlan> plans = new(SymbolEqualityComparer.Default);
             for (int i = 0; i < methods.Count; i++) {
-                plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarConstructors));
+                plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarBodies));
             }
             ShareRecursiveDestinations(plans);
             HashSet<ObjectPlan> visiting = [];
@@ -523,7 +525,14 @@ namespace Catalyst.CCSC.Frontend {
 
         // Reuse ordinary statement lowering only when the receiver is never observed
         // except through its primitive fields and no callee-local lifetime can escape.
-        private static bool CanSplitConstructor(SourceMethod method) {
+        private static bool CanSplitReceiver(SourceMethod method) {
+            if (method.Symbol.MethodKind != MethodKind.Constructor) {
+                bool supportedBody = method.Symbol.ReturnsVoid ? method.Body!.Operations is [IExpressionStatementOperation] :
+                    SourceCompiler.IsObjectScalar(method.Symbol.ReturnType) && method.Body!.Operations is [IReturnOperation { ReturnedValue: not null }];
+                if (!supportedBody || method.Symbol.RefKind != RefKind.None) {
+                    return false;
+                }
+            }
             if (method.Symbol.Parameters.Any(p => !SourceCompiler.IsObjectScalar(p.Type))) {
                 return false;
             }
@@ -532,7 +541,8 @@ namespace Catalyst.CCSC.Frontend {
                     if (instance.Parent is not IFieldReferenceOperation field || field.Instance != instance) {
                         return false;
                     }
-                } else if (op is IReturnOperation or IBranchOperation or ILoopOperation or IVariableDeclaratorOperation or ILocalReferenceOperation or IAddressOfOperation ||
+                } else if (op is IReturnOperation && (method.Symbol.MethodKind == MethodKind.Constructor || op.Parent != method.Body) ||
+                    op is IBranchOperation or ILoopOperation or IVariableDeclaratorOperation or ILocalReferenceOperation or IAddressOfOperation ||
                     op is IInvocationOperation { TargetMethod.RefKind: not RefKind.None } || op.Type is IPointerTypeSymbol || SourceCompiler.IsObject(op.Type)) {
                     return false;
                 }
@@ -540,14 +550,14 @@ namespace Catalyst.CCSC.Frontend {
             return true;
         }
 
-        private static ObjectPlan Analyze(SourceMethod method, Flow flow, Dictionary<IMethodSymbol, Origins> summaries, Dictionary<IMethodSymbol, IBlockOperation> scalarConstructors) {
+        private static ObjectPlan Analyze(SourceMethod method, Flow flow, Dictionary<IMethodSymbol, Origins> summaries, Dictionary<IMethodSymbol, IBlockOperation> scalarBodies) {
             ObjectPlan plan = new();
             if (method.Body == null) {
                 return plan;
             }
             List<IOperation> operations = flow.Operations;
             PlanResults(method, flow, plan, summaries);
-            FindScalars(flow, plan, scalarConstructors);
+            FindScalars(flow, plan, scalarBodies);
             ControlFlowGraph? cfg = !operations.Any(op => SourceCompiler.IsObject(op.Type)) ? null : method.Body.Parent switch {
                 IMethodBodyOperation body => ControlFlowGraph.Create(body),
                 IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
@@ -640,20 +650,52 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
-        private static void FindScalars(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, IBlockOperation> scalarConstructors) {
+        private static void FindScalars(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, IBlockOperation> scalarBodies) {
             List<IOperation> operations = flow.Operations;
             foreach (IObjectCreationOperation construction in operations.OfType<IObjectCreationOperation>()) {
-                if (construction.Constructor != null && scalarConstructors.TryGetValue(construction.Constructor, out IBlockOperation? body)) {
+                if (construction.Constructor != null && scalarBodies.TryGetValue(construction.Constructor, out IBlockOperation? body)) {
                     plan.ScalarConstructors.Add(construction, body);
+                }
+            }
+            HashSet<ISymbol> rebound = new(SymbolEqualityComparer.Default);
+            foreach (ISimpleAssignmentOperation write in operations.OfType<ISimpleAssignmentOperation>()) {
+                if (BindingSymbol(write.Target) is { } target) {
+                    rebound.Add(target);
                 }
             }
             Dictionary<ILocalSymbol, IObjectCreationOperation> candidates = new(SymbolEqualityComparer.Default);
             foreach (IOperation op in operations) {
                 if (op is IVariableDeclaratorOperation { Symbol.RefKind: RefKind.None } variable &&
-                    variable.GetVariableInitializer()?.Value is IObjectCreationOperation creation && SourceCompiler.IsObject(variable.Symbol.Type) &&
+                    variable.GetVariableInitializer()?.Value is IObjectCreationOperation creation && SourceCompiler.IsObject(variable.Symbol.Type) && !rebound.Contains(variable.Symbol) &&
                     (creation.Constructor!.IsImplicitlyDeclared || plan.ScalarConstructors.ContainsKey(creation))) {
                     candidates.Add(variable.Symbol, creation);
                     plan.Scalars.Add(variable.Symbol, new(SymbolEqualityComparer.Default));
+                }
+            }
+            // A conditional reference can select addresses instead of copying
+            // values when its only observations are through primitive fields.
+            Dictionary<IConditionalOperation, ILocalSymbol> choices = [];
+            foreach (IVariableDeclaratorOperation variable in operations.OfType<IVariableDeclaratorOperation>()) {
+                if (variable.Symbol.RefKind != RefKind.None || variable.GetVariableInitializer()?.Value is not IConditionalOperation {
+                    IsRef: false, WhenTrue: ILocalReferenceOperation left, WhenFalse: ILocalReferenceOperation right } choice ||
+                    !candidates.ContainsKey(left.Local) || !candidates.ContainsKey(right.Local)) {
+                    continue;
+                }
+                HashSet<IFieldSymbol> fields = new(SymbolEqualityComparer.Default);
+                bool eligible = true;
+                foreach (ILocalReferenceOperation use in operations.OfType<ILocalReferenceOperation>()) {
+                    if (!SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
+                        continue;
+                    }
+                    if (use.Parent is not IFieldReferenceOperation field || field.Instance != use || !SourceCompiler.IsObjectScalar(field.Field.Type)) {
+                        eligible = false;
+                        break;
+                    }
+                    fields.Add(field.Field);
+                }
+                if (eligible) {
+                    choices.Add(choice, variable.Symbol);
+                    plan.ScalarChoices.Add(variable.Symbol, fields);
                 }
             }
             foreach (IOperation op in operations) {
@@ -663,8 +705,15 @@ namespace Catalyst.CCSC.Frontend {
                     }
                     if (op.Parent is IFieldReferenceOperation field && field.Instance == op) {
                         fields.Add(field.Field);
+                    } else if (op.Parent is IConditionalOperation choice && choices.TryGetValue(choice, out ILocalSymbol? selected) && choice.Condition != op) {
+                        fields.UnionWith(plan.ScalarChoices[selected]);
+                    } else if (op.Parent is IInvocationOperation call && call.Instance == op && scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
+                        foreach (IFieldReferenceOperation access in body.Descendants().OfType<IFieldReferenceOperation>()) {
+                            fields.Add(access.Field);
+                        }
+                        plan.ScalarCalls.Add(call, body);
                     } else if (op.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation alias } && alias.Symbol.RefKind == RefKind.None &&
-                             !operations.OfType<ISimpleAssignmentOperation>().Any(a => SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Target), alias.Symbol))) {
+                             !rebound.Contains(alias.Symbol)) {
                         plan.ScalarAliases[alias.Symbol] = root.Symbol;
                     } else {
                         plan.Scalars.Remove(root.Symbol);
@@ -672,10 +721,15 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             foreach ((ILocalSymbol root, IObjectCreationOperation site) in candidates) {
-                if (operations.OfType<ISimpleAssignmentOperation>().Any(a => SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Target), root)) ||
-                    plan.CallerSites.Contains(site) || EnclosingLoop(site) != null && plan.Scalars.TryGetValue(root, out HashSet<IFieldSymbol>? used) &&
+                if (plan.CallerSites.Contains(site) || EnclosingLoop(site) != null && plan.Scalars.TryGetValue(root, out HashSet<IFieldSymbol>? used) &&
                     used.Any(f => SourceCompiler.IsObject(f.Type))) {
                     plan.Scalars.Remove(root);
+                }
+            }
+            foreach ((IConditionalOperation choice, ILocalSymbol selected) in choices) {
+                if (!plan.Scalars.ContainsKey(((ILocalReferenceOperation) choice.WhenTrue).Local) &&
+                    !plan.Scalars.ContainsKey(((ILocalReferenceOperation) choice.WhenFalse!).Local)) {
+                    plan.ScalarChoices.Remove(selected);
                 }
             }
             foreach ((ILocalSymbol alias, ILocalSymbol root) in plan.ScalarAliases.ToArray()) {

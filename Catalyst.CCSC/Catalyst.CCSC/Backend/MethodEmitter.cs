@@ -69,7 +69,7 @@ namespace Catalyst.CCSC.Backend {
                     ILocalReferenceOperation { IsDeclaration: true } declared => declared.Local,
                     _ => null
                 };
-                if (local != null && !plan.ScalarAliases.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
+                if (local != null && !plan.ScalarAliases.ContainsKey(local) && !plan.ScalarChoices.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
                     slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
                     if (_owningBindings.ContainsKey(local)) {
                         Store(LLVMValueRef.CreateConstNull(Pointer), slots[local]);
@@ -107,6 +107,10 @@ namespace Catalyst.CCSC.Backend {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
                                 if (_plan.InitiallyEmpty.Contains(variable.Symbol)) {
+                                    continue;
+                                }
+                                if (_plan.ScalarChoices.TryGetValue(variable.Symbol, out HashSet<IFieldSymbol>? selected)) {
+                                    SelectFields(variable.Symbol, (IConditionalOperation) initializer.Value, selected);
                                     continue;
                                 }
                                 if (_snapshots.Contains(variable.Symbol)) {
