@@ -326,6 +326,9 @@ namespace Catalyst.CCSC.Backend {
                         _ => throw CompilationError.At(op.Syntax, $"Unsupported unary operator '{unary.OperatorKind}'.")
                     };
                 case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
+                    if (_plan.IdentityResults.TryGetValue(binary, out bool equal)) {
+                        return Index(context.Int1Type, equal ? 1 : 0);
+                    }
                     if (binary.OperatorKind is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals &&
                         ObjectIdentityOperand(binary.LeftOperand) is { } first && ObjectIdentityOperand(binary.RightOperand) is { } second) {
                         if ((first as ILocalReferenceOperation ?? second as ILocalReferenceOperation) is { } local && _snapshots.Contains(local.Local)) {

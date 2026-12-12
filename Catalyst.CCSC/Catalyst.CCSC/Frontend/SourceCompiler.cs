@@ -28,6 +28,7 @@ namespace Catalyst.CCSC.Frontend {
     internal sealed class ObjectPlan {
         internal readonly List<IOperation> FrameSites = [];
         internal readonly Dictionary<IOperation, IOperation> ReusedSlots = [];
+        internal readonly Dictionary<IBinaryOperation, bool> IdentityResults = [];
         internal readonly Dictionary<IInvocationOperation, IBlockOperation> ScalarCalls = [];
         internal readonly Dictionary<IObjectCreationOperation, IBlockOperation> ScalarConstructors = [];
         internal readonly HashSet<IOperation> CallerSites = [];
@@ -741,6 +742,44 @@ namespace Catalyst.CCSC.Frontend {
                     plan.Scalars.Add(variable.Symbol, new(SymbolEqualityComparer.Default));
                 }
             }
+            // Fold only side-effect-free operands. A site in a loop may
+            // represent several simultaneous identities, even through aliases.
+            HashSet<IOperation> folded = [];
+            foreach (IBinaryOperation comparison in operations.OfType<IBinaryOperation>()) {
+                if (comparison.OperatorMethod != null || comparison.OperatorKind is not (BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals)) {
+                    continue;
+                }
+                IOperation left = Operand(comparison.LeftOperand);
+                IOperation right = Operand(comparison.RightOperand);
+                if (!FreshOrNull(left, out IOperation? a) || !FreshOrNull(right, out IOperation? b) ||
+                    a == null && b == null || a != null && a == b && EnclosingLoop(a) != null) {
+                    continue;
+                }
+                plan.IdentityResults.Add(comparison, (a == b) == (comparison.OperatorKind == BinaryOperatorKind.Equals));
+                folded.Add(left);
+                folded.Add(right);
+            }
+
+            static IOperation Operand(IOperation value) =>
+                value is IConversionOperation { IsImplicit: true, Conversion.IsReference: true, OperatorMethod: null } conversion ? Unwrap(conversion.Operand) : Unwrap(value);
+
+            bool FreshOrNull(IOperation value, out IOperation? site) {
+                site = null;
+                if (value.ConstantValue is { HasValue: true, Value: null }) {
+                    return true;
+                }
+                if (value is not ILocalReferenceOperation { Local.RefKind: RefKind.None } || !SourceCompiler.IsObject(value.Type)) {
+                    return false;
+                }
+                Origins origins = flow.Value(value);
+                if (origins.Null || origins.Static || origins.Unknown || origins.Interior || origins.Arguments.Count != 0 ||
+                    origins.Reads.Count != 0 || origins.Sites.Count != 1 || origins.Sites.Single() is not IObjectCreationOperation creation) {
+                    return false;
+                }
+                site = creation;
+                return true;
+            }
+
             // A conditional reference can select addresses instead of copying
             // values when its only observations are through primitive fields.
             Dictionary<IConditionalOperation, ILocalSymbol> choices = [];
@@ -753,7 +792,11 @@ namespace Catalyst.CCSC.Frontend {
                 HashSet<IFieldSymbol> fields = new(SymbolEqualityComparer.Default);
                 bool eligible = true;
                 foreach (ILocalReferenceOperation use in operations.OfType<ILocalReferenceOperation>()) {
-                    if (!SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
+                    if (folded.Contains(use) || !SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
+                        continue;
+                    }
+                    if (use.Parent is IInvocationOperation call && call.Instance == use && scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
+                        IncludeMethod(call, body, fields);
                         continue;
                     }
                     if (use.Parent is not IFieldReferenceOperation field || field.Instance != use || !SourceCompiler.IsObjectScalar(field.Field.Type)) {
@@ -768,7 +811,7 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             foreach (IOperation op in operations) {
-                if (op is ILocalReferenceOperation local && flow.Value(local).Sites.Count == 1 && flow.Value(local).Sites.First() is IObjectCreationOperation origin) {
+                if (op is ILocalReferenceOperation local && !folded.Contains(op) && flow.Value(local).Sites.Count == 1 && flow.Value(local).Sites.First() is IObjectCreationOperation origin) {
                     if (origin.Parent is not IVariableInitializerOperation { Parent: IVariableDeclaratorOperation root } || !plan.Scalars.TryGetValue(root.Symbol, out HashSet<IFieldSymbol>? fields)) {
                         continue;
                     }
@@ -777,10 +820,7 @@ namespace Catalyst.CCSC.Frontend {
                     } else if (op.Parent is IConditionalOperation choice && choices.TryGetValue(choice, out ILocalSymbol? selected) && choice.Condition != op) {
                         fields.UnionWith(plan.ScalarChoices[selected]);
                     } else if (op.Parent is IInvocationOperation call && call.Instance == op && scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
-                        foreach (IFieldReferenceOperation access in body.Descendants().OfType<IFieldReferenceOperation>()) {
-                            fields.Add(access.Field);
-                        }
-                        plan.ScalarCalls.Add(call, body);
+                        IncludeMethod(call, body, fields);
                     } else if (op.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation alias } && alias.Symbol.RefKind == RefKind.None &&
                              !rebound.Contains(alias.Symbol)) {
                         plan.ScalarAliases[alias.Symbol] = root.Symbol;
@@ -789,6 +829,13 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
+            void IncludeMethod(IInvocationOperation call, IBlockOperation body, HashSet<IFieldSymbol> fields) {
+                foreach (IFieldReferenceOperation access in body.Descendants().OfType<IFieldReferenceOperation>()) {
+                    fields.Add(access.Field);
+                }
+                plan.ScalarCalls[call] = body;
+            }
+
             foreach ((ILocalSymbol root, IObjectCreationOperation site) in candidates) {
                 if (plan.CallerSites.Contains(site) || EnclosingLoop(site) != null && plan.Scalars.TryGetValue(root, out HashSet<IFieldSymbol>? used) &&
                     used.Any(f => SourceCompiler.IsObject(f.Type))) {
