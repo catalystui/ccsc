@@ -124,6 +124,8 @@ Errors are written to standard error and return a nonzero exit code.
 | `CS...` | Roslyn source diagnostics |
 | `CCSC000x` | Command-line, file, or configuration errors |
 | `CCSC1001` | Unsupported language construct or type |
+| `CCSC1002` | CCSC could not prove an object access, escape, capacity, or storage reuse safe |
+| `CCSC1003` | A recognized unbounded chain of retained objects requires heap storage |
 | `CCSC2xxx` | Backend or native linking failures |
 
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.

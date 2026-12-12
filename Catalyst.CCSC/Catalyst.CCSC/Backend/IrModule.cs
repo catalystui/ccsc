@@ -51,16 +51,15 @@ namespace Catalyst.CCSC.Backend {
             IrModule ir = new(source);
             try {
                 using LLVMBuilderRef builder = ir.context.CreateBuilder();
-                HashSet<IMethodSymbol> borrowedResults = new(methods.Where(ObjectPlan.ReturnsBorrowed).Select(m => m.Symbol), SymbolEqualityComparer.Default);
-                ObjectPlan[] plans = methods.Select(m => ObjectPlan.Analyze(m, borrowedResults)).ToArray();
-                MethodEmitter emitter = new(ir.context, ir.Module, builder, borrowedResults);
-                ILookup<string, SourceMethod> byName = methods.ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
+                Dictionary<IMethodSymbol, ObjectPlan> plans = ObjectPlan.Analyze(methods);
+                MethodEmitter emitter = new(ir.context, ir.Module, builder, plans);
+                ILookup<string, SourceMethod> byName = methods.Where(m => m.Symbol.IsStatic).ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
                 HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
                     token.ThrowIfCancellationRequested();
                     IMethodSymbol symbol = method.Symbol;
                     // Keep the original C ABI for unique public entry points in global public classes.
-                    bool legacy = symbol.DeclaredAccessibility == Accessibility.Public &&
+                    bool legacy = symbol.IsStatic && symbol.DeclaredAccessibility == Accessibility.Public &&
                                   symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
                                   symbol.ContainingType.ContainingType == null && symbol.ContainingNamespace.IsGlobalNamespace &&
                                   byName[symbol.Name].Count() == 1;
@@ -74,7 +73,7 @@ namespace Catalyst.CCSC.Backend {
                     SourceMethod method = methods[i];
                     token.ThrowIfCancellationRequested();
                     if (method.Body != null) {
-                        emitter.EmitBody(method.Symbol, method.Body, plans[i]);
+                        emitter.EmitBody(method.Symbol, method.Body, plans[method.Symbol]);
                     }
                 }
                 if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {

@@ -89,11 +89,19 @@ Local experiments produced 2 KiB Hello World and 3.5 KiB Mandelbrot executables.
 
 ## Compiler-directed object storage
 
-CCSC now compiles field-only classes with primitive members, implicit parameterless construction, and object initializers. Bound reference uses determine when storage can be eliminated, split into scalars, held in an invocation or its fixed-size region, supplied by a caller, or represented by an immutable static object. Internal calls support borrowing and fresh factory results. The native ABI is unchanged.
+CCSC compiles source classes with primitive and reference fields, instance constructors, object initializers, and nonvirtual instance methods. Bound reference uses determine when storage can be eliminated, split into scalars, held in an invocation or its fixed-size region, supplied by a caller, or represented by an immutable static object. Internal calls support borrowing and fresh factory results. The native ABI is unchanged.
 
 [Objects.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Objects.cs) and the [memory tests](Catalyst.CCSC/Catalyst.CCSC.Tests/MemoryTests.cs) cover initializer effects, shared mutations, borrowed results, distinct identities, forwarding caller storage, loop reuse, recursion, and rejected escapes. They inspect portable IR under 32- and 64-bit pointer layouts, run native callers at O0, O2, and Oz, and inspect the import directory of a freestanding Windows x64 object example. The layout checks do not execute a 32-bit program. On the Windows x64 verification host, both an import-free object example and an empty returning entry remained alive. The object example exited successfully with explicit `ExitProcess`.
 
-See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the proof rules and limitations. Compiler-managed heap storage and release, counting and cycle reclamation, and concurrent mutable ownership remain deferred. There is no allocator or reclamation dependency in generated object code for this subset.
+[Lifetimes.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Lifetimes.cs) exercises mixed fresh and borrowed returns, mutually recursive factories, reference reassignment, bounded chains, and closed cyclic graphs. The memory tests run the native ownership examples at O0, O1, O2, O3, Os, and Oz. They also check portable IR for selective non-atomic counts and Windows PE imports for allocator independence.
+
+Before the bounded graph extension, the Windows x64 Release suite passed all 83 tests with .NET SDK 11.0.101. Native ownership examples ran at all six optimization levels. The 32-bit checks verified IR layout only. macOS execution is still unverified for this change.
+
+The bounded graph extension adds caller storage for reachable fresh nodes, distinct slots for simultaneously live result candidates, and propagation of reference writes through stable parameters. It also adds scalar lowering for eligible constructors, constant constructor evaluation for immutable statics, frame slot reuse across statements, checked region accounting and reuse of bounded inner graphs confined to an outer iteration.
+
+The extension builds in Release. Its generated IR and native behavior remain unverified. Two existing negative cases in `RejectsUnprovenObjectLifetimes` still expect rejection of the fresh child in `Grow()` and the alternative results in `Escape(bool)`. Those cases now have caller storage.
+
+The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features
 
