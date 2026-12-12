@@ -188,7 +188,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int churn(int, unsigned), nested_graphs(int), frozen(void), graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int), field_owner(int);
+                                      extern int churn(int, unsigned), nested_graphs(int), frozen(void), graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int), field_owner(int), loop_scope(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0, sum = 0;
@@ -226,6 +226,7 @@ namespace Catalyst.CCSC.Tests {
                                               if (churn((int)k, k * 113u) != (a == b) + 2*(b == c) + 3*a + 5*b + 7*c) return 13;
                                           }
                                           if (nested_graphs(70000) != 560000) return 14;
+                                          if (loop_scope(10000) != 90000) return 16;
                                           if (frozen() != 13) return 12;
                                           if (sliding_cycle(1000000) != 999999) return 10;
                                           return graph_loop(1000000) == 2999996 ? 0 : 3;

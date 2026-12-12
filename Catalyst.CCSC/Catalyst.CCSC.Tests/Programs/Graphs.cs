@@ -257,6 +257,29 @@ public static class Graphs {
         return last == null ? 0 : last.Value;
     }
 
+    [CCSC.NativeExport("loop_scope")]
+    public static int LoopScope(int n) {
+        int sum = 0;
+        for (int k = 0; k < n; k++) {
+            int i = 0;
+            for (Node? a = null, b = null; i < 8; i++) {
+                Node fresh = new Node { Value = i };
+                if (a != null && a == b) {
+                    sum += a.Value;
+                }
+                a = fresh;
+                if (i % 2 == 0) {
+                    b = a;
+                    continue;
+                }
+                if (k % 2 == 0 && i == 5) {
+                    break;
+                }
+            }
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("bounded")]
     public static int Bounded(int n) {
         Node? head = null;

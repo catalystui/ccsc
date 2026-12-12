@@ -78,6 +78,7 @@ namespace Catalyst.CCSC.Backend {
                 FallThrough(test);
             }
             builder.PositionAtEnd(end);
+            EndBindings(loop);
             loopTargets.Remove(loop.ContinueLabel);
             loopTargets.Remove(loop.ExitLabel);
         }

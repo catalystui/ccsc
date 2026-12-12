@@ -733,7 +733,9 @@ namespace Catalyst.CCSC.Frontend {
                     declaration.GetVariableInitializer()?.Value.ConstantValue is { HasValue: true, Value: null } && EnclosingLoop(declaration) == null) {
                     plan.InitiallyEmpty.Add(declaration.Symbol);
                 } else if (operation is IBlockOperation block) {
-                    End(operation, block);
+                    End(operation, block.Locals);
+                } else if (operation is ILoopOperation iteration) {
+                    End(operation, iteration.Locals);
                 } else if (operation is IBranchOperation branch) {
                     for (IOperation? scope = branch.Parent; scope != null && scope != body; scope = scope.Parent) {
                         if (scope is ILoopOperation loop && (SymbolEqualityComparer.Default.Equals(branch.Target, loop.ContinueLabel) ||
@@ -741,14 +743,14 @@ namespace Catalyst.CCSC.Frontend {
                             break;
                         }
                         if (scope is IBlockOperation exited) {
-                            End(operation, exited);
+                            End(operation, exited.Locals);
                         }
                     }
                 }
             }
 
-            void End(IOperation edge, IBlockOperation scope) {
-                foreach (ILocalSymbol local in scope.Locals) {
+            void End(IOperation edge, IEnumerable<ILocalSymbol> bindings) {
+                foreach (ILocalSymbol local in bindings) {
                     if (!counted.Contains(local)) {
                         continue;
                     }
