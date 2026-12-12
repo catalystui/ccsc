@@ -1572,19 +1572,54 @@ namespace Catalyst.CCSC.Frontend {
                     position++;
                 }
             }
-            // A stored reference can survive without another explicit read of its source.
+            // An edge extends the child's interval through every possible use
+            // of its holder. Propagate the latest endpoints first so each node
+            // is settled once, including nodes in a cycle.
+            Dictionary<IOperation, HashSet<IOperation>> children = [];
             foreach (Capture capture in flow.Captures) {
-                foreach (IOperation site in flow.Source(capture).Sites) {
-                    last[site] = int.MaxValue;
-                }
+                Connect(flow.Value(capture.Receiver), flow.Source(capture));
             }
             foreach (ISimpleAssignmentOperation write in flow.Operations.OfType<ISimpleAssignmentOperation>()) {
-                if (write.Target is IFieldReferenceOperation && SourceCompiler.IsObject(write.Type)) {
-                    foreach (IOperation site in flow.Value(write.Value).Sites) {
-                        last[site] = int.MaxValue;
+                if (write.Target is IFieldReferenceOperation field && SourceCompiler.IsObject(write.Type)) {
+                    Connect(flow.Value(Receiver(field)), flow.Value(write.Value));
+                }
+            }
+            HashSet<IOperation> settled = [];
+            Stack<IOperation> pending = new();
+            foreach ((IOperation root, int end) in last.Where(pair => children.ContainsKey(pair.Key)).OrderByDescending(pair => pair.Value).ToArray()) {
+                pending.Push(root);
+                while (pending.TryPop(out IOperation? holder)) {
+                    if (!settled.Add(holder) || !children.TryGetValue(holder, out HashSet<IOperation>? targets)) {
+                        continue;
+                    }
+                    foreach (IOperation child in targets) {
+                        last[child] = Math.Max(end, last.GetValueOrDefault(child));
+                        pending.Push(child);
                     }
                 }
             }
+
+            void Connect(Origins holder, Origins value) {
+                if (value.Sites.Count == 0) {
+                    return;
+                }
+                if (holder.Unknown || holder.Arguments.Count != 0 || holder.Static || holder.Reads.Count != 0 || holder.Sites.Count == 0) {
+                    foreach (IOperation child in value.Sites) {
+                        last[child] = int.MaxValue;
+                    }
+                    return;
+                }
+                foreach (IOperation site in holder.Sites) {
+                    if (!last.ContainsKey(site) || plan.CallerSites.Contains(site) || plan.Regions.ContainsKey(site)) {
+                        last[site] = int.MaxValue;
+                    }
+                    if (!children.TryGetValue(site, out HashSet<IOperation>? targets)) {
+                        children.Add(site, targets = []);
+                    }
+                    targets.UnionWith(value.Sites);
+                }
+            }
+
             ReuseSlots(plan.FrameSites, plan, summaries, Disjoint, callerOwned: false);
 
             bool Disjoint(IOperation old, IOperation site) =>
@@ -1596,6 +1631,7 @@ namespace Catalyst.CCSC.Frontend {
                 return;
             }
             HashSet<IOperation> observed = plan.Regions.Values.Distinct().Where(r => r.ObserveFields).SelectMany(r => r.Members.Select(edge => edge.Item1)).ToHashSet();
+            Dictionary<ITypeSymbol, ITypeSymbol[]> layouts = new(SymbolEqualityComparer.Default);
             List<List<IOperation>> slots = [];
             foreach (IOperation site in sites.ToArray()) {
                 if (observed.Contains(site)) {
@@ -1606,7 +1642,7 @@ namespace Catalyst.CCSC.Frontend {
                     continue;
                 }
                 List<IOperation>? reuse = slots.FirstOrDefault(group =>
-                    SymbolEqualityComparer.Default.Equals(group[0].Type, site.Type) &&
+                    Compatible(group[0].Type!, site.Type!) &&
                     SymbolEqualityComparer.Default.Equals(GraphLayout(group[0]), GraphLayout(site)) &&
                     group.All(old => disjoint(old, site)));
                 if (reuse == null) {
@@ -1616,6 +1652,19 @@ namespace Catalyst.CCSC.Frontend {
                     plan.ReusedSlots.Add(site, reuse[0]);
                     reuse.Add(site);
                 }
+            }
+
+            // Match complete field sequences, leaving padding and pointer
+            // width to LLVM. Neither nominal identity nor field names escape.
+            bool Compatible(ITypeSymbol left, ITypeSymbol right) =>
+                SymbolEqualityComparer.Default.Equals(left, right) || Fields(left).SequenceEqual(Fields(right), SymbolEqualityComparer.Default);
+
+            ITypeSymbol[] Fields(ITypeSymbol type) {
+                if (!layouts.TryGetValue(type, out ITypeSymbol[]? fields)) {
+                    fields = type.GetMembers().OfType<IFieldSymbol>().Where(field => !field.IsStatic).Select(field => field.Type).ToArray();
+                    layouts.Add(type, fields);
+                }
+                return fields;
             }
 
             IMethodSymbol? GraphLayout(IOperation site) =>

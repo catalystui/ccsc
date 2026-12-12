@@ -158,6 +158,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Integer ranges can bound variable loop starts and limits. Sequential storage for an inner graph can be reused when the outermost body clears all surviving local roots before object access. Region capacity remains static.
 - Interprocedural field writes use incoming identities through aliases, conditional choices and reassignment between borrows. The analysis conservatively includes all possible pairings.
 - When helpers can update several stable frame fields, selection checks those fields and owning locals directly. This avoids caller counter updates from the helper. With many owners, the search can require a quadratic number of comparisons.
+- Frame storage uses transitive last uses for field stores and helper captures, including cyclic groups. Disjoint sites with matching field sequences can share storage across class types.
 
 ### Open limits
 
