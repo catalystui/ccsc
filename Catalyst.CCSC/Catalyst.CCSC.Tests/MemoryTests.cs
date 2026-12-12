@@ -113,13 +113,15 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
-        public async Task FreestandingObjectExecutableHasNoImports() {
+        [DataRow("Objects.cs", "Objects.Region(3); Objects.Reentrant();")]
+        [DataRow("Lifetimes.cs", "Lifetimes.Shared(1200); Lifetimes.Cycles(50);")]
+        public async Task FreestandingObjectExecutableHasNoImports(string program, string body) {
             if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) {
                 Assert.Inconclusive("Direct executable generation requires Windows x64.");
             }
             string entry = PathInOutput("Entry.cs"), exe = PathInOutput("objects.exe");
-            File.WriteAllText(entry, "class Entry { [CCSC.NativeExport(\"start\")] static void Start() { Objects.Region(3); Objects.Reentrant(); } }");
-            Assert.AreEqual(0, await Program.Main([ ProgramFile("Objects.cs"), entry, "--exe", "--entry", "start", "-O0", "-o", exe ]));
+            File.WriteAllText(entry, "class Entry { [CCSC.NativeExport(\"start\")] static void Start() { " + body + " } }");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile(program), entry, "--exe", "--entry", "start", "-O0", "-o", exe ]));
             using FileStream stream = File.OpenRead(exe);
             using PEReader reader = new(stream);
             PEHeader header = reader.PEHeaders.PEHeader!;
@@ -129,27 +131,31 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
-        [DataRow("class C { public C Next; }", "primitive instance field")]
-        [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field")]
-        [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement")]
-        [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement")]
-        [DataRow("class C { ~C() {} }", "Unsupported declaration")]
-        [DataRow("class C { public int N = 4; }", "primitive instance field")]
-        [DataRow("class C { static C saved; }", "static readonly")]
-        [DataRow("class C { int n; static readonly C shared = new C(); }", "immutable object")]
-        [DataRow("class C { static C Escape(C arg, bool b) { if (b) return arg; return new C(); } }", "proven fresh origin")]
-        [DataRow("class C { static C Pick(C x) => x; static C Escape() => Pick(new C()); }", "proven fresh origin")]
-        [DataRow("class C { static C Escape(C x) { x = new C(); return x; } }", "proven fresh origin")]
-        [DataRow("class C { static C Escape(bool b) { var a = new C(); if (b) return a; return new C(); } }", "potentially live")]
-        [DataRow("class C { [CCSC.NativeImport(\"keep\")] static extern void Keep(C c); }", "internal by-value")]
-        [DataRow("public class C { public static C Leak() => new C(); }", "internal by-value")]
-        [DataRow("class C { static void F(ref C c) { } }", "internal by-value")]
-        [DataRow("class C { int x; static ref int Bad() { var c = new C(); return ref c.x; } }", "addressable")]
-        [DataRow("class C { static void F() { C c = default; } }", "Unsupported object reference")]
-        [DataRow("class C { static bool F(int n) { var prior = new C(); while (n-- > 0) { var next = new C(); if (prior == next) return true; prior = next; } return false; } }", "loop-carried")]
-        [DataRow("class C { static void F() { var c = new C(); C* p = &c; } }", "Raw pointers")]
+        [DataRow("class C { static C F() { C Inner(C p) => p; return new C(); } static C G() => F(); }", "closure capture", "CCSC1001")]
+        [DataRow("class C { C next; C(C x) { next=x; } static C Make(C x) => new C(x); }", "pooled member write", "CCSC1002")]
+        [DataRow("class C { int value; static int Bad() { C a = null; return a!.value; } }", "non-null", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad(int n) { C a = null; for (int i=0;i<4;i++) { i=n; a=new C {next=a}; } } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { int x; static int Read() { C a = null; return a.x; } }", "non-null", "CCSC1002")]
+        [DataRow("class C { int x; static int Read(C? a) { if (a != null) { a = null; return a.x; } return 0; } }", "non-null", "CCSC1002")]
+        [DataRow("class C { int x; static int Read(C a) => a.x; static int Bad() => Read(null); }", "non-null", "CCSC1002")]
+        [DataRow("class C { C next; static void Set(C external) { external.next = new C(); } }", "borrowed or caller-owned", "CCSC1002")]
+        [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "heap management", "CCSC1003")]
+        [DataRow("class C { C next; static C Grow() => new C { next = new C() }; }", "caller-owned", "CCSC1002")]
+        [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
+        [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
+        [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
+        [DataRow("class C { ~C() {} }", "Unsupported declaration", "CCSC1001")]
+        [DataRow("class C { public int N = 4; }", "primitive instance field", "CCSC1001")]
+        [DataRow("class C { static C saved; }", "static readonly", "CCSC1001")]
+        [DataRow("class C { int n; static readonly C shared = new C(); }", "immutable object", "CCSC1001")]
+        [DataRow("class C { static C Escape(bool b) { var a = new C(); if (b) return a; return new C(); } }", "potentially live", "CCSC1002")]
+        [DataRow("class C { [CCSC.NativeImport(\"keep\")] static extern void Keep(C c); }", "internal by-value", "CCSC1001")]
+        [DataRow("public class C { public static C Leak() => new C(); }", "internal by-value", "CCSC1001")]
+        [DataRow("class C { static void F(ref C c) { } }", "internal by-value", "CCSC1001")]
+        [DataRow("class C { int x; static ref int Bad() { var c = new C(); return ref c.x; } }", "addressable", "CCSC1001")]
+        [DataRow("class C { static void F() { var c = new C(); C* p = &c; } }", "Raw pointers", "CCSC1001")]
         [DoNotParallelize]
-        public async Task RejectsUnprovenObjectLifetimes(string declaration, string expected) {
+        public async Task RejectsUnprovenObjectLifetimes(string declaration, string expected, string code) {
             string input = PathInOutput("Rejected.cs"), ir = PathInOutput("rejected.ll");
             File.WriteAllText(input, declaration + " class Anchor { static void Run() {} }");
             using StringWriter errors = new();
@@ -160,9 +166,99 @@ namespace Catalyst.CCSC.Tests {
             } finally {
                 Console.SetError(previous);
             }
-            Assert.Contains("error CCSC1001", errors.ToString());
+            Assert.Contains("error " + code, errors.ToString());
             Assert.Contains(expected, errors.ToString());
             Assert.IsFalse(File.Exists(ir));
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task SharedOwnersAndCyclesExecute(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "lifetime.obj" : "lifetime.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Lifetimes.cs"), optimization, "-o", obj ]));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, """
+                                      extern int shared(int), mixed(int), cycles(int), chain(int), unique(int), aliases(int), markers(void), boxed(int), transfer(int), recur(int), temporary(int);
+                                      static int expected(int n) {
+                                          int first=0, second=0, member=0, count=0;
+                                          for(int i=0;i<n;i++) {
+                                              count++;
+                                              if(i%2==0) first=i;
+                                              if(i%3==0) second=i;
+                                              if(i%5==0) member=i;
+                                              if(i%7==0) first=second;
+                                              if(i%11==0) second=0;
+                                              if(i%13==0) continue;
+                                              if(i==1100) break;
+                                          }
+                                          return first+second+member+count;
+                                      }
+                                      int main(void) {
+                                          for(int i=0;i<1200;i+=7) {
+                                              if(shared(i)!=expected(i)) return 1;
+                                              if(mixed(i)!=10 || aliases(i)!=i+1 || boxed(i)!=i+3) return 2;
+                                              int last=i-1;
+                                              if(cycles(i)!=(i ? last/2*2 + last/3*3 + 4 : 0)) return 3;
+                                              if(unique(i)!=i || recur(i%30)!=((i%2)?23:19)) return 4;
+                                              int saved=-1;
+                                              for(int j=0;j<i;j++) {
+                                                  int current=j;
+                                                  if(j%2==0) { saved=current; current=-1; }
+                                                  if(j%5==0) current=saved;
+                                                  if(j%11==0) saved=current;
+                                              }
+                                              if(transfer(i)!=saved || temporary(i)!=i*(i+1)/2) return 7;
+                                          }
+                                          for(int i=0;i<7;i++) if(chain(i)!=i*(i+1)/2) return 5;
+                                          if(chain(-1)!=21 || cycles(100000)!=200001 || markers()!=37) return 6;
+                                          return 0;
+                                      }
+                                      """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        public async Task BoundedOwnershipIrAndLayout() {
+            string ir = PathInOutput("lifetimes.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Lifetimes.cs"), "--ir-only", "-o", ir ]));
+            foreach (int bits in new[] { 32, 64 }) {
+                using LLVMContextRef context = LLVMContextRef.Create();
+                using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+                Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+                string text = module.PrintToString();
+                foreach (string line in text.Split('\n')) {
+                    if (line.StartsWith("declare ", StringComparison.Ordinal)) {
+                        Assert.Contains("@llvm.trap()", line);
+                    }
+                }
+                Assert.DoesNotContain("atomic", text);
+                Assert.DoesNotContain("cmpxchg", text);
+                LLVMValueRef shared = module.GetNamedFunction("shared");
+                Assert.Contains("region.counts = alloca [4 x i32]", shared.PrintToString());
+                Assert.Contains("owners.retain", shared.PrintToString());
+                Assert.Contains("owners.release", shared.PrintToString());
+                Assert.Contains("region.cursor", module.GetNamedFunction("chain").PrintToString());
+                Assert.Contains("region.counts = alloca [3 x i32]", module.GetNamedFunction("cycles").PrintToString());
+                Assert.DoesNotContain("region.counts", module.GetNamedFunction("mixed").PrintToString());
+                Assert.DoesNotContain("region.counts", module.GetNamedFunction("unique").PrintToString());
+                Assert.DoesNotContain("region.counts", module.GetNamedFunction("temporary").PrintToString());
+                Assert.DoesNotContain("alloca ptr", module.GetNamedFunction("aliases").PrintToString());
+                module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
+                LLVMTypeRef group = module.GetNamedFunction("cycles").EntryBasicBlock.FirstInstruction.AllocatedType;
+                Assert.AreEqual(6UL * 3 * (ulong) (bits / 8), module.DataLayoutObject.ABISizeOfType(group));
+                using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
+                Assert.IsTrue(module.TryRunPasses("default<O2>", default, options, out string passError), passError);
+                Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out error), error);
+                string optimized = module.PrintToString();
+                Assert.DoesNotContain("malloc", optimized);
+                Assert.DoesNotContain("atomic", optimized);
+                Assert.DoesNotContain("alloca", module.GetNamedFunction("aliases").PrintToString());
+            }
         }
 
         [TestMethod]

@@ -54,6 +54,10 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildCondBr(Expression(condition), body, end);
             }
             builder.PositionAtEnd(body);
+            if (_graphRegions.TryGetValue(loop, out RegionStorage? region)) {
+                LLVMValueRef generation = SelectStorage(region);
+                for (int i = 0; i < region.Plan.Sites.Count; i++) _objectStorage[region.Plan.Sites[i]] = MemberAddress(region.Layout, generation, i);
+            }
             Statement(loop.Body);
             FallThrough(step);
             if (loop is IForLoopOperation forLoop) {
