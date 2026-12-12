@@ -188,7 +188,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int churn(int, unsigned), nested_graphs(int), frozen(void), graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int);
+                                      extern int churn(int, unsigned), nested_graphs(int), frozen(void), graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int), field_owner(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0, sum = 0;
@@ -204,6 +204,7 @@ namespace Catalyst.CCSC.Tests {
                                               int total = 0;
                                               for (int k = 10; k >= 0 && k > i; k -= 2) total += k;
                                               if (bounded(i) != total) return 11;
+                                              if (field_owner(i) != (i > 0 ? (i-1)/2*2 : 0)) return 15;
                                               if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
                                               if (wrapped(i) != i + 1) return 5;
@@ -296,6 +297,9 @@ namespace Catalyst.CCSC.Tests {
             string churn = module.GetNamedFunction("churn").PrintToString();
             Assert.Contains("region.counts = alloca [4 x i8]", churn);
             Assert.Contains("owners.release", churn);
+            string field = module.GetNamedFunction("field_owner").PrintToString();
+            Assert.Contains("region.objects = alloca [2 x", field);
+            Assert.DoesNotContain("region.counts", field);
             string sliding = module.GetNamedFunction("sliding_cycle").PrintToString();
             Assert.Contains("region.objects = alloca [2 x", sliding);
             Assert.DoesNotContain("region.counts", sliding);

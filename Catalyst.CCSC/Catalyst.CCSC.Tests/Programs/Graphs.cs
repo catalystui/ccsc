@@ -240,6 +240,23 @@ public static class Graphs {
         return sum;
     }
 
+    [CCSC.NativeExport("field_owner")]
+    public static int FieldOwner(int n) {
+        Node holder = new Node();
+        for (int i = 0; i < n; i++) {
+            Node? previous = holder.Next;
+            Node fresh = new Node { Value = i };
+            if (previous == fresh) {
+                return -1;
+            }
+            if (i % 2 == 0) {
+                holder.Next = fresh;
+            }
+        }
+        Node? last = holder.Next;
+        return last == null ? 0 : last.Value;
+    }
+
     [CCSC.NativeExport("bounded")]
     public static int Bounded(int n) {
         Node? head = null;

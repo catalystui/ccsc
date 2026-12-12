@@ -119,6 +119,8 @@ Immutable static graphs support shared constructor arguments, distinct equal-val
 
 Ownership exits and last-use copies are planned before LLVM emission. Native tests compare deterministic reassignment sequences to a scalar model and exercise repeated inner-region resets.
 
+A single stable scalar field can select between two generations without a count. Entry-initialized owning locals avoid redundant release checks for null declarations outside loops.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

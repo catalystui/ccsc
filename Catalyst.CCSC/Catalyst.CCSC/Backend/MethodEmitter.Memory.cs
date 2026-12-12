@@ -116,7 +116,10 @@ namespace Catalyst.CCSC.Backend {
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
                 Store(builder.BuildAdd(index, one), region.Counts);
             } else if (region.Counts.Handle == 0) {
-                LLVMValueRef current = Load(Pointer, slots[region.Plan.Owners.Single()]);
+                LLVMValueRef owner = region.Plan.ScalarHolder is { } holder
+                    ? _scalarFields[holder][region.Plan.Members.Single().Item2]
+                    : slots[region.Plan.Owners.Single()];
+                LLVMValueRef current = Load(Pointer, owner);
                 LLVMValueRef delta = builder.BuildSub(builder.BuildPtrToInt(current, context.Int64Type), builder.BuildPtrToInt(region.Data, context.Int64Type));
                 index = builder.BuildZExt(builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, delta, region.Layout.SizeOf), context.Int32Type);
             } else {
@@ -287,6 +290,12 @@ namespace Catalyst.CCSC.Backend {
                     slotsByField.Add(field, builder.BuildAlloca(TypeOf(field.Type, field.DeclaringSyntaxReferences[0].GetSyntax()), local.Name + "." + field.Name));
                 }
                 _scalarFields.Add(local, slotsByField);
+            }
+            foreach (ObjectPlan.Region region in plan.Regions.Values.Distinct()) {
+                if (region.ScalarHolder is { } holder) {
+                    // Selection may precede a conditional declaration of the holder.
+                    Store(LLVMValueRef.CreateConstNull(Pointer), _scalarFields[holder][region.Members.Single().Item2]);
+                }
             }
             foreach ((ILocalSymbol alias, ILocalSymbol root) in plan.ScalarAliases) {
                 _scalarFields.Add(alias, _scalarFields[root]);

@@ -106,6 +106,9 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
+                                if (_plan.InitiallyEmpty.Contains(variable.Symbol)) {
+                                    continue;
+                                }
                                 if (_snapshots.Contains(variable.Symbol)) {
                                     StoreSnapshot(variable.Symbol, initializer.Value);
                                     continue;

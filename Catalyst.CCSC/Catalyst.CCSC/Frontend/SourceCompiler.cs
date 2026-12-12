@@ -39,9 +39,8 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<ISymbol> Owners = new(SymbolEqualityComparer.Default);
             internal int Capacity;
             internal bool Sequential;
-            // One known root can select a free generation directly. Field
-            // owners need metadata because their receiver may vary at run time.
-            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0);
+            internal ILocalSymbol? ScalarHolder;
+            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null);
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal ILoopOperation? ResetLoop;
@@ -49,6 +48,7 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<(IOperation, IFieldSymbol)> Members = [];
         }
         internal readonly Dictionary<IOperation, Region> Regions = [];
+        internal readonly HashSet<ILocalSymbol> InitiallyEmpty = new(SymbolEqualityComparer.Default);
         internal readonly HashSet<SyntaxNode> LastUseCopies = [];
         internal readonly Dictionary<IOperation, List<ILocalSymbol>> EndBindings = [];
         internal readonly HashSet<ILocalSymbol> Snapshots = new(SymbolEqualityComparer.Default);
@@ -567,6 +567,13 @@ namespace Catalyst.CCSC.Frontend {
             }
             ValidateCaptures(flow, plan);
             SplitReadOnlyOwners(flow, plan);
+            foreach (Region region in plan.Regions.Values) {
+                if (region.Capacity == 2 && !region.Sequential && region.Members.Count == 1 &&
+                    region.Members.Single().Item1.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation holder } &&
+                    plan.Scalars.ContainsKey(holder.Symbol)) {
+                    region.ScalarHolder = holder.Symbol;
+                }
+            }
             PlanBindingEnds(method.Body, flow, plan);
             bool Exclusive(IOperation first, IOperation second) =>
                 blocks.TryGetValue(first.Syntax, out HashSet<int>? a) && blocks.TryGetValue(second.Syntax, out HashSet<int>? b) &&
@@ -722,7 +729,10 @@ namespace Catalyst.CCSC.Frontend {
                 return;
             }
             foreach (IOperation operation in flow.Operations) {
-                if (operation is IBlockOperation block) {
+                if (operation is IVariableDeclaratorOperation declaration && counted.Contains(declaration.Symbol) &&
+                    declaration.GetVariableInitializer()?.Value.ConstantValue is { HasValue: true, Value: null } && EnclosingLoop(declaration) == null) {
+                    plan.InitiallyEmpty.Add(declaration.Symbol);
+                } else if (operation is IBlockOperation block) {
                     End(operation, block);
                 } else if (operation is IBranchOperation branch) {
                     for (IOperation? scope = branch.Parent; scope != null && scope != body; scope = scope.Parent) {
