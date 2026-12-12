@@ -110,6 +110,120 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly List<Capture> Captures = [];
             internal readonly HashSet<IOperation> Owned = [];
 
+            internal ControlFlowGraph? Graph;
+            internal Dictionary<CaptureId, List<IOperation>> Definitions = [];
+            internal List<(ISymbol Binding, IOperation Access)>[] Events = [];
+            private readonly Dictionary<SyntaxNode, Origins> _reads = [];
+            private readonly List<(Origins Read, IOperation Source)> _reaching = [];
+            private readonly List<(Origins Read, ISymbol Binding)> _fallbacks = [];
+
+            internal void PrepareBindings() {
+                if (!Operations.Any(op => SourceCompiler.IsObject(op.Type))) {
+                    return;
+                }
+                Graph = method.Body?.Parent switch {
+                    IMethodBodyOperation body => ControlFlowGraph.Create(body),
+                    IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
+                    _ => null
+                };
+                if (Graph == null) {
+                    return;
+                }
+                Definitions = CaptureDefinitions(Graph);
+                Events = ReferenceEvents(Graph, Definitions);
+                Dictionary<SyntaxNode, IOperation> sources = [];
+                Dictionary<SyntaxNode, ISymbol> mapped = [];
+                foreach (List<(ISymbol Binding, IOperation Access)> block in Events) {
+                    foreach ((ISymbol symbol, IOperation access) in block) {
+                        if (access is ISimpleAssignmentOperation write) {
+                            mapped[write.Syntax] = symbol;
+                        }
+                    }
+                }
+                HashSet<ISymbol> uncertain = new(SymbolEqualityComparer.Default);
+                HashSet<ISymbol> reassigned = new(SymbolEqualityComparer.Default);
+                foreach (IOperation op in Operations) {
+                    if (op is IVariableDeclaratorOperation variable && SourceCompiler.IsObject(variable.Symbol.Type) && variable.GetVariableInitializer() is { } init) {
+                        sources[variable.Syntax] = init.Value;
+                    } else if (op is ISimpleAssignmentOperation assignment && SourceCompiler.IsObject(assignment.Type) && BindingSymbol(assignment.Target) is { } target) {
+                        sources[assignment.Syntax] = assignment.Value;
+                        reassigned.Add(target);
+                        if (!SymbolEqualityComparer.Default.Equals(mapped.GetValueOrDefault(assignment.Syntax), target)) {
+                            uncertain.Add(target);
+                        }
+                    }
+                }
+                reassigned.ExceptWith(uncertain);
+                if (reassigned.Count == 0) {
+                    return;
+                }
+
+                // Search backwards to the nearest definition on each incoming
+                // path. The RHS remains an original bound operation so nested
+                // calls and fields participate in the same summary fixed point.
+                Dictionary<ISymbol, ISimpleAssignmentOperation>[] exits = Graph.Blocks.Select(_ =>
+                    new Dictionary<ISymbol, ISimpleAssignmentOperation>(SymbolEqualityComparer.Default)).ToArray();
+                List<(int Block, ISymbol Symbol, Origins Read)> entries = [];
+                foreach (BasicBlock block in Graph.Blocks) {
+                    Dictionary<ISymbol, ISimpleAssignmentOperation> writes = exits[block.Ordinal];
+                    foreach ((ISymbol symbol, IOperation access) in Events[block.Ordinal]) {
+                        if (!reassigned.Contains(symbol)) {
+                            continue;
+                        }
+                        if (access is ISimpleAssignmentOperation write) {
+                            writes[symbol] = write;
+                            continue;
+                        }
+                        if (!_reads.TryGetValue(access.Syntax, out Origins? read)) {
+                            _reads.Add(access.Syntax, read = new());
+                        }
+                        if (writes.TryGetValue(symbol, out ISimpleAssignmentOperation? previous)) {
+                            Add(read, symbol, previous);
+                        } else {
+                            entries.Add((block.Ordinal, symbol, read));
+                        }
+                    }
+                }
+                foreach ((int id, ISymbol symbol, Origins read) in entries) {
+                    if (!Graph.Blocks[id].IsReachable) {
+                        _fallbacks.Add((read, symbol));
+                        continue;
+                    }
+                    HashSet<int> seen = [];
+                    Stack<int> work = new();
+                    work.Push(id);
+                    while (work.TryPop(out int current)) {
+                        if (!seen.Add(current)) {
+                            continue;
+                        }
+                        BasicBlock block = Graph.Blocks[current];
+                        if (block.Predecessors.Length == 0) {
+                            if (symbol is IParameterSymbol parameter) {
+                                read.Arguments.Add(parameter.Ordinal);
+                            } else {
+                                _fallbacks.Add((read, symbol));
+                            }
+                        }
+                        foreach (ControlFlowBranch edge in block.Predecessors) {
+                            int predecessor = edge.Source.Ordinal;
+                            if (exits[predecessor].TryGetValue(symbol, out ISimpleAssignmentOperation? definition)) {
+                                Add(read, symbol, definition);
+                            } else {
+                                work.Push(predecessor);
+                            }
+                        }
+                    }
+                }
+
+                void Add(Origins read, ISymbol symbol, ISimpleAssignmentOperation write) {
+                    if (sources.TryGetValue(write.Syntax, out IOperation? source)) {
+                        _reaching.Add((read, source));
+                    } else {
+                        _fallbacks.Add((read, symbol));
+                    }
+                }
+            }
+
             // Follow only edges reachable from a possible fresh result. At a call boundary
             // every internal field aliases the same allocation unit as its factory call.
             private bool PropagateGraph() {
@@ -290,9 +404,9 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         return ReadMember(Value(Receiver(field)), field);
                     case ILocalReferenceOperation l:
-                        return Binding(l.Local);
+                        return _reads.TryGetValue(l.Syntax, out Origins? local) ? local : Binding(l.Local);
                     case IParameterReferenceOperation p:
-                        return Binding(p.Parameter);
+                        return _reads.TryGetValue(p.Syntax, out Origins? parameter) ? parameter : Binding(p.Parameter);
                     case IConditionalOperation c:
                         Origins choice = new();
                         choice.Merge(Value(c.WhenTrue));
@@ -335,6 +449,12 @@ namespace Catalyst.CCSC.Frontend {
 
             internal bool Propagate() {
                 bool changed = false;
+                foreach ((Origins read, ISymbol symbol) in _fallbacks) {
+                    changed |= read.Merge(Binding(symbol));
+                }
+                foreach ((Origins read, IOperation source) in _reaching) {
+                    changed |= read.Merge(Value(source));
+                }
                 foreach (Capture edge in Captures) {
                     changed |= WriteMember(edge.Receiver, edge.Field, Source(edge));
                 }
@@ -384,6 +504,7 @@ namespace Catalyst.CCSC.Frontend {
                 bySymbol.Add(methods[i].Symbol, flows[i]);
             }
             foreach (Flow flow in flows) {
+                flow.PrepareBindings();
                 foreach (IOperation op in flow.Operations) {
                     if (op is IAnonymousFunctionOperation or ILocalFunctionOperation) {
                         throw CompilationError.At(op.Syntax, "Nested executable bodies and closure capture are unsupported.");
@@ -605,12 +726,8 @@ namespace Catalyst.CCSC.Frontend {
                 return plan;
             }
             List<IOperation> operations = flow.Operations;
-            ControlFlowGraph? cfg = !operations.Any(op => SourceCompiler.IsObject(op.Type)) ? null : method.Body.Parent switch {
-                IMethodBodyOperation body => ControlFlowGraph.Create(body),
-                IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
-                _ => null
-            };
-            Dictionary<CaptureId, List<IOperation>> captures = cfg == null ? [] : CaptureDefinitions(cfg);
+            ControlFlowGraph? cfg = flow.Graph;
+            Dictionary<CaptureId, List<IOperation>> captures = flow.Definitions;
             // CFG captures and the original operations share source syntax. Missing mappings
             // are conservative. Writes outside the site's strongly connected component
             // cannot feed an object back to another evaluation of that site.
@@ -669,7 +786,7 @@ namespace Catalyst.CCSC.Frontend {
             List<(IOperation Site, ILoopOperation Loop)> repeated = ValidateAndCollectSites(flow, plan, summaries, cfg, captures);
             repeated.RemoveAll(entry => !Repeats(entry.Site));
             if (repeated.Count != 0) {
-                Dictionary<int, HashSet<ISymbol>>? live = cfg == null ? null : LoopCarriedBindings(cfg, components, captures, plan.LastUseCopies);
+                Dictionary<int, HashSet<ISymbol>>? live = cfg == null ? null : LoopCarriedBindings(cfg, components, flow.Events, plan.LastUseCopies);
                 PlanRegions(flow, plan, summaries, repeated, Carried, CanCarry);
 
                 bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
@@ -1486,9 +1603,8 @@ namespace Catalyst.CCSC.Frontend {
             return target;
         }
 
-        // Compute live references independently of their storage. A definition kills
-        // the previous binding only after the entire right hand side has executed.
-        private static Dictionary<int, HashSet<ISymbol>> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<int, int> components, Dictionary<CaptureId, List<IOperation>> definitions, HashSet<SyntaxNode> lastUseCopies) {
+        // Use the same evaluation order for forward provenance and backward liveness.
+        private static List<(ISymbol Binding, IOperation Access)>[] ReferenceEvents(ControlFlowGraph cfg, Dictionary<CaptureId, List<IOperation>> definitions) {
             HashSet<CaptureId> addresses = [];
             HashSet<CaptureId> values = [];
             foreach (BasicBlock block in cfg.Blocks) {
@@ -1503,9 +1619,7 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             addresses.ExceptWith(values);
-            List<(ISymbol Binding, ISimpleAssignmentOperation? Write)>[] events = new List<(ISymbol, ISimpleAssignmentOperation?)>[cfg.Blocks.Length];
-            HashSet<ISymbol>[] reads = Sets(), writes = Sets(), live = Sets();
-            HashSet<ISymbol>[] Sets() => cfg.Blocks.Select(_ => new HashSet<ISymbol>(SymbolEqualityComparer.Default)).ToArray();
+            List<(ISymbol Binding, IOperation Access)>[] events = new List<(ISymbol, IOperation)>[cfg.Blocks.Length];
             foreach (BasicBlock block in cfg.Blocks) {
                 int id = block.Ordinal;
                 events[id] = [];
@@ -1523,18 +1637,31 @@ namespace Catalyst.CCSC.Frontend {
                     if (op is ISimpleAssignmentOperation { IsRef: false } write && SourceCompiler.IsObject(write.Type) &&
                         BindingSymbol(AssignmentTarget(write.Target, definitions)) is { } target) {
                         Visit(write.Value);
-                        writes[id].Add(target);
                         events[id].Add((target, write));
                         return;
                     }
                     if (SourceCompiler.IsObject(op.Type) && BindingSymbol(op) is { } symbol) {
-                        events[id].Add((symbol, null));
-                        if (!writes[id].Contains(symbol)) {
-                            reads[id].Add(symbol);
-                        }
+                        events[id].Add((symbol, op));
                     }
                     foreach (IOperation child in op.ChildOperations) {
                         Visit(child);
+                    }
+                }
+            }
+            return events;
+        }
+
+        // Compute live references independently of their storage. A definition kills
+        // the previous binding only after the entire right hand side has executed.
+        private static Dictionary<int, HashSet<ISymbol>> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<int, int> components, List<(ISymbol Binding, IOperation Access)>[] events, HashSet<SyntaxNode> lastUseCopies) {
+            HashSet<ISymbol>[] reads = Sets(), writes = Sets(), live = Sets();
+            HashSet<ISymbol>[] Sets() => cfg.Blocks.Select(_ => new HashSet<ISymbol>(SymbolEqualityComparer.Default)).ToArray();
+            for (int id = 0; id < events.Length; id++) {
+                foreach ((ISymbol symbol, IOperation access) in events[id]) {
+                    if (access is ISimpleAssignmentOperation) {
+                        writes[id].Add(symbol);
+                    } else if (!writes[id].Contains(symbol)) {
+                        reads[id].Add(symbol);
                     }
                 }
             }
@@ -1577,8 +1704,8 @@ namespace Catalyst.CCSC.Frontend {
                 if (block.FallThroughSuccessor?.Destination is { } next) {
                     after.UnionWith(live[next.Ordinal]);
                 }
-                foreach ((ISymbol binding, ISimpleAssignmentOperation? write) in events[block.Ordinal].AsEnumerable().Reverse()) {
-                    if (write == null) {
+                foreach ((ISymbol binding, IOperation access) in events[block.Ordinal].AsEnumerable().Reverse()) {
+                    if (access is not ISimpleAssignmentOperation write) {
                         after.Add(binding);
                     } else {
                         if (write.Value is ILocalReferenceOperation from && !after.Contains(from.Local)) {

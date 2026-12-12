@@ -78,7 +78,7 @@ public static class Counting {
 
 Here the caller owns the result of `Make`. Both locals refer to the same counter. Mutating either reference changes what the other observes. Each invocation has independent storage, including recursive invocations. Source classes have no public native layout or object header.
 
-Before LLVM lowering, CCSC examines Roslyn's bound operations and symbols across the compilation. It identifies internal calls that can return a borrow, follows local aliases to fresh results, checks for reassignment and loop-carried references, and finds locals whose only uses select fields. These facts establish which execution context owns each object. The emitter then chooses a representation.
+Before LLVM lowering, CCSC examines Roslyn's bound operations and symbols across the compilation. It identifies internal calls that can return a borrow, follows local aliases to fresh results, checks for reassignment and loop-carried references, and finds locals whose only uses select fields. For reassigned references, the compiler follows each read back to the last assignment on every incoming path, including loop backedges. An overwritten value can stay local when only its replacement escapes. Missing control-flow mappings retain the broader set of possible origins. These facts establish which execution context owns each object. The emitter then chooses a representation.
 
 | What the compiler can establish | Representation and lifetime |
 | --- | --- |
