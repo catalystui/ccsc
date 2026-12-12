@@ -99,4 +99,23 @@ public static class Graphs {
         }
         return (a == null ? 0 : a.Value) + (b == null ? 0 : b.Value) + (c == null ? 0 : c.Value);
     }
+
+    [CCSC.NativeExport("snapshots")]
+    public static int Snapshots(int n) {
+        Node? first = null, second = null;
+        int effects = 0;
+        for (int i = 0; i < n; i++) {
+            Node item = new Node { Value = ++effects };
+            if (i % 2 == 0) {
+                first = item;
+            }
+            if (i % 3 == 0) {
+                second = item;
+            }
+            if (i % 5 == 0) {
+                first = null;
+            }
+        }
+        return effects + (first == null ? 0 : first.Value) + (second != null ? second.Value : 0);
+    }
 }

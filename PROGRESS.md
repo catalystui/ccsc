@@ -103,6 +103,8 @@ The bounded graph extension adds caller storage for reachable fresh nodes, disti
 
 Native boundary cases on macOS ARM64 exercised 255 simultaneous owners with byte counters and 256 with 16-bit counters, including repeated release and reuse.
 
+[OwnershipBench.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/OwnershipBench.cs) compares the same selection and arithmetic using six representations. Eligible read-only loop owners now carry primitive fields and nullness across iterations. Native tests exercise conditional publication, clearing and initializer effects. LLVM O2 removes the remaining scalar slots in the shared benchmark.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

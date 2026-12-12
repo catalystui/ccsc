@@ -49,6 +49,7 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<(IOperation, IFieldSymbol)> Members = [];
         }
         internal readonly Dictionary<IOperation, Region> Regions = [];
+        internal readonly HashSet<ILocalSymbol> Snapshots = new(SymbolEqualityComparer.Default);
         internal readonly Dictionary<ILocalSymbol, ILocalSymbol> ScalarAliases = new(SymbolEqualityComparer.Default);
         internal bool ReturnsBorrow;
         internal bool Mixed;
@@ -706,6 +707,13 @@ namespace Catalyst.CCSC.Frontend {
                     throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
                 }
             }
+            foreach ((IOperation site, Region region) in plan.Regions.ToArray()) {
+                if (region.GroupLoop == null && !region.Sequential && region.Members.Count == 0 && site is IObjectCreationOperation creation &&
+                    (creation.Constructor!.IsImplicitlyDeclared || plan.ScalarConstructors.ContainsKey(creation)) &&
+                    TrySplitOwners(creation, region, flow, plan)) {
+                    plan.Regions.Remove(site);
+                }
+            }
             ReuseFrameSlots(method.Body, flow, plan);
             return plan;
 
@@ -762,6 +770,54 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 return false;
             }
+        }
+
+        // When references only observe immutable primitive values and nullness, copy
+        // the observed fields at publication. No generation has to survive the backedge.
+        private static bool TrySplitOwners(IObjectCreationOperation creation, Region region, Flow flow, ObjectPlan plan) {
+            if (creation.Parent is not IVariableInitializerOperation { Parent: IVariableDeclaratorOperation root } ||
+                region.Owners.Any(o => o is not ILocalSymbol) || region.Owners.Contains(root.Symbol)) {
+                return false;
+            }
+            Dictionary<ILocalSymbol, HashSet<IFieldSymbol>> fields = new(SymbolEqualityComparer.Default);
+            fields.Add(root.Symbol, new(SymbolEqualityComparer.Default));
+            foreach (ILocalSymbol owner in region.Owners.Cast<ILocalSymbol>()) {
+                fields.Add(owner, new(SymbolEqualityComparer.Default));
+            }
+            foreach (IOperation op in flow.Operations) {
+                if (op is IVariableDeclaratorOperation variable && region.Owners.Contains(variable.Symbol) &&
+                    variable.GetVariableInitializer() is { } init && init.Value.ConstantValue is not { HasValue: true, Value: null }) {
+                    return false;
+                }
+                if (op is not ILocalReferenceOperation local || !fields.TryGetValue(local.Local, out HashSet<IFieldSymbol>? used)) {
+                    continue;
+                }
+                bool source = SymbolEqualityComparer.Default.Equals(local.Local, root.Symbol);
+                if (op.Parent is IFieldReferenceOperation field && SourceCompiler.IsObjectScalar(field.Field.Type) &&
+                    field.Parent is not (IIncrementOrDecrementOperation or IAddressOfOperation or IArgumentOperation or IParenthesizedOperation) &&
+                    (field.Parent is not IAssignmentOperation assignment || assignment.Value == field)) {
+                    used.Add(field.Field);
+                    fields[root.Symbol].Add(field.Field);
+                    continue;
+                }
+                if (op.Parent is ISimpleAssignmentOperation { Parent: IExpressionStatementOperation, Target: ILocalReferenceOperation target } write &&
+                    region.Owners.Contains(target.Local) && (source && write.Value == op || !source && write.Target == op &&
+                    (write.Value.ConstantValue is { HasValue: true, Value: null } || write.Value is ILocalReferenceOperation from &&
+                    SymbolEqualityComparer.Default.Equals(from.Local, root.Symbol)))) {
+                    continue;
+                }
+                IOperation comparison = op.Parent is IConversionOperation { IsImplicit: true } conversion ? conversion : op;
+                if (!source && comparison.Parent is IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } test &&
+                    (test.LeftOperand == comparison ? test.RightOperand : test.LeftOperand).ConstantValue is { HasValue: true, Value: null }) {
+                    continue;
+                }
+                return false;
+            }
+            foreach ((ILocalSymbol local, HashSet<IFieldSymbol> used) in fields) {
+                plan.Scalars.Add(local, used);
+            }
+            plan.Snapshots.UnionWith(region.Owners.Cast<ILocalSymbol>());
+            return true;
         }
 
         private static void ReuseFrameSlots(IBlockOperation body, Flow flow, ObjectPlan plan) {

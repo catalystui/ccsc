@@ -21,6 +21,7 @@ namespace Catalyst.CCSC.Backend {
         private readonly Dictionary<ILocalSymbol, Dictionary<IFieldSymbol, LLVMValueRef>> _scalarFields = new(SymbolEqualityComparer.Default);
         private LLVMValueRef _resultStorage;
         private LLVMValueRef _this;
+        private HashSet<ILocalSymbol> _snapshots = new(SymbolEqualityComparer.Default);
         private Dictionary<IObjectCreationOperation, IBlockOperation> _scalarConstructors = [];
         private Dictionary<IFieldSymbol, LLVMValueRef>? _scalarReceiver;
         private Compilation _compilation = null!;
@@ -256,6 +257,10 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private void PrepareObjects(ObjectPlan plan, IMethodSymbol symbol) {
+            _snapshots = plan.Snapshots;
+            foreach (ILocalSymbol local in _snapshots) {
+                slots.Add(local, builder.BuildAlloca(context.Int1Type, local.Name + ".present"));
+            }
             _scalarConstructors = plan.ScalarConstructors;
             _this = symbol.IsStatic ? default : function.GetParam((uint) symbol.Parameters.Length);
             PrepareRegions(plan);
@@ -371,6 +376,15 @@ namespace Catalyst.CCSC.Backend {
                     StoreBinding(field, value, slot);
                 }
             }
+        }
+
+        private void StoreSnapshot(ILocalSymbol local, IOperation value) {
+            if (value is ILocalReferenceOperation source) {
+                foreach ((IFieldSymbol field, LLVMValueRef destination) in _scalarFields[local]) {
+                    Store(Load(TypeOf(field.Type, value.Syntax), _scalarFields[source.Local][field]), destination);
+                }
+            }
+            Store(Index(context.Int1Type, value is ILocalReferenceOperation ? 1 : 0), slots[local]);
         }
 
         private void EmitScalarConstructor(IObjectCreationOperation creation, IBlockOperation body, Dictionary<IFieldSymbol, LLVMValueRef> fields) {

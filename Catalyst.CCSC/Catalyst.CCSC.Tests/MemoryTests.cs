@@ -181,9 +181,16 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int);
+                                      extern int graphs(int), graph_loop(int), snapshots(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
+                                              int x = 0, y = 0;
+                                              for (int j = 0; j < i; j++) {
+                                                  if (j % 2 == 0) x = j + 1;
+                                                  if (j % 3 == 0) y = j + 1;
+                                                  if (j % 5 == 0) x = 0;
+                                              }
+                                              if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
                                               int k = i - 1;
                                               if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
@@ -246,6 +253,21 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        public async Task ReadOnlyLoopOwnersPromoteToValues() {
+            string ir = PathInOutput("bench.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("OwnershipBench.cs"), "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            LLVMValueRef shared = module.GetNamedFunction("bench_shared");
+            Assert.DoesNotContain("region.", shared.PrintToString());
+            Assert.DoesNotContain("alloca ptr", shared.PrintToString());
+            Assert.Contains("region.counts", module.GetNamedFunction("bench_cycle").PrintToString());
+            using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
+            Assert.IsTrue(module.TryRunPasses("default<O2>", default, options, out string error), error);
+            Assert.DoesNotContain("alloca", shared.PrintToString());
+        }
+
+        [TestMethod]
         [DataRow(255, 8)]
         [DataRow(256, 16)]
         public async Task OwnerCountBoundaries(int owners, int bits) {
@@ -260,7 +282,7 @@ namespace Catalyst.CCSC.Tests {
             for (int i = 0; i < owners; i++) {
                 source.Append($"x{i} = current;");
             }
-            source.Append("} return x0 == null ? -1 : x0.Value; } }");
+            source.Append("} if (x0 != x1) return -2; return x0 == null ? -1 : x0.Value; } }");
             File.WriteAllText(input, source.ToString());
             Assert.AreEqual(0, await Program.Main([ input, "--emit-ir", ir, "-o", obj ]));
             Assert.Contains($"region.counts = alloca [{owners + 1} x i{bits}]", File.ReadAllText(ir));

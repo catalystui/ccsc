@@ -98,6 +98,7 @@ For example, a factory can return `new Node { Next = new Node() }`. The two node
 
 For repeated construction, the compiler accounts for earlier objects that can still be reached when execution returns to a site.
 
+- If loop-carried references only observe nullness and primitive fields that cannot change after publication, CCSC can save those field values and a presence bit per binding. This removes the region and its counts. Identity comparisons and potentially observable mutation prevent this transformation.
 - A site with one surviving owner can select between two slots by comparing the owner's address. Temporary aliases and borrowed calls need no count.
 - For several independently reassigned owners, a region can reserve one slot per possible surviving binding plus a slot for construction. Separate non-atomic counts track owning locals and stable member bindings. The proven maximum owner count selects an 8-, 16- or 32-bit counter. An assignment that changes the reference retains the new region member and releases the old one. Equal values skip both operations. A recognized local move followed by clearing the source transfers its ownership. Changing between nodes in one generation preserves the count. A zero count permits slot reuse. Region exhaustion, count underflow and exceeding the proven owner bound trap.
 - When edges stay within one loop iteration's group of objects, external owners keep the entire group live. The group's storage can be reused once its last external owner disappears, even if members point to one another.

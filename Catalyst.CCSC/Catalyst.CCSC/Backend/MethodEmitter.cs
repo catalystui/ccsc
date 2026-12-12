@@ -111,6 +111,10 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
+                                if (_snapshots.Contains(variable.Symbol)) {
+                                    StoreSnapshot(variable.Symbol, initializer.Value);
+                                    continue;
+                                }
                                 if (_scalarFields.ContainsKey(variable.Symbol) && initializer.Value is ILocalReferenceOperation) {
                                     continue;
                                 }
@@ -124,7 +128,9 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared || _scalarConstructors.ContainsKey(creation))) {
+                    if (expression.Operation is ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } copy && _snapshots.Contains(target.Local)) {
+                        StoreSnapshot(target.Local, copy.Value);
+                    } else if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared || _scalarConstructors.ContainsKey(creation))) {
                         InitializeObject(creation, default, null);
                     } else if (expression.Operation is IInvocationOperation call) {
                         Call(call);
@@ -326,6 +332,10 @@ namespace Catalyst.CCSC.Backend {
                 case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
                     if (binary.OperatorKind is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals &&
                         ObjectIdentityOperand(binary.LeftOperand) is { } first && ObjectIdentityOperand(binary.RightOperand) is { } second) {
+                        if ((first as ILocalReferenceOperation ?? second as ILocalReferenceOperation) is { } local && _snapshots.Contains(local.Local)) {
+                            LLVMValueRef present = Load(context.Int1Type, slots[local.Local]);
+                            return binary.OperatorKind == BinaryOperatorKind.Equals ? builder.BuildNot(present) : present;
+                        }
                         return builder.BuildICmp(binary.OperatorKind == BinaryOperatorKind.Equals ? LLVMIntPredicate.LLVMIntEQ : LLVMIntPredicate.LLVMIntNE, Expression(first), Expression(second));
                     }
                     LLVMValueRef left = Expression(binary.LeftOperand);
