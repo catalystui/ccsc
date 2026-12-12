@@ -24,7 +24,7 @@ CCSC is developed as part of the [CatalystUI](https://catalystui.org/) ecosystem
 ## Development Status
 
 > [!NOTE]
-> CCSC is in early experimental development. Primitive operations, control flow, static methods, pointers, references, and optimized native output are implemented. Source classes support constructors, instance methods, nullable reference fields, and [compiler-directed lifetimes](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage). The compiler can reuse bounded frame storage for shared objects and closed cyclic graphs. Heap-backed objects, structures, inheritance, interfaces, and compile-time generics remain unimplemented. Language coverage and ABI stability are not yet guaranteed.
+> CCSC is in early experimental development. Primitive operations, control flow, static methods, pointers, references, and optimized native output are implemented. Source classes support constructors, instance methods, nullable reference fields, and [compiler-directed lifetimes](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage). Factories can return bounded object graphs in caller storage. The compiler can reuse frame storage for shared objects and closed cyclic graphs. Heap-backed objects, structures, inheritance, interfaces, and compile-time generics remain unimplemented. Language coverage and ABI stability are not yet guaranteed.
 
 ## Native Execution
 

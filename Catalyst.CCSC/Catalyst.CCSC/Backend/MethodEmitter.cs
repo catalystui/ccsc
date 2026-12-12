@@ -124,7 +124,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    if (expression.Operation is IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true } creation && SourceCompiler.IsObject(creation.Type)) {
+                    if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared || _scalarConstructors.ContainsKey(creation))) {
                         InitializeObject(creation, default, null);
                     } else if (expression.Operation is IInvocationOperation call) {
                         Call(call);

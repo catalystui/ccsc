@@ -54,9 +54,19 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildCondBr(Expression(condition), body, end);
             }
             builder.PositionAtEnd(body);
-            if (_graphRegions.TryGetValue(loop, out RegionStorage? region)) {
-                LLVMValueRef generation = SelectStorage(region);
-                for (int i = 0; i < region.Plan.Sites.Count; i++) _objectStorage[region.Plan.Sites[i]] = MemberAddress(region.Layout, generation, i);
+            foreach (RegionStorage sequential in _regions.Values) {
+                if (sequential.Plan.ResetLoop == loop && sequential.Counts.Handle != 0) {
+                    Store(Index(context.Int32Type, 0), sequential.Counts);
+                }
+            }
+            // Reserve before any owner can be cleared while an iteration-local borrow survives.
+            if (_loopRegions.TryGetValue(loop, out List<RegionStorage>? selections)) {
+                foreach (RegionStorage region in selections) {
+                    LLVMValueRef generation = SelectStorage(region);
+                    for (int i = 0; i < region.Plan.Sites.Count; i++) {
+                        _objectStorage[region.Plan.Sites[i]] = region.Plan.GroupLoop == null ? generation : MemberAddress(region.Layout, generation, i);
+                    }
+                }
             }
             Statement(loop.Body);
             FallThrough(step);

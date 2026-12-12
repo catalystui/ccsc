@@ -95,7 +95,11 @@ CCSC compiles source classes with primitive and reference fields, instance const
 
 [Lifetimes.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Lifetimes.cs) exercises mixed fresh and borrowed returns, mutually recursive factories, reference reassignment, bounded chains, and closed cyclic graphs. The memory tests run the native ownership examples at O0, O1, O2, O3, Os, and Oz. They also check portable IR for selective non-atomic counts and Windows PE imports for allocator independence.
 
-The Windows x64 Release suite passed all 83 tests with .NET SDK 11.0.101. Native ownership examples ran at all six optimization levels. The 32-bit checks verified IR layout only. macOS execution is still unverified for this change.
+Before the bounded graph extension, the Windows x64 Release suite passed all 83 tests with .NET SDK 11.0.101. Native ownership examples ran at all six optimization levels. The 32-bit checks verified IR layout only. macOS execution is still unverified for this change.
+
+The bounded graph extension adds caller storage for reachable fresh nodes, distinct slots for simultaneously live result candidates, and propagation of reference writes through stable parameters. It also adds scalar lowering for eligible constructors, constant constructor evaluation for immutable statics, frame slot reuse across statements, checked region accounting and reuse of bounded inner graphs confined to an outer iteration.
+
+The extension builds in Release. Its generated IR and native behavior remain unverified. Two existing negative cases in `RejectsUnprovenObjectLifetimes` still expect rejection of the fresh child in `Grow()` and the alternative results in `Escape(bool)`. Those cases now have caller storage.
 
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
