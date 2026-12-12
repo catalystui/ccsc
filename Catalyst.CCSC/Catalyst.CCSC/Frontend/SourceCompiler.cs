@@ -106,7 +106,7 @@ namespace Catalyst.CCSC.Frontend {
         private sealed class Flow(SourceMethod method, Dictionary<IMethodSymbol, Origins> summaries) {
             internal readonly List<IOperation> Operations = method.Body?.Descendants().ToList() ?? [];
             private readonly Dictionary<ISymbol, Origins> _bindings = new(SymbolEqualityComparer.Default);
-            private readonly Dictionary<(IOperation, IFieldSymbol), Origins> _members = [];
+            private readonly Dictionary<IOperation, Dictionary<IFieldSymbol, Origins>> _members = [];
             internal readonly Origins Result = summaries[method.Symbol];
             internal readonly List<Capture> Captures = [];
             internal readonly HashSet<IOperation> Owned = [];
@@ -340,11 +340,50 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             private Origins Member(IOperation site, IFieldSymbol field) {
-                if (!_members.TryGetValue((site, field), out Origins? value)) {
-                    value = new();
-                    _members.Add((site, field), value);
+                if (!_members.TryGetValue(site, out Dictionary<IFieldSymbol, Origins>? fields)) {
+                    _members.Add(site, fields = new(SymbolEqualityComparer.Default));
+                }
+                if (!fields.TryGetValue(field, out Origins? value)) {
+                    fields.Add(field, value = new());
                 }
                 return value;
+            }
+
+            // A frame object stays live throughout the call. Forwarding the
+            // result slot is safe only if the entire borrowed graph is disjoint
+            // from that slot, including fields filled through other calls.
+            internal bool CanBorrowAcrossForward(IOperation value) {
+                Origins root = Value(value);
+                if (root.Unknown || root.Reads.Any(path => path.Receiver == null)) {
+                    return false;
+                }
+                if (root.Sites.Count == 0) {
+                    return root.Reads.Count != 0 || !root.Interior && (root.Static || root.Null || root.Arguments.Count != 0);
+                }
+                HashSet<IOperation> visited = [];
+                Stack<IOperation> pending = new(root.Sites);
+                while (pending.TryPop(out IOperation? site)) {
+                    if (!visited.Add(site)) {
+                        continue;
+                    }
+                    if (Owned.Contains(site)) {
+                        return false;
+                    }
+                    // A nested factory represents all interior nodes by its
+                    // call site, including fields declared on different classes.
+                    if (!_members.TryGetValue(site, out Dictionary<IFieldSymbol, Origins>? fields)) {
+                        continue;
+                    }
+                    foreach (Origins child in fields.Values) {
+                        if (child.Unknown || child.Reads.Any(path => path.Receiver == null)) {
+                            return false;
+                        }
+                        foreach (IOperation next in child.Sites) {
+                            pending.Push(next);
+                        }
+                    }
+                }
+                return true;
             }
 
             internal Origins Source(Capture capture) => Resolve(Value(capture.Source), capture.Path);
@@ -678,22 +717,16 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             static bool CanForward(IInvocationOperation call, Flow flow) {
-                if (!IsDirectReturn(call) || call.Instance != null && !External(call.Instance)) {
+                if (!IsDirectReturn(call) || call.Instance != null && !flow.CanBorrowAcrossForward(call.Instance)) {
                     return false;
                 }
                 foreach (IArgumentOperation argument in call.Arguments) {
                     if (argument.Parameter is not { RefKind: RefKind.None } parameter ||
-                        !(SourceCompiler.IsObjectScalar(parameter.Type) || SourceCompiler.IsObject(parameter.Type) && External(argument.Value))) {
+                        !(SourceCompiler.IsObjectScalar(parameter.Type) || SourceCompiler.IsObject(parameter.Type) && flow.CanBorrowAcrossForward(argument.Value))) {
                         return false;
                     }
                 }
                 return true;
-
-                bool External(IOperation value) {
-                    Origins origins = flow.Value(value);
-                    return !origins.Unknown && origins.Sites.Count == 0 && (!origins.Interior || origins.Reads.Count != 0) && origins.Reads.All(path => path.Receiver.HasValue) &&
-                        (origins.Static || origins.Null || origins.Arguments.Count != 0 || origins.Reads.Count != 0);
-                }
             }
         }
 

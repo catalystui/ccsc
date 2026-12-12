@@ -168,12 +168,13 @@ The following changes passed Release builds. The execution and measurement resul
 - Last-use transfers can move ownership into a binding that covers additional regions. Only those additional regions need ordinary assignment accounting.
 - Private frame, caller graph and loop group slots use a stable width ranking to reduce potential padding. This is a portable heuristic. Actual target frame sizes have not been measured for this change.
 - Scalar field slots now extend through eligible multi-statement receiver methods and read-only static projections with a single object input.
+- Recursive factories may borrow local frame graphs disjoint from the forwarded result. The caller frame stays live throughout the call.
 
 ### Pre-heap scope and limits
 
 | Boundary | Consequence |
 | --- | --- |
-| Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Recursive forwarding excludes local constructions and unresolved field origins. A diagnostic can therefore reject a safe program. |
+| Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Recursive forwarding excludes graphs that may reach the overwritten destination and unresolved field origins. A diagnostic can therefore reject a safe program. |
 | Capacity | A retained chain of unknown length has no general finite bound. The [non-replayable stream example](docs/lang/en-US/language-reference/index.md#limits-of-bounded-storage) demonstrates a genuine need for growable or external storage. A specific chain may admit a stronger proof. |
 | Reclamation | Closed groups and proven generation windows support cycles. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
 | Platform | A portable size bound cannot establish available thread stack space. Recursion still needs call frames. Runtime-sized object arenas need a backing source, safe extent and failure policy. |
