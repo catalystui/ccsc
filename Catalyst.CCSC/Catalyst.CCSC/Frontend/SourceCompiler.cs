@@ -41,7 +41,8 @@ namespace Catalyst.CCSC.Frontend {
             internal int Capacity;
             internal bool Sequential;
             internal ILocalSymbol? ScalarHolder;
-            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null);
+            internal IObjectCreationOperation? FrameHolder;
+            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null && FrameHolder == null);
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal ILoopOperation? ResetLoop;
@@ -625,15 +626,19 @@ namespace Catalyst.CCSC.Frontend {
             if (repeated.Count != 0) {
                 PlanRegions(flow, plan, summaries, repeated, carried, CanCarry);
             }
-            ValidateCaptures(flow, plan);
-            SplitReadOnlyOwners(flow, plan);
-            foreach (Region region in plan.Regions.Values) {
-                if (region.Capacity == 2 && !region.Sequential && region.Members.Count == 1 &&
-                    region.Members.Single().Item1.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation holder } &&
-                    plan.Scalars.ContainsKey(holder.Symbol)) {
+            foreach (Region region in plan.Regions.Values.Distinct()) {
+                if (region.Capacity != 2 || region.Sequential || region.Members.Count != 1 ||
+                    region.Members.Single().Item1 is not IObjectCreationOperation site || EnclosingLoop(site) != null) {
+                    continue;
+                }
+                if (site.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation holder } && plan.Scalars.ContainsKey(holder.Symbol)) {
                     region.ScalarHolder = holder.Symbol;
+                } else if (plan.FrameSites.Contains(site) && region.SelectionLoop != null) {
+                    region.FrameHolder = site;
                 }
             }
+            ValidateCaptures(flow, plan);
+            SplitReadOnlyOwners(flow, plan);
             PlanBindingEnds(method.Body, flow, plan);
             bool Exclusive(IOperation first, IOperation second) =>
                 blocks.TryGetValue(first.Syntax, out HashSet<int>? a) && blocks.TryGetValue(second.Syntax, out HashSet<int>? b) &&
@@ -876,11 +881,17 @@ namespace Catalyst.CCSC.Frontend {
                 if (edge.Path == null && flow.Publish(edge.Receiver, edge.Field, edge.Source)) {
                     continue;
                 }
+                // A directly observed field needs no count updates inside the
+                // callee. Every possible receiver must be that exact holder.
+                bool InternalWrite(Region region) =>
+                    region.GroupLoop != null && receiver.Sites.IsSubsetOf(region.Sites) ||
+                    region.FrameHolder is { } holder && receiver.Sites.SetEquals([holder]) && region.Members.Contains((holder, edge.Field));
+
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
                     source.Unknown || source.Reads.Any(path => path.Receiver == null) || source.Sites.Any(s => EnclosingLoop(s) != null &&
-                        (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && (policy.GroupLoop == null || !receiver.Sites.IsSubsetOf(policy.Sites)))) ||
-                    plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && (r.GroupLoop == null || !receiver.Sites.IsSubsetOf(r.Sites)))) {
+                        (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && !InternalWrite(policy))) ||
+                    plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && !InternalWrite(r))) {
                     throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
                 }
             }
@@ -935,6 +946,11 @@ namespace Catalyst.CCSC.Frontend {
                         continue;
                     }
                     foreach (IOperation holder in flow.Value(edge.Receiver).Sites) {
+                        if (EnclosingLoop(holder) == null && holder is IObjectCreationOperation && plan.FrameSites.Contains(holder)) {
+                            region.Owners.Add(edge.Field);
+                            members.Add((holder, edge.Field));
+                            continue;
+                        }
                         if (EnclosingLoop(holder) != loop) {
                             continue;
                         }
@@ -1525,8 +1541,12 @@ namespace Catalyst.CCSC.Frontend {
             if (sites.Count < 2) {
                 return;
             }
+            HashSet<IOperation> observed = plan.Regions.Values.Select(r => r.FrameHolder).OfType<IOperation>().ToHashSet();
             List<List<IOperation>> slots = [];
             foreach (IOperation site in sites.ToArray()) {
+                if (observed.Contains(site)) {
+                    continue;
+                }
                 // Direct factory returns may be collapsed by recursive forwarding.
                 if (callerOwned && site is IInvocationOperation && IsDirectReturn(site)) {
                     continue;
