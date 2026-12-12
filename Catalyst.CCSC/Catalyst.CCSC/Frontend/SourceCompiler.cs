@@ -478,22 +478,20 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
-            HashSet<ObjectPlan> processed = [];
-            foreach (ObjectPlan start in edges.Keys) {
-                if (processed.Contains(start)) {
+            if (edges.Count == 0) {
+                return;
+            }
+            Dictionary<ObjectPlan, int> components = Components(plans.Values, p => edges.TryGetValue(p, out HashSet<ObjectPlan>? targets) ? targets : []);
+            foreach (IGrouping<int, ObjectPlan> component in plans.Values.GroupBy(p => components[p])) {
+                ObjectPlan first = component.First();
+                if (component.Count() == 1 && (!edges.TryGetValue(first, out HashSet<ObjectPlan>? targets) || !targets.Contains(first))) {
                     continue;
                 }
-                HashSet<ObjectPlan> reachable = Reach(start);
-                if (!reachable.Contains(start)) {
-                    continue;
-                }
-                HashSet<ObjectPlan> component = reachable.Where(p => Reach(p).Contains(start)).ToHashSet();
-                processed.UnionWith(component);
                 bool root = component.Any(p => p.UsesRootSlot);
                 List<IOperation> members = [];
-                foreach (ObjectPlan plan in plans.Values.Where(component.Contains)) {
+                foreach (ObjectPlan plan in component) {
                     foreach (IOperation member in plan.ResultMembers) {
-                        if (member is not IInvocationOperation call || !forwardable.Contains(call) || !component.Contains(plans[call.TargetMethod])) {
+                        if (member is not IInvocationOperation call || !forwardable.Contains(call) || components[plans[call.TargetMethod]] != component.Key) {
                             members.Add(member);
                         }
                     }
@@ -523,22 +521,43 @@ namespace Catalyst.CCSC.Frontend {
                         (origins.Static || origins.Null || origins.Arguments.Count != 0);
                 }
             }
+        }
 
-            HashSet<ObjectPlan> Reach(ObjectPlan start) {
-                HashSet<ObjectPlan> seen = [];
-                Stack<ObjectPlan> work = new();
-                work.Push(start);
-                while (work.TryPop(out ObjectPlan? plan)) {
-                    if (edges.TryGetValue(plan, out HashSet<ObjectPlan>? targets)) {
-                        foreach (ObjectPlan target in targets) {
-                            if (seen.Add(target)) {
-                                work.Push(target);
-                            }
+        // Iterative Kosaraju traversal for both the forwarding graph and the
+        // Roslyn CFG. Deep call chains need no recursive compiler stack here.
+        private static Dictionary<T, int> Components<T>(IEnumerable<T> vertices, Func<T, IEnumerable<T>> successors) where T : notnull {
+            Dictionary<T, List<T>> incoming = vertices.ToDictionary(v => v, _ => new List<T>());
+            HashSet<T> seen = [];
+            Stack<T> order = new();
+            Stack<(T Node, bool Exit)> work = new();
+            foreach (T start in incoming.Keys) {
+                work.Push((start, false));
+                while (work.TryPop(out (T Node, bool Exit) item)) {
+                    if (item.Exit) {
+                        order.Push(item.Node);
+                    } else if (seen.Add(item.Node)) {
+                        work.Push((item.Node, true));
+                        foreach (T next in successors(item.Node)) {
+                            incoming[next].Add(item.Node);
+                            work.Push((next, false));
                         }
                     }
                 }
-                return seen;
             }
+            Dictionary<T, int> components = [];
+            Stack<T> pending = new();
+            foreach (T start in order) {
+                int id = components.Count;
+                pending.Push(start);
+                while (pending.TryPop(out T? node)) {
+                    if (components.TryAdd(node, id)) {
+                        foreach (T previous in incoming[node]) {
+                            pending.Push(previous);
+                        }
+                    }
+                }
+            }
+            return components;
         }
 
         // Reuse ordinary statement lowering only when the receiver is never observed
@@ -619,12 +638,26 @@ namespace Catalyst.CCSC.Frontend {
                 reach.Add(from, visited);
                 return visited;
             }
-            bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
-                !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => Reach(i).Contains(j) && Reach(j).Contains(i)));
-
-            HashSet<ISymbol>? carried = cfg == null || repeated.Count == 0 ? null : LoopCarriedBindings(cfg, captures, plan.LastUseCopies);
             if (repeated.Count != 0) {
-                PlanRegions(flow, plan, summaries, repeated, carried, CanCarry);
+                Dictionary<int, int> components = cfg == null ? [] : Components(cfg.Blocks.Select(b => b.Ordinal), Successors);
+                Dictionary<int, HashSet<ISymbol>>? live = cfg == null ? null : LoopCarriedBindings(cfg, components, captures, plan.LastUseCopies);
+                PlanRegions(flow, plan, summaries, repeated, Carried, CanCarry);
+
+                IEnumerable<int> Successors(int id) {
+                    BasicBlock block = cfg!.Blocks[id];
+                    if (block.ConditionalSuccessor?.Destination is { } yes) {
+                        yield return yes.Ordinal;
+                    }
+                    if (block.FallThroughSuccessor?.Destination is { } next) {
+                        yield return next.Ordinal;
+                    }
+                }
+
+                bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
+                    !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => components[i] == components[j]));
+
+                bool Carried(IOperation site, ISymbol binding) => live == null || !blocks.TryGetValue(site.Syntax, out HashSet<int>? locations) ||
+                    locations.Any(id => live.TryGetValue(components[id], out HashSet<ISymbol>? bindings) && bindings.Contains(binding));
             }
             foreach (Region region in plan.Regions.Values.Distinct()) {
                 if (region.Capacity != 2 || region.Sequential || region.Members.Count != 1 ||
@@ -907,7 +940,7 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
-        private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, HashSet<ISymbol>? carried, Func<IOperation, IOperation, bool> canCarry) {
+        private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, Func<IOperation, ISymbol, bool> carried, Func<IOperation, IOperation, bool> canCarry) {
             List<IOperation> operations = flow.Operations;
             HashSet<IOperation> crossGeneration = [];
             foreach ((IOperation site, ILoopOperation loop) in repeated) {
@@ -919,7 +952,7 @@ namespace Catalyst.CCSC.Frontend {
                         continue;
                     }
                     if (BindingSymbol(assignment.Target) is { } target) {
-                        if ((carried == null || carried.Contains(target)) && (target is IParameterSymbol || !loop.Body.Syntax.Span.Contains(target.DeclaringSyntaxReferences[0].Span))) {
+                        if (carried(site, target) && (target is IParameterSymbol || !loop.Body.Syntax.Span.Contains(target.DeclaringSyntaxReferences[0].Span))) {
                             region.Owners.Add(target);
                         }
                     } else if (assignment.Target is IFieldReferenceOperation field) {
@@ -963,7 +996,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (IVariableDeclaratorOperation local in operations.OfType<IVariableDeclaratorOperation>()) {
-                    if ((carried == null || carried.Contains(local.Symbol)) && !loop.Body.Syntax.Span.Contains(local.Syntax.Span) && local.GetVariableInitializer() is { } init && canCarry(site, init.Value) && flow.Value(init.Value).Sites.Contains(site)) {
+                    if (carried(site, local.Symbol) && !loop.Body.Syntax.Span.Contains(local.Syntax.Span) && local.GetVariableInitializer() is { } init && canCarry(site, init.Value) && flow.Value(init.Value).Sites.Contains(site)) {
                         region.Owners.Add(local.Symbol);
                     }
                 }
@@ -1323,7 +1356,7 @@ namespace Catalyst.CCSC.Frontend {
 
         // Compute live references independently of their storage. A definition kills
         // the previous binding only after the entire right hand side has executed.
-        private static HashSet<ISymbol> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<CaptureId, List<IOperation>> definitions, HashSet<SyntaxNode> lastUseCopies) {
+        private static Dictionary<int, HashSet<ISymbol>> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<int, int> components, Dictionary<CaptureId, List<IOperation>> definitions, HashSet<SyntaxNode> lastUseCopies) {
             HashSet<CaptureId> addresses = [];
             HashSet<CaptureId> values = [];
             foreach (BasicBlock block in cfg.Blocks) {
@@ -1396,10 +1429,14 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
-            HashSet<ISymbol> carried = new(SymbolEqualityComparer.Default);
+            Dictionary<int, HashSet<ISymbol>> carried = [];
             foreach (BasicBlock block in cfg.Blocks) {
-                if (block.Predecessors.Any(edge => edge.Source.Ordinal >= block.Ordinal)) {
-                    carried.UnionWith(live[block.Ordinal]);
+                int component = components[block.Ordinal];
+                if (block.Predecessors.Any(edge => edge.Source.Ordinal >= block.Ordinal && components[edge.Source.Ordinal] == component)) {
+                    if (!carried.TryGetValue(component, out HashSet<ISymbol>? bindings)) {
+                        carried.Add(component, bindings = new(SymbolEqualityComparer.Default));
+                    }
+                    bindings.UnionWith(live[block.Ordinal]);
                 }
                 HashSet<ISymbol> after = new(SymbolEqualityComparer.Default);
                 if (block.ConditionalSuccessor?.Destination is { } yes) {
