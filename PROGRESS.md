@@ -147,7 +147,7 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 
 ### Follow-up analysis
 
-Nested field reads retain the argument or receiver they originate from. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads. Scalar replacement also covers eligible instance methods and field-only conditional aliases. These changes are build-only and are outside the verification results above.
+Nested field reads retain the argument or receiver they originate from. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads. Scalar replacement also covers eligible instance methods and field-only conditional aliases. Mutually exclusive graph members with matching layouts can reuse caller storage. These changes are build-only and are outside the verification results above.
 
 ### Open limits
 

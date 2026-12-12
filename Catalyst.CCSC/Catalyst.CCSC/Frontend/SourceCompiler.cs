@@ -622,6 +622,9 @@ namespace Catalyst.CCSC.Frontend {
                 blocks.TryGetValue(first.Syntax, out HashSet<int>? a) && blocks.TryGetValue(second.Syntax, out HashSet<int>? b) &&
                 !a.Any(i => b.Any(j => Reach(i).Contains(j) || Reach(j).Contains(i)));
 
+            // Returned references may be observed after this method exits. Only
+            // mutually exclusive constructions can share their destination.
+            ReuseSlots(plan.ResultMembers, plan, summaries, Exclusive, callerOwned: true);
             ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive);
             return plan;
         }
@@ -1374,19 +1377,30 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
+            ReuseSlots(plan.FrameSites, plan, summaries, Disjoint, callerOwned: false);
+
+            bool Disjoint(IOperation old, IOperation site) =>
+                last.TryGetValue(old, out int end) && first.TryGetValue(site, out int start) && end < start || exclusive(old, site);
+        }
+
+        private static void ReuseSlots(List<IOperation> sites, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, Func<IOperation, IOperation, bool> disjoint, bool callerOwned) {
+            if (sites.Count < 2) {
+                return;
+            }
             List<List<IOperation>> slots = [];
-            foreach (IOperation site in plan.FrameSites.ToArray()) {
-                if (!first.TryGetValue(site, out int start) || !last.ContainsKey(site)) {
+            foreach (IOperation site in sites.ToArray()) {
+                // Direct factory returns may be collapsed by recursive forwarding.
+                if (callerOwned && site is IInvocationOperation && IsDirectReturn(site)) {
                     continue;
                 }
                 List<IOperation>? reuse = slots.FirstOrDefault(group =>
                     SymbolEqualityComparer.Default.Equals(group[0].Type, site.Type) &&
                     SymbolEqualityComparer.Default.Equals(GraphLayout(group[0]), GraphLayout(site)) &&
-                    group.All(old => last[old] < start || exclusive(old, site)));
+                    group.All(old => disjoint(old, site)));
                 if (reuse == null) {
                     slots.Add([site]);
                 } else {
-                    plan.FrameSites.Remove(site);
+                    sites.Remove(site);
                     plan.ReusedSlots.Add(site, reuse[0]);
                     reuse.Add(site);
                 }

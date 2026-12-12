@@ -300,13 +300,10 @@ namespace Catalyst.CCSC.Backend {
             foreach ((ILocalSymbol alias, ILocalSymbol root) in plan.ScalarAliases) {
                 _scalarFields.Add(alias, _scalarFields[root]);
             }
-            if (plan.FrameSites.Count == 0) {
-                return;
-            }
             LLVMTypeRef[] elements = plan.FrameSites.Select(SiteLayout).ToArray();
             if (elements.Length == 1) {
                 _objectStorage.Add(plan.FrameSites[0], builder.BuildAlloca(elements[0], "object.frame"));
-            } else {
+            } else if (elements.Length > 1) {
                 LLVMTypeRef region = context.GetStructType(elements, false);
                 LLVMValueRef storage = builder.BuildAlloca(region, "object.region");
                 for (int i = 0; i < elements.Length; i++) {
@@ -314,7 +311,7 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
             foreach ((IOperation site, IOperation slot) in plan.ReusedSlots) {
-                _objectStorage.Add(site, _objectStorage[slot]);
+                _objectStorage[site] = _objectStorage[slot];
             }
         }
 
