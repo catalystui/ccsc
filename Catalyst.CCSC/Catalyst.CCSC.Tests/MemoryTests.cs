@@ -140,6 +140,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { C next; static void Set(C external) { external.next = new C(); } }", "borrowed or caller-owned", "CCSC1002")]
         [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "heap management", "CCSC1003")]
         [DataRow("class C { C next; static C Deep(int n) => new C { next = n > 0 ? Deep(n-1) : null }; }", "recursive caller-owned", "CCSC1002")]
+        [DataRow("class C { C next; static C Bad(int n) { C x = null; while (n-- > 0) { C y = new C {next=x}; x=y; if (n>0) continue; y.next=null; } return x; } }", "caller destination", "CCSC1002")]
+        [DataRow("class C { C next; static void Bad(int n) { C x = null; while (n-- > 0) { C y = new C {next=x}; x=y; if (n>0) continue; y.next=null; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -181,7 +183,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int);
+                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0, sum = 0;
@@ -193,6 +195,7 @@ namespace Catalyst.CCSC.Tests {
                                               }
                                               if (overwrite(i) != sum) return 7;
                                               if (branches(i) != (i < 0 ? -i : i) + 5) return 8;
+                                              if (separate_groups(i) != i + 66) return 9;
                                               if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
                                               if (wrapped(i) != i + 1) return 5;
@@ -200,6 +203,7 @@ namespace Catalyst.CCSC.Tests {
                                               int k = i - 1;
                                               if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
                                           }
+                                          if (sliding_cycle(1000000) != 999999) return 10;
                                           return graph_loop(1000000) == 2999996 ? 0 : 3;
                                       }
                                       """);
@@ -264,6 +268,13 @@ namespace Catalyst.CCSC.Tests {
             using LLVMContextRef context = LLVMContextRef.Create();
             using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
             Assert.Contains("object.frame = alloca", module.GetNamedFunction("branches").PrintToString());
+            string sliding = module.GetNamedFunction("sliding_cycle").PrintToString();
+            Assert.Contains("region.objects = alloca [2 x", sliding);
+            Assert.DoesNotContain("region.counts", sliding);
+            Assert.DoesNotContain("region.cursor", sliding);
+            string separate = module.GetNamedFunction("separate_groups").PrintToString();
+            Assert.Contains("alloca [12 x", separate);
+            Assert.Contains("alloca [2 x", separate);
             string overwrite = module.GetNamedFunction("overwrite").PrintToString();
             Assert.Contains("object.frame = alloca", overwrite);
             Assert.DoesNotContain("region.objects", overwrite);

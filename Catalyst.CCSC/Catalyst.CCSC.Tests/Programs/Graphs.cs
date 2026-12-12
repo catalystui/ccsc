@@ -166,6 +166,48 @@ public static class Graphs {
         return first + Bump(Make(3));
     }
 
+    [CCSC.NativeExport("sliding_cycle")]
+    public static int SlidingCycle(int n) {
+        Node? last = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            Node fresh = new Node { Value = i, Next = last };
+            if (last != null) {
+                last.Next = fresh;
+                Node? back = fresh.Next;
+                if (back == null || back == fresh || back.Next != fresh || back.Value != i - 1) {
+                    return -1;
+                }
+                sum++;
+            }
+            fresh.Next = null;
+            last = fresh;
+        }
+        return sum;
+    }
+
+    [CCSC.NativeExport("separate_groups")]
+    public static int SeparateGroups(int n) {
+        Node? chain = null, cycle = null;
+        for (int i = 0; i < 12; i++) {
+            chain = new Node { Next = chain, Value = i };
+            Node a = new Node { Value = n };
+            a.Other = a;
+            if (i % 2 == 0) {
+                cycle = a;
+            }
+        }
+        if (cycle == null || cycle.Other != cycle) {
+            return -1;
+        }
+        int sum = cycle.Value;
+        while (chain != null) {
+            sum += chain.Value;
+            chain = chain.Next;
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("overwrite")]
     public static int Overwrite(int n) {
         Node? a = null, b = null, c = null;

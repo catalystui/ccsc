@@ -111,6 +111,8 @@ Recursive and mutually recursive graph forwarding share one finite destination a
 
 Backward control-flow analysis removes overwritten bindings from the region owner set. The transfer example uses two slots without counters. Mutually exclusive factory and construction sites share compatible frame storage. Tests check IR and execute the branch and overwrite cases at all six levels.
 
+Loop regions are partitioned by reference edges. A temporary cross-generation cycle ran for a million iterations in two slots without counts at all six levels. Negative cases exercise a continue path bypassing the reset.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

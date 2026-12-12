@@ -682,8 +682,7 @@ namespace Catalyst.CCSC.Frontend {
                 !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => Reach(i).Contains(j) && Reach(j).Contains(i)));
 
             HashSet<ISymbol>? carried = cfg == null || repeated.Count == 0 ? null : LoopCarriedBindings(cfg, captures);
-            HashSet<ILoopOperation> graphLoops = [];
-            HashSet<ILoopOperation> crossGeneration = [];
+            HashSet<IOperation> crossGeneration = [];
             foreach ((IOperation site, ILoopOperation loop) in repeated) {
                 Region region = new();
                 HashSet<(IOperation, IFieldSymbol)> members = region.Members;
@@ -709,7 +708,7 @@ namespace Catalyst.CCSC.Frontend {
                             if (EnclosingLoop(holder) != null) {
                                 repeatedMember = true;
                                 if (EnclosingLoop(holder) != loop || !Current(owner, loop) || !Current(assignment.Value, loop)) {
-                                    crossGeneration.Add(loop);
+                                    crossGeneration.Add(site);
                                 }
                             }
                         }
@@ -727,7 +726,7 @@ namespace Catalyst.CCSC.Frontend {
                         members.Add((holder, edge.Field));
                         repeatedMember = true;
                         if (!Current(edge.Receiver, loop) || !Current(edge.Source, loop)) {
-                            crossGeneration.Add(loop);
+                            crossGeneration.Add(site);
                         }
                     }
                 }
@@ -742,9 +741,7 @@ namespace Catalyst.CCSC.Frontend {
                 if (plan.CallerSites.Contains(site)) {
                     throw CompilationError.At(site.Syntax, "Cannot prove that reusing the caller destination preserves a previous loop-carried identity.", "CCSC1002");
                 }
-                if (repeatedMember) {
-                    graphLoops.Add(loop);
-                } else {
+                if (!repeatedMember) {
                     if (loop.Body.Syntax.Span.Contains(site.Syntax.Span)) {
                         region.SelectionLoop = loop;
                         region.Sites.Add(site);
@@ -756,12 +753,14 @@ namespace Catalyst.CCSC.Frontend {
                 plan.Regions.Add(site, region);
                 plan.FrameSites.Remove(site);
             }
-            foreach (ILoopOperation loop in graphLoops) {
-                IOperation[] group = repeated.Where(x => x.Loop == loop).Select(x => x.Site).ToArray();
-                bool closed = !crossGeneration.Contains(loop) && group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s));
+            // Only connected allocations need to share a lifetime. A retained chain
+            // must not force an unrelated cycle in the same loop into a growing arena.
+            foreach ((ILoopOperation loop, HashSet<IOperation> group) in RegionComponents(repeated, plan)) {
+                bool closed = group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s)) &&
+                    (!group.Overlaps(crossGeneration) || CutsPreviousGeneration(loop, group));
                 if (closed) {
                     Region graph = new() { GroupLoop = loop, SelectionLoop = loop };
-                    graph.Sites.AddRange(group);
+                    graph.Sites.AddRange(operations.Where(group.Contains));
                     foreach (IOperation site in group) {
                         if (plan.Regions.TryGetValue(site, out Region? individual)) {
                             graph.Owners.UnionWith(individual.Owners.Where(o => o is not IFieldSymbol));
@@ -829,6 +828,78 @@ namespace Catalyst.CCSC.Frontend {
             ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive);
             return plan;
 
+            // On every backedge the surviving roots must be fresh or null. A field
+            // that may point backwards must be reset on every fresh receiver after
+            // the last possible backward store. Break and return do not repeat.
+            bool CutsPreviousGeneration(ILoopOperation loop, HashSet<IOperation> group) {
+                if (EnclosingLoop(loop) != null || loop.Body is not IBlockOperation body || body.Descendants().OfType<IBranchOperation>().Any(b =>
+                    b.BranchKind == BranchKind.Continue && SymbolEqualityComparer.Default.Equals(b.Target, loop.ContinueLabel))) {
+                    return false;
+                }
+                HashSet<ISymbol> owners = new(SymbolEqualityComparer.Default);
+                foreach (IOperation site in group) {
+                    if (site is not IObjectCreationOperation || EnclosingLoop(site) != loop) {
+                        return false;
+                    }
+                    if (plan.Regions.TryGetValue(site, out Region? policy)) {
+                        if (policy.Members.Any(edge => !group.Contains(edge.Item1))) {
+                            return false;
+                        }
+                        owners.UnionWith(policy.Owners.Where(o => o is not IFieldSymbol));
+                    }
+                }
+                Dictionary<ISymbol, List<ISimpleAssignmentOperation>> resets = new(SymbolEqualityComparer.Default);
+                Dictionary<ISymbol, int> lastWrite = new(SymbolEqualityComparer.Default);
+                foreach (IOperation statement in body.Operations) {
+                    if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation write }) {
+                        ISymbol? target = BindingSymbol(write.Target) ?? (write.Target as IFieldReferenceOperation)?.Field;
+                        if (target != null && Current(write.Value, loop)) {
+                            if (!resets.TryGetValue(target, out List<ISimpleAssignmentOperation>? list)) {
+                                resets.Add(target, list = []);
+                            }
+                            list.Add(write);
+                        }
+                    }
+                }
+                foreach (ISimpleAssignmentOperation write in loop.Descendants().OfType<ISimpleAssignmentOperation>()) {
+                    if (!SourceCompiler.IsObject(write.Type)) {
+                        continue;
+                    }
+                    if (BindingSymbol(write.Target) is { } target && owners.Contains(target)) {
+                        if (!body.Syntax.Span.Contains(write.Syntax.Span)) {
+                            return false;
+                        }
+                        lastWrite[target] = Math.Max(lastWrite.GetValueOrDefault(target), write.Syntax.Span.End);
+                    } else if (write.Target is IFieldReferenceOperation field && flow.Value(write.Value).Sites.Overlaps(group) && !Current(write.Value, loop)) {
+                        lastWrite[field.Field] = Math.Max(lastWrite.GetValueOrDefault(field.Field), write.Syntax.Span.End);
+                    }
+                }
+                foreach (Capture edge in flow.Captures) {
+                    if (flow.Value(edge.Source).Sites.Overlaps(group) && !Current(edge.Source, loop)) {
+                        return false;
+                    }
+                }
+                foreach (ISymbol owner in owners) {
+                    if (!lastWrite.TryGetValue(owner, out int end) || !resets.TryGetValue(owner, out List<ISimpleAssignmentOperation>? writes) ||
+                        writes.Last().Syntax.Span.End < end) {
+                        return false;
+                    }
+                }
+                foreach ((ISymbol symbol, int end) in lastWrite) {
+                    if (symbol is not IFieldSymbol field) {
+                        continue;
+                    }
+                    foreach (IOperation site in group.Where(s => SymbolEqualityComparer.Default.Equals(s.Type, field.ContainingType))) {
+                        if (!resets.TryGetValue(field, out List<ISimpleAssignmentOperation>? writes) || !writes.Any(w =>
+                            w.Syntax.SpanStart >= end && w.Target is IFieldReferenceOperation member && Current(member.Instance, loop) &&
+                            flow.Value(member.Instance).Sites.SetEquals([site]))) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+
             // If no object created in this body can leave it, even cycles spanning
             // multiple inner iterations die together on every exit from the body.
             bool ConfinedToIteration(ILoopOperation outer) {
@@ -881,6 +952,41 @@ namespace Catalyst.CCSC.Frontend {
                     return d?.GetVariableInitializer() is { } init && Current(init.Value, loop);
                 }
                 return false;
+            }
+        }
+
+        private static IEnumerable<(ILoopOperation, HashSet<IOperation>)> RegionComponents(List<(IOperation Site, ILoopOperation Loop)> repeated, ObjectPlan plan) {
+            Dictionary<IOperation, HashSet<IOperation>> neighbors = [];
+            foreach ((IOperation site, Region policy) in plan.Regions) {
+                if (policy.Capacity != 0) {
+                    continue;
+                }
+                neighbors.TryAdd(site, []);
+                foreach ((IOperation holder, _) in policy.Members) {
+                    if (EnclosingLoop(holder) == EnclosingLoop(site)) {
+                        neighbors.TryAdd(holder, []);
+                        neighbors[site].Add(holder);
+                        neighbors[holder].Add(site);
+                    }
+                }
+            }
+            HashSet<IOperation> visited = [];
+            foreach ((IOperation site, ILoopOperation loop) in repeated) {
+                if (!neighbors.ContainsKey(site) || !visited.Add(site)) {
+                    continue;
+                }
+                HashSet<IOperation> group = [site];
+                Stack<IOperation> work = new();
+                work.Push(site);
+                while (work.TryPop(out IOperation? current)) {
+                    foreach (IOperation other in neighbors[current]) {
+                        if (visited.Add(other)) {
+                            group.Add(other);
+                            work.Push(other);
+                        }
+                    }
+                }
+                yield return (loop, group);
             }
         }
 
