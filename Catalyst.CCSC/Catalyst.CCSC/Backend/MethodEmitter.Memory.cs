@@ -273,7 +273,9 @@ namespace Catalyst.CCSC.Backend {
             if (plan.ResultMembers.Count != 0) {
                 LLVMTypeRef result = ResultLayout(symbol, plan, plan.ResultMembers[0].Syntax);
                 for (int i = 0; i < plan.ResultMembers.Count; i++) {
-                    _objectStorage[plan.ResultMembers[i]] = MemberAddress(result, _resultStorage, i + (plan.UsesRootSlot ? 1 : 0));
+                    if (plan.CallerSites.Contains(plan.ResultMembers[i])) {
+                        _objectStorage[plan.ResultMembers[i]] = MemberAddress(result, _resultStorage, i + (plan.UsesRootSlot ? 1 : 0));
+                    }
                 }
             }
             foreach ((ILocalSymbol local, HashSet<IFieldSymbol> used) in plan.Scalars) {

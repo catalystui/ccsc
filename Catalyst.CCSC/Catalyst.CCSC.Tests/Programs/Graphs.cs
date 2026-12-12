@@ -49,6 +49,23 @@ public static class Graphs {
         return alias.Child == first && second.Value == first.Value ? first.Value : -2;
     }
 
+    private static Node Even(int n) => n <= 0 ? new Node { Next = new Node { Value = 42 } } : Odd(n - 1);
+    private static Node Odd(int n) => n <= 0 ? Pair(37) : Even(n - 1);
+    private static Node Recurse(int n) => n <= 0 ? Grow() : Recurse(n - 1);
+
+    [CCSC.NativeExport("recursive_graph")]
+    public static int RecursiveGraph(int n) {
+        Node a = Even(n);
+        Node b = Odd(n);
+        Node? child = Recurse(n).Next;
+        Node? x = a.Next;
+        Node? y = b.Next;
+        if (child == null || x == null || y == null || x == y || x == child || y == child) {
+            return -1;
+        }
+        return x.Value * 100 + y.Value;
+    }
+
     private static Node Grow() => new Node { Next = new Node() };
 
     private static Node Escape(bool b) {

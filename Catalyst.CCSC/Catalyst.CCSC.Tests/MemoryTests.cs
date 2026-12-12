@@ -139,6 +139,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { int x; static int Read(C a) => a.x; static int Bad() => Read(null); }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Set(C external) { external.next = new C(); } }", "borrowed or caller-owned", "CCSC1002")]
         [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "heap management", "CCSC1003")]
+        [DataRow("class C { C next; static C Deep(int n) => new C { next = n > 0 ? Deep(n-1) : null }; }", "recursive caller-owned", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -180,7 +181,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int);
+                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0;
@@ -192,6 +193,7 @@ namespace Catalyst.CCSC.Tests {
                                               if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
                                               if (wrapped(i) != i + 1) return 5;
+                                              if (i >= 0 && recursive_graph(i) != (i % 2 ? 3742 : 4237)) return 6;
                                               int k = i - 1;
                                               if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
                                           }

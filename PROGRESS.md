@@ -107,6 +107,8 @@ Native boundary cases on macOS ARM64 exercised 255 simultaneous owners with byte
 
 Receiver-specific field analysis and call summaries track borrowed fields in fresh results. Graphs.cs exercises wrapped arguments, forwarded children and independent same-field reads across all six native optimization levels.
 
+Recursive and mutually recursive graph forwarding share one finite destination across eligible tail calls. Native tests cover independent destinations and a negative case rejects recursive graph growth.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

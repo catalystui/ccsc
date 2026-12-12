@@ -31,7 +31,7 @@ namespace Catalyst.CCSC.Frontend {
         internal readonly Dictionary<IObjectCreationOperation, IBlockOperation> ScalarConstructors = [];
         internal readonly HashSet<IOperation> CallerSites = [];
         internal readonly List<IOperation> ResultMembers = [];
-        internal bool UsesRootSlot => CallerSites.Count > ResultMembers.Count;
+        internal bool UsesRootSlot;
         internal long ResultUnits;
         internal readonly Dictionary<ILocalSymbol, HashSet<IFieldSymbol>> Scalars = new(SymbolEqualityComparer.Default);
 
@@ -378,6 +378,7 @@ namespace Catalyst.CCSC.Frontend {
             for (int i = 0; i < methods.Count; i++) {
                 plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarConstructors));
             }
+            ShareRecursiveDestinations(plans);
             HashSet<ObjectPlan> visiting = [];
             foreach (SourceMethod method in methods) {
                 if (plans[method.Symbol].CallerSites.Count != 0) {
@@ -423,6 +424,68 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
+        // Direct tail forwarding through scalar-only calls cannot expose a caller node
+        // to the next activation. Collapse each recursive component onto one destination.
+        // An embedded call is still a layout dependency, checked by SizeResult.
+        private static void ShareRecursiveDestinations(Dictionary<IMethodSymbol, ObjectPlan> plans) {
+            Dictionary<ObjectPlan, HashSet<ObjectPlan>> edges = [];
+            foreach (ObjectPlan plan in plans.Values) {
+                foreach (IInvocationOperation call in plan.ResultMembers.OfType<IInvocationOperation>()) {
+                    if (CanForward(call)) {
+                        if (!edges.TryGetValue(plan, out HashSet<ObjectPlan>? targets)) {
+                            edges.Add(plan, targets = []);
+                        }
+                        targets.Add(plans[call.TargetMethod]);
+                    }
+                }
+            }
+            HashSet<ObjectPlan> processed = [];
+            foreach (ObjectPlan start in edges.Keys) {
+                if (processed.Contains(start)) {
+                    continue;
+                }
+                HashSet<ObjectPlan> reachable = Reach(start);
+                if (!reachable.Contains(start)) {
+                    continue;
+                }
+                HashSet<ObjectPlan> component = reachable.Where(p => Reach(p).Contains(start)).ToHashSet();
+                processed.UnionWith(component);
+                bool root = component.Any(p => p.UsesRootSlot);
+                List<IOperation> members = [];
+                foreach (ObjectPlan plan in plans.Values.Where(component.Contains)) {
+                    foreach (IOperation member in plan.ResultMembers) {
+                        if (member is not IInvocationOperation call || !CanForward(call) || !component.Contains(plans[call.TargetMethod])) {
+                            members.Add(member);
+                        }
+                    }
+                }
+                foreach (ObjectPlan plan in component) {
+                    plan.UsesRootSlot = root;
+                    plan.ResultMembers.Clear();
+                    plan.ResultMembers.AddRange(members);
+                }
+            }
+
+            static bool CanForward(IInvocationOperation call) => IsDirectReturn(call) && call.Instance == null &&
+                call.TargetMethod.Parameters.All(p => p.RefKind == RefKind.None && SourceCompiler.IsObjectScalar(p.Type));
+
+            HashSet<ObjectPlan> Reach(ObjectPlan start) {
+                HashSet<ObjectPlan> seen = [];
+                Stack<ObjectPlan> work = new();
+                work.Push(start);
+                while (work.TryPop(out ObjectPlan? plan)) {
+                    if (edges.TryGetValue(plan, out HashSet<ObjectPlan>? targets)) {
+                        foreach (ObjectPlan target in targets) {
+                            if (seen.Add(target)) {
+                                work.Push(target);
+                            }
+                        }
+                    }
+                }
+                return seen;
+            }
+        }
+
         // Reuse ordinary statement lowering only when the receiver is never observed
         // except through its primitive fields and no callee-local lifetime can escape.
         private static bool CanSplitConstructor(SourceMethod method) {
@@ -464,6 +527,7 @@ namespace Catalyst.CCSC.Frontend {
                     plan.Mixed |= root;
                 }
             }
+            plan.UsesRootSlot = plan.CallerSites.Count > plan.ResultMembers.Count;
             if (result.Unknown) {
                 throw CompilationError.At(method.Body.Syntax, "Cannot establish the lifetime of this interior object result.", "CCSC1002");
             }
