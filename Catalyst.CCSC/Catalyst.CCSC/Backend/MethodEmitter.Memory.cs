@@ -72,8 +72,8 @@ namespace Catalyst.CCSC.Backend {
                 LLVMTypeRef array = LLVMTypeRef.CreateArray(layout, (uint) policy.Capacity);
                 LLVMValueRef data = builder.BuildAlloca(array, "region.objects");
                 LLVMValueRef counts = default;
-                LLVMTypeRef countType = policy.Capacity <= 256 ? context.Int8Type : policy.Capacity <= 65536 ? context.Int16Type : context.Int32Type;
-                if (policy.Counted || policy.Sequential && policy.Capacity > 1) {
+                LLVMTypeRef countType = policy.CounterBytes == 1 ? context.Int8Type : policy.CounterBytes == 2 ? context.Int16Type : context.Int32Type;
+                if (policy.MetadataBytes != 0) {
                     LLVMTypeRef metadata = policy.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(countType, (uint) policy.Capacity);
                     counts = builder.BuildAlloca(metadata, policy.Sequential ? "region.cursor" : "region.counts");
                     Store(LLVMValueRef.CreateConstNull(metadata), counts);

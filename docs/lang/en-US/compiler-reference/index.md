@@ -134,4 +134,6 @@ Errors are written to standard error and return a nonzero exit code.
 
 `CCSC1002` distinguishes lifetime, nullness, capacity and portable index or layout failures in its message. `CCSC1003` calls out a possible accumulating chain. Neither establishes that an allocator is the only solution. A tighter lifetime proof, caller-owned buffer or explicit bound can change the result.
 
+A combined object frame diagnostic means the sum of conservative size bounds for materialized objects, region arrays and bookkeeping exceeds the signed 32-bit portable range. It can reject layouts that would fit a particular target. Passing this check gives no native stack budget guarantee. Scalar locals, explicit `stackalloc`, spills and recursion also consume resources. The target backend determines final layout and stack probing.
+
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.

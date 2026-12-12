@@ -163,6 +163,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Caller graphs can be built on nonrepeating loop exits. Recursive forwarding accepts field paths rooted in incoming borrows when no local allocation or unknown origin is possible.
 - Comparisons between proven fresh locals and aliases can fold without materializing objects. Conditional aliases can use eligible scalar instance methods.
 - Immutable static graphs can share earlier roots within one class declaration, including aliases and constructor arguments.
+- The portable size check combines materialized frame slots with distinct region arrays and their ownership metadata. Counter widths are shared between planning and emission.
 
 ### Open limits
 

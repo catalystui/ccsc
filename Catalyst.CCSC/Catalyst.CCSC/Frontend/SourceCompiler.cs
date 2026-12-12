@@ -45,6 +45,8 @@ namespace Catalyst.CCSC.Frontend {
             internal ILocalSymbol? ScalarHolder;
             internal bool ObserveFields;
             internal bool Counted => !Sequential && !ObserveFields && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null);
+            internal int CounterBytes => Capacity <= 256 ? 1 : Capacity <= 65536 ? 2 : 4;
+            internal long MetadataBytes => Counted ? (long) Capacity * CounterBytes : Sequential && Capacity > 1 ? sizeof(int) : 0;
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal ILoopOperation? ResetLoop;
@@ -423,13 +425,24 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             foreach (ObjectPlan plan in plans.Values) {
-                if (plan.FrameSites.Sum(SiteUnits) > int.MaxValue / 8) {
+                long frameUnits = plan.FrameSites.Sum(SiteUnits);
+                if (frameUnits > int.MaxValue / 8) {
                     throw CompilationError.At(plan.FrameSites[0].Syntax, "Object frame exceeds the portable object size range.", "CCSC1002");
                 }
+                HashSet<Region> accounted = [];
                 foreach ((IOperation site, Region region) in plan.Regions) {
+                    if (!accounted.Add(region)) {
+                        continue;
+                    }
                     long units = region.GroupLoop == null ? SiteUnits(site) : region.Sites.Sum(SiteUnits);
                     if (units > int.MaxValue / 8 / region.Capacity) {
                         throw CompilationError.At(site.Syntax, "Cannot prove that this region fits the portable 32-bit object size range.", "CCSC1002");
+                    }
+                    // Data and bookkeeping are distinct allocas. Round each
+                    // upper bound to the same units before summing the frame.
+                    frameUnits += units * region.Capacity + (region.MetadataBytes + 7) / 8;
+                    if (frameUnits > int.MaxValue / 8) {
+                        throw CompilationError.At(site.Syntax, "Cannot prove that the combined object frame and region metadata fit the portable 32-bit object size range.", "CCSC1002");
                     }
                 }
             }
