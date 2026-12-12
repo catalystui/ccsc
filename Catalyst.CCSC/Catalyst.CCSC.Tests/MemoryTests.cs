@@ -140,7 +140,6 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { int x; static int Read(C a) => a.x; static int Bad() => Read(null); }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Set(C external) { external.next = new C(); } }", "borrowed or caller-owned", "CCSC1002")]
         [DataRow("class C { C next; static void Grow(int n) { C head = null; while (n-- > 0) head = new C { next = head }; } }", "heap management", "CCSC1003")]
-        [DataRow("class C { C next; static C Grow() => new C { next = new C() }; }", "caller-owned", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -148,7 +147,6 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { public int N = 4; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static C saved; }", "static readonly", "CCSC1001")]
         [DataRow("class C { int n; static readonly C shared = new C(); }", "immutable object", "CCSC1001")]
-        [DataRow("class C { static C Escape(bool b) { var a = new C(); if (b) return a; return new C(); } }", "potentially live", "CCSC1002")]
         [DataRow("class C { [CCSC.NativeImport(\"keep\")] static extern void Keep(C c); }", "internal by-value", "CCSC1001")]
         [DataRow("public class C { public static C Leak() => new C(); }", "internal by-value", "CCSC1001")]
         [DataRow("class C { static void F(ref C c) { } }", "internal by-value", "CCSC1001")]
@@ -169,6 +167,31 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("error " + code, errors.ToString());
             Assert.Contains(expected, errors.ToString());
             Assert.IsFalse(File.Exists(ir));
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task CallerGraphsExecute(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "graphs.obj" : "graphs.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, """
+                                      extern int graphs(int), graph_loop(int);
+                                      int main(void) {
+                                          for (int i = -100; i <= 100; ++i) {
+                                              if (graphs(i) != 54) return 1;
+                                              int k = i - 1;
+                                              if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
+                                          }
+                                          return graph_loop(1000000) == 2999996 ? 0 : 3;
+                                      }
+                                      """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
 
         [TestMethod]

@@ -1,0 +1,102 @@
+#nullable enable
+
+internal sealed class Node {
+    public int Value;
+    public Node? Next;
+    public Node? Other;
+}
+
+internal sealed class Effect {
+    public int Value;
+    public Effect(int value, ref int count) {
+        count++;
+        Value = value;
+    }
+}
+
+public static class Graphs {
+    private static Node Grow() => new Node { Next = new Node() };
+
+    private static Node Escape(bool b) {
+        Node a = new Node();
+        if (b) {
+            return a;
+        }
+        return new Node();
+    }
+
+    private static void Set(Node parent, Node child) => parent.Next = child;
+    private static void ForwardSet(Node parent, Node child) => Set(parent, child);
+
+    private static Node Pair(int value) {
+        Node parent = Escape(value > 0);
+        Node child = new Node { Value = value };
+        ForwardSet(parent, child);
+        parent.Other = child;
+        child.Next = parent;
+        return parent;
+    }
+
+    private static Node Forward(int value) => Pair(value);
+    private static Node? Interior(int value) => Forward(value).Next;
+    private static Node Mixed(bool fresh, Node other) => fresh ? Forward(27) : other;
+
+    [CCSC.NativeExport("graphs")]
+    public static int Check(int value) {
+        Node a = Grow();
+        Node b = Grow();
+        Node? child = a.Next;
+        if (child == null || child == a || child == b.Next || a == b) {
+            return -1;
+        }
+        Node first = Forward(value);
+        Node second = Forward(-value);
+        Node? x = first.Next;
+        Node? y = second.Next;
+        if (x == null || y == null || x == y || first == second || x.Next != first || y.Next != second) {
+            return -2;
+        }
+        if (x != first.Other || x.Value != value || y.Value != -value) {
+            return -3;
+        }
+        x.Value++;
+        Node? alias = first.Other;
+        if (alias == null || alias.Value != value + 1 || Mixed(false, first) != first || Mixed(true, first) == first) {
+            return -4;
+        }
+        Node? inner = Interior(value);
+        if (inner == null || inner.Value != value || inner.Next == null) {
+            return -5;
+        }
+        int count = 0;
+        new Effect(++count, ref count) { Value = ++count };
+        Effect effect = new Effect(++count, ref count);
+        return count * 10 + effect.Value;
+    }
+
+    [CCSC.NativeExport("graph_loop")]
+    public static int Loop(int n) {
+        Node? a = null, b = null, c = null;
+        for (int i = 0; i < n; i++) {
+            Node? old = a;
+            a = null;
+            Node parent = Pair(i);
+            Node? current = parent.Next;
+            if (current == null || current == old || current.Next != parent) {
+                return -1;
+            }
+            if (old != null && old.Value != i - 1) {
+                return -2;
+            }
+            a = current;
+            if (i % 2 == 0) {
+                b = parent;
+                b = current;
+            }
+            if (i % 3 == 0) {
+                c = current;
+            }
+        }
+        return (a == null ? 0 : a.Value) + (b == null ? 0 : b.Value) + (c == null ? 0 : c.Value);
+    }
+}
