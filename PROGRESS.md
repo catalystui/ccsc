@@ -109,6 +109,8 @@ Receiver-specific field analysis and call summaries track borrowed fields in fre
 
 Recursive and mutually recursive graph forwarding share one finite destination across eligible tail calls. Native tests cover independent destinations and a negative case rejects recursive graph growth.
 
+Backward control-flow analysis removes overwritten bindings from the region owner set. The transfer example uses two slots without counters. Mutually exclusive factory and construction sites share compatible frame storage. Tests check IR and execute the branch and overwrite cases at all six levels.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

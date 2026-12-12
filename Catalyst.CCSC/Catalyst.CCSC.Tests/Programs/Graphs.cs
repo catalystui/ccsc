@@ -151,6 +151,40 @@ public static class Graphs {
         return (a == null ? 0 : a.Value) + (b == null ? 0 : b.Value) + (c == null ? 0 : c.Value);
     }
 
+    private static int Bump(Node node) => ++node.Value;
+    private static Node Make(int n) => new Node { Value = n };
+
+    [CCSC.NativeExport("branches")]
+    public static int Branches(int n) {
+        Node selected;
+        if (n < 0) {
+            selected = Make(-n);
+        } else {
+            selected = new Node { Value = n };
+        }
+        int first = Bump(selected);
+        return first + Bump(Make(3));
+    }
+
+    [CCSC.NativeExport("overwrite")]
+    public static int Overwrite(int n) {
+        Node? a = null, b = null, c = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            a = new Node { Value = i };
+            if (i % 3 == 0) {
+                continue;
+            }
+            b = a;
+            c = b;
+            if (c != a) {
+                return -1;
+            }
+            sum += c.Value;
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("snapshots")]
     public static int Snapshots(int n) {
         Node? first = null, second = null;
