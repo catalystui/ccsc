@@ -35,6 +35,7 @@ namespace Catalyst.CCSC.Frontend {
         internal readonly List<IOperation> ResultMembers = [];
         internal bool UsesRootSlot;
         internal long ResultUnits;
+        internal int ResultRank;
         internal readonly Dictionary<ILocalSymbol, HashSet<IFieldSymbol>> Scalars = new(SymbolEqualityComparer.Default);
 
         internal sealed class Region {
@@ -539,6 +540,7 @@ namespace Catalyst.CCSC.Frontend {
                 plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarBodies));
             }
             ShareRecursiveDestinations(plans, bySymbol);
+            Dictionary<ITypeSymbol, int> ranks = new(SymbolEqualityComparer.Default);
             HashSet<ObjectPlan> visiting = [];
             foreach (SourceMethod method in methods) {
                 if (plans[method.Symbol].CallerSites.Count != 0) {
@@ -546,6 +548,8 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             foreach (ObjectPlan plan in plans.Values) {
+                Pack(plan.FrameSites);
+                Pack(plan.ResultMembers);
                 long frameUnits = plan.FrameSites.Sum(SiteUnits);
                 if (frameUnits > int.MaxValue / 8) {
                     throw CompilationError.At(plan.FrameSites[0].Syntax, "Object frame exceeds the portable object size range.", "CCSC1002");
@@ -555,6 +559,7 @@ namespace Catalyst.CCSC.Frontend {
                     if (!accounted.Add(region)) {
                         continue;
                     }
+                    Pack(region.Sites);
                     long units = region.GroupLoop == null ? SiteUnits(site) : region.Sites.Sum(SiteUnits);
                     if (units > int.MaxValue / 8 / region.Capacity) {
                         throw CompilationError.At(site.Syntax, "Cannot prove that this region fits the portable 32-bit object size range.", "CCSC1002");
@@ -568,6 +573,40 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             return plans;
+
+            // Keep source order for ties. Wide members first tend to reduce
+            // padding, but no target size or alignment is assumed by the IR.
+            void Pack(List<IOperation> sites) {
+                if (sites.Count > 1) {
+                    IOperation[] ordered = sites.OrderByDescending(Rank).ToArray();
+                    sites.Clear();
+                    sites.AddRange(ordered);
+                }
+            }
+
+            int Rank(IOperation site) => site is IInvocationOperation call ? plans[call.TargetMethod].ResultRank : ObjectRank(site.Type!);
+
+            int ObjectRank(ITypeSymbol type) {
+                if (ranks.TryGetValue(type, out int rank)) {
+                    return rank;
+                }
+                rank = 1;
+                foreach (IFieldSymbol field in type.GetMembers().OfType<IFieldSymbol>()) {
+                    if (field.IsStatic) {
+                        continue;
+                    }
+                    int fieldRank = field.Type.SpecialType switch {
+                        SpecialType.System_Boolean or SpecialType.System_Byte or SpecialType.System_SByte => 1,
+                        SpecialType.System_Char or SpecialType.System_Int16 or SpecialType.System_UInt16 => 2,
+                        SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Single => 3,
+                        SpecialType.System_Int64 or SpecialType.System_UInt64 or SpecialType.System_Double => 5,
+                        _ => 4 // Pointer width depends on the consuming target.
+                    };
+                    rank = Math.Max(rank, fieldRank);
+                }
+                ranks.Add(type, rank);
+                return rank;
+            }
 
             long SiteUnits(IOperation site) => site is IInvocationOperation call ? SizeResult(call.TargetMethod) : Units(site.Type!);
 
@@ -583,8 +622,10 @@ namespace Catalyst.CCSC.Frontend {
                     throw CompilationError.At(symbol.DeclaringSyntaxReferences[0].GetSyntax(), "Cannot bound recursive caller-owned graph storage.", "CCSC1002");
                 }
                 long units = plan.UsesRootSlot ? Units(symbol.ReturnType) : 0;
+                plan.ResultRank = plan.UsesRootSlot ? ObjectRank(symbol.ReturnType) : 1;
                 foreach (IOperation member in plan.ResultMembers) {
                     units += SiteUnits(member);
+                    plan.ResultRank = Math.Max(plan.ResultRank, Rank(member));
                     if (units > int.MaxValue / 8) {
                         throw CompilationError.At(member.Syntax, "Caller-owned graph exceeds the portable object size range.", "CCSC1002");
                     }

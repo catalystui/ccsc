@@ -166,6 +166,7 @@ The following changes passed Release builds. The execution and measurement resul
 - The portable size check combines materialized frame slots with distinct region arrays and their ownership metadata. Counter widths are shared between planning and emission.
 - Reaching definitions narrow the origins of reassigned object locals and parameters before escape and capture analysis. Unmapped assignments retain the conservative binding summary.
 - Last-use transfers can move ownership into a binding that covers additional regions. Only those additional regions need ordinary assignment accounting.
+- Private frame, caller graph and loop group slots use a stable width ranking to reduce potential padding. This is a portable heuristic. Actual target frame sizes have not been measured for this change.
 
 ### Pre-heap scope and limits
 
