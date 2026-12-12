@@ -19,7 +19,32 @@ internal sealed class Container {
     public Container(Node child) => Child = child;
 }
 
+internal sealed class Frozen {
+    public readonly Frozen? Left;
+    public readonly Frozen? Right;
+    public readonly Frozen Self;
+    public readonly int Number;
+    public Frozen(int number, Frozen? child) {
+        Number = number;
+        Left = child;
+        Right = child;
+        Self = this;
+    }
+}
+
 public static class Graphs {
+    private static readonly Frozen A = new Frozen(4, new Frozen(9, null));
+    private static readonly Frozen B = new Frozen(4, new Frozen(9, null));
+
+    [CCSC.NativeExport("frozen")]
+    public static int StaticGraph() {
+        Frozen? child = A.Left;
+        if (A == B || child == null || child == B.Left || child != A.Right || child.Self != child || A.Self != A) {
+            return -1;
+        }
+        return A.Number + child.Number;
+    }
+
     private static Container Wrap(Node input) => new Container(input);
     private static Container ForwardWrap(Node input) => Wrap(input);
     private static Container WithChild(int n) => ForwardWrap(new Node { Value = n });

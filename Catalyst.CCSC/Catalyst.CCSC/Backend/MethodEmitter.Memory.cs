@@ -41,10 +41,10 @@ namespace Catalyst.CCSC.Backend {
             return value;
         }
 
-        private LLVMValueRef InitialValue(ITypeSymbol type, LLVMTypeRef layout, Dictionary<IFieldSymbol, object?>? constants = null) {
+        private LLVMValueRef InitialValue(ITypeSymbol type, LLVMTypeRef layout, Dictionary<IFieldSymbol, LLVMValueRef>? constants = null) {
             LLVMValueRef[] values = ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)
-                .Select(f => constants != null && constants.TryGetValue(f, out object? value)
-                    ? Literal(TypeOf(f.Type, f.DeclaringSyntaxReferences[0].GetSyntax()), f.Type.SpecialType, value)
+                .Select(f => constants != null && constants.TryGetValue(f, out LLVMValueRef value)
+                    ? value
                     : FieldDefault(f)).ToArray();
             return values.Length == 0 ? LLVMValueRef.CreateConstNull(layout) : LLVMValueRef.CreateConstNamedStruct(layout, values);
         }
@@ -314,15 +314,34 @@ namespace Catalyst.CCSC.Backend {
             if (!SourceCompiler.IsObject(field.Type) || !field.Field.IsReadOnly || field.Field.DeclaringSyntaxReferences.Length == 0) {
                 throw CompilationError.At(field.Syntax, "Unsupported static field.");
             }
+            Dictionary<SourceCompiler.StaticNode, LLVMValueRef> nodes = [];
             if (!_staticObjects.TryGetValue(field.Field, out LLVMValueRef storage)) {
-                LLVMTypeRef layout = Layout(field.Type!, field.Syntax);
-                storage = module.AddGlobal(layout, "ccsc.static." + field.Field.Name);
-                storage.Linkage = LLVMLinkage.LLVMPrivateLinkage;
-                storage.IsGlobalConstant = true;
-                storage.Initializer = InitialValue(field.Type!, layout, SourceCompiler.StaticValues(field.Field, _compilation));
+                SourceCompiler.StaticNode root = SourceCompiler.StaticValues(field.Field, _compilation) ?? throw CompilationError.At(field.Syntax, "Expected an immutable static graph.");
+                storage = Emit(root);
                 _staticObjects.Add(field.Field, storage);
             }
             return storage;
+
+            LLVMValueRef Emit(SourceCompiler.StaticNode node) {
+                if (nodes.TryGetValue(node, out LLVMValueRef existing)) {
+                    return existing;
+                }
+                LLVMTypeRef layout = Layout(node.Type, field.Syntax);
+                LLVMValueRef global = module.AddGlobal(layout, "ccsc.static." + field.Field.Name);
+                nodes.Add(node, global);
+                global.Linkage = LLVMLinkage.LLVMPrivateLinkage;
+                global.IsGlobalConstant = true;
+                Dictionary<IFieldSymbol, LLVMValueRef> constants = new(SymbolEqualityComparer.Default);
+                foreach ((IFieldSymbol member, object? value) in node.Fields) {
+                    constants.Add(member, value switch {
+                        SourceCompiler.StaticNode child => Emit(child),
+                        null => LLVMValueRef.CreateConstNull(Pointer),
+                        _ => Literal(TypeOf(member.Type, field.Syntax), member.Type.SpecialType, value)
+                    });
+                }
+                global.Initializer = InitialValue(node.Type, layout, constants);
+                return global;
+            }
         }
 
         private LLVMValueRef FieldAddress(IFieldReferenceOperation field) {

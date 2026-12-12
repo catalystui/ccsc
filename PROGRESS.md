@@ -115,6 +115,8 @@ Loop regions are partitioned by reference edges. A temporary cross-generation cy
 
 Region bounds support guarded ascending and descending constant strides. Negative cases cover wrapping final updates, nested capacity overflow and portable size limits. CCSC1003 identifies an unproven retained-chain capacity.
 
+Immutable static graphs support shared constructor arguments, distinct equal-valued children and self-references. Native tests cover identity at all levels and reject a mutable child.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

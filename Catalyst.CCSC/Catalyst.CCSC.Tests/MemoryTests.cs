@@ -146,6 +146,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<2147483647;i+=2) x=new C {next=x}; } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<50000;i++) for(int j=0;j<50000;j++) x=new C {next=x}; } }", "portable index", "CCSC1002")]
         [DataRow("class C { C next; static void Bad() { C x=null; for(int i=0;i<400000000;i++) x=new C {next=x}; } }", "32-bit object size", "CCSC1002")]
+        [DataRow("class A { public int x; } class C { readonly A child; C(A a) { child=a; } static readonly C root=new C(new A()); }", "immutable object", "CCSC1001")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -187,7 +188,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int);
+                                      extern int frozen(void), graphs(int), graph_loop(int), snapshots(int), wrapped(int), recursive_graph(int), overwrite(int), branches(int), sliding_cycle(int), separate_groups(int), bounded(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0, sum = 0;
@@ -210,6 +211,7 @@ namespace Catalyst.CCSC.Tests {
                                               int k = i - 1;
                                               if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
                                           }
+                                          if (frozen() != 13) return 12;
                                           if (sliding_cycle(1000000) != 999999) return 10;
                                           return graph_loop(1000000) == 2999996 ? 0 : 3;
                                       }

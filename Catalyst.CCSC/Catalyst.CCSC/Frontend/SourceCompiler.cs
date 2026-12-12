@@ -1465,41 +1465,66 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
         
-        // Only constant writes to this object's readonly fields can run at compile time.
-        // No user call, static read or observable initialization order is involved.
-        internal static Dictionary<IFieldSymbol, object?>? StaticValues(IFieldSymbol field, Compilation compilation) {
+        internal sealed class StaticNode(INamedTypeSymbol type) {
+            internal readonly INamedTypeSymbol Type = type;
+            internal readonly Dictionary<IFieldSymbol, object?> Fields = new(SymbolEqualityComparer.Default);
+        }
+
+        // Only the finite tree of constructor arguments is evaluated. Constructor
+        // bodies can copy an argument more than once, including a shared child.
+        internal static StaticNode? StaticValues(IFieldSymbol field, Compilation compilation) {
             VariableDeclaratorSyntax declaration = (VariableDeclaratorSyntax) field.DeclaringSyntaxReferences[0].GetSyntax();
             if (declaration.Initializer == null || compilation.GetSemanticModel(declaration.SyntaxTree).GetOperation(declaration.Initializer.Value) is not
-                IObjectCreationOperation { Constructor: { } ctor, Initializer: null } creation ||
-                !SymbolEqualityComparer.Default.Equals(field.Type, creation.Type) ||
-                ctor.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && !f.IsReadOnly) ||
-                creation.Arguments.Any(a => a.Parameter!.RefKind != RefKind.None || !IsObjectScalar(a.Parameter.Type) || !a.Value.ConstantValue.HasValue)) {
+                IObjectCreationOperation creation || !SymbolEqualityComparer.Default.Equals(field.Type, creation.Type)) {
                 return null;
             }
-            Dictionary<IFieldSymbol, object?> values = new(SymbolEqualityComparer.Default);
-            if (ctor.IsImplicitlyDeclared) {
-                return values;
-            }
-            SyntaxNode syntax = ctor.DeclaringSyntaxReferences[0].GetSyntax();
-            if (compilation.GetSemanticModel(syntax.SyntaxTree).GetOperation(syntax) is not IConstructorBodyOperation body ||
-                (body.BlockBody ?? body.ExpressionBody) is not IBlockOperation block) {
-                return null;
-            }
-            foreach (IOperation statement in block.Operations) {
-                if (statement is not IExpressionStatementOperation { Operation: ISimpleAssignmentOperation {
-                    Target: IFieldReferenceOperation { Instance: IInstanceReferenceOperation receiver } target, Value: { } value } } ||
-                    receiver.ReferenceKind != InstanceReferenceKind.ContainingTypeInstance || !IsObjectScalar(target.Field.Type)) {
+            return Evaluate(creation);
+
+            StaticNode? Evaluate(IObjectCreationOperation node) {
+                if (node.Constructor is not { } ctor || node.Initializer != null || !IsObject(node.Type) ||
+                    ctor.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && !f.IsReadOnly)) {
                     return null;
                 }
-                if (value.ConstantValue.HasValue) {
-                    values[target.Field] = value.ConstantValue.Value;
-                } else if (value is IParameterReferenceOperation parameter) {
-                    values[target.Field] = creation.Arguments.Single(a => a.Parameter!.Ordinal == parameter.Parameter.Ordinal).Value.ConstantValue.Value;
-                } else {
+                StaticNode result = new(ctor.ContainingType);
+                object?[] arguments = new object?[node.Arguments.Length];
+                foreach (IArgumentOperation argument in node.Arguments) {
+                    if (argument.Parameter is not { RefKind: RefKind.None } parameter) {
+                        return null;
+                    }
+                    if (argument.Value.ConstantValue.HasValue && (IsObjectScalar(parameter.Type) || IsObject(parameter.Type))) {
+                        arguments[parameter.Ordinal] = argument.Value.ConstantValue.Value;
+                    } else if (argument.Value is IObjectCreationOperation child && Evaluate(child) is { } constant) {
+                        arguments[parameter.Ordinal] = constant;
+                    } else {
+                        return null;
+                    }
+                }
+                if (ctor.IsImplicitlyDeclared) {
+                    return result;
+                }
+                SyntaxNode syntax = ctor.DeclaringSyntaxReferences[0].GetSyntax();
+                if (compilation.GetSemanticModel(syntax.SyntaxTree).GetOperation(syntax) is not IConstructorBodyOperation body ||
+                    (body.BlockBody ?? body.ExpressionBody) is not IBlockOperation block) {
                     return null;
                 }
+                foreach (IOperation statement in block.Operations) {
+                    if (statement is not IExpressionStatementOperation { Operation: ISimpleAssignmentOperation {
+                        Target: IFieldReferenceOperation { Instance: IInstanceReferenceOperation receiver } target, Value: { } value } } ||
+                        receiver.ReferenceKind != InstanceReferenceKind.ContainingTypeInstance) {
+                        return null;
+                    }
+                    if (value.ConstantValue.HasValue) {
+                        result.Fields[target.Field] = value.ConstantValue.Value;
+                    } else if (value is IParameterReferenceOperation parameter) {
+                        result.Fields[target.Field] = arguments[parameter.Parameter.Ordinal];
+                    } else if (value is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }) {
+                        result.Fields[target.Field] = result;
+                    } else {
+                        return null;
+                    }
+                }
+                return result;
             }
-            return values;
         }
 
         internal static bool IsObject(ITypeSymbol? type) {
