@@ -160,7 +160,7 @@ The following changes passed Release builds. The execution and measurement resul
 - When helpers can update several stable frame fields, selection checks those fields and owning locals directly. This avoids caller counter updates from the helper. For up to 64 slots a temporary occupancy mask gives linear worst-case work. Larger regions use direct comparisons, which can take quadratic work.
 - Frame storage uses transitive last uses for field stores and helper captures, including cyclic groups. Disjoint sites with matching field sequences can share storage across class types.
 - A single-site loop with one surviving local root can retain a changing pair of nodes when every repeating path severs older links. A three-slot circular region protects that pair during construction without reference counts.
-- Caller graphs can be built on nonrepeating loop exits. Recursive forwarding accepts field paths rooted in incoming borrows when no local allocation or unknown origin is possible.
+- Caller graphs can be built on nonrepeating loop exits. Recursive forwarding accepts field paths rooted in incoming borrows when their origins are known.
 - Comparisons between proven fresh locals and aliases can fold without materializing objects. Conditional aliases can use eligible scalar instance methods.
 - Immutable static graphs can share earlier roots within one class declaration, including aliases and constructor arguments.
 - The portable size check combines materialized frame slots with distinct region arrays and their ownership metadata. Counter widths are shared between planning and emission.
@@ -176,7 +176,7 @@ The following changes passed Release builds. The execution and measurement resul
 
 | Boundary | Consequence |
 | --- | --- |
-| Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Recursive forwarding excludes graphs that may reach the overwritten destination and unresolved field origins. A diagnostic can therefore reject a safe program. |
+| Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Reference fields can retain historical writes even when a later store replaces them. Recursive forwarding excludes graphs that may reach the overwritten destination and unresolved field origins. A diagnostic can therefore reject a safe program. |
 | Capacity | A retained chain of unknown length has no general finite bound. The [non-replayable stream example](docs/lang/en-US/language-reference/index.md#limits-of-bounded-storage) demonstrates a genuine need for growable or external storage. A specific chain may admit a stronger proof. |
 | Reclamation | Closed groups and proven generation windows support cycles. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
 | Platform | A portable size bound cannot establish available thread stack space. Recursion still needs call frames. Runtime-sized object arenas need a backing source, safe extent and failure policy. |
