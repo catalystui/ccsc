@@ -495,7 +495,7 @@ namespace Catalyst.CCSC.Frontend {
             }
             Dictionary<IMethodSymbol, IBlockOperation> scalarBodies = new(SymbolEqualityComparer.Default);
             foreach (SourceMethod method in methods) {
-                if (!method.Symbol.IsStatic && method.Body != null && CanSplitReceiver(method)) {
+                if (method.Body != null && CanSplitReceiver(method)) {
                     scalarBodies.Add(method.Symbol, method.Body);
                 }
             }
@@ -737,22 +737,34 @@ namespace Catalyst.CCSC.Frontend {
         // Reuse ordinary statement lowering only when the receiver is never observed
         // except through its primitive fields and no callee-local lifetime can escape.
         private static bool CanSplitReceiver(SourceMethod method) {
-            if (method.Symbol.MethodKind != MethodKind.Constructor) {
-                bool supportedBody = method.Symbol.ReturnsVoid ? method.Body!.Operations is [IExpressionStatementOperation] :
-                    SourceCompiler.IsObjectScalar(method.Symbol.ReturnType) && method.Body!.Operations is [IReturnOperation { ReturnedValue: not null }];
-                if (!supportedBody || method.Symbol.RefKind != RefKind.None) {
-                    return false;
-                }
-            }
-            if (method.Symbol.Parameters.Any(p => !SourceCompiler.IsObjectScalar(p.Type))) {
+            bool projection = method.Symbol.IsStatic;
+            IOperation? terminal = method.Body!.Operations.LastOrDefault();
+            if (projection && (method.Symbol.Parameters.Count(p => SourceCompiler.IsObject(p.Type)) != 1 ||
+                method.Symbol.Parameters.Any(p => p.RefKind != RefKind.None) || method.Body.Operations.Length != 1 || method.Symbol.ReturnsVoid)) {
                 return false;
             }
-            foreach (IOperation op in method.Body!.Descendants()) {
+            if (method.Symbol.RefKind != RefKind.None || !method.Symbol.ReturnsVoid &&
+                (!SourceCompiler.IsObjectScalar(method.Symbol.ReturnType) || terminal is not IReturnOperation { ReturnedValue: not null })) {
+                return false;
+            }
+            if (method.Symbol.Parameters.Any(p => !SourceCompiler.IsObjectScalar(p.Type) && !(projection && SourceCompiler.IsObject(p.Type)))) {
+                return false;
+            }
+            foreach (IOperation op in method.Body.Descendants()) {
+                if (projection && op is IParameterReferenceOperation parameter && SourceCompiler.IsObject(parameter.Type)) {
+                    if (parameter.Parent is not IFieldReferenceOperation member || member.Instance != parameter) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (projection && op is IAssignmentOperation or IIncrementOrDecrementOperation or IInvocationOperation) {
+                    return false;
+                }
                 if (op is IInstanceReferenceOperation instance) {
                     if (instance.Parent is not IFieldReferenceOperation field || field.Instance != instance) {
                         return false;
                     }
-                } else if (op is IReturnOperation && (method.Symbol.MethodKind == MethodKind.Constructor || op.Parent != method.Body) ||
+                } else if (op is IReturnOperation && (method.Symbol.ReturnsVoid || op != terminal) ||
                     op is IBranchOperation or ILoopOperation or IVariableDeclaratorOperation or ILocalReferenceOperation or IAddressOfOperation ||
                     op is IInvocationOperation { TargetMethod.RefKind: not RefKind.None } || op.Type is IPointerTypeSymbol || SourceCompiler.IsObject(op.Type)) {
                     return false;
@@ -966,8 +978,7 @@ namespace Catalyst.CCSC.Frontend {
                     if (folded.Contains(use) || !SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
                         continue;
                     }
-                    if (use.Parent is IInvocationOperation call && call.Instance == use && scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
-                        IncludeMethod(call, body, fields);
+                    if (IncludeCall(use, fields)) {
                         continue;
                     }
                     if (use.Parent is not IFieldReferenceOperation field || field.Instance != use || !SourceCompiler.IsObjectScalar(field.Field.Type)) {
@@ -990,8 +1001,8 @@ namespace Catalyst.CCSC.Frontend {
                         fields.Add(field.Field);
                     } else if (op.Parent is IConditionalOperation choice && choices.TryGetValue(choice, out ILocalSymbol? selected) && choice.Condition != op) {
                         fields.UnionWith(plan.ScalarChoices[selected]);
-                    } else if (op.Parent is IInvocationOperation call && call.Instance == op && scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
-                        IncludeMethod(call, body, fields);
+                    } else if (IncludeCall(local, fields)) {
+                        continue;
                     } else if (op.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation alias } && alias.Symbol.RefKind == RefKind.None &&
                              !rebound.Contains(alias.Symbol)) {
                         plan.ScalarAliases[alias.Symbol] = root.Symbol;
@@ -1000,11 +1011,20 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
-            void IncludeMethod(IInvocationOperation call, IBlockOperation body, HashSet<IFieldSymbol> fields) {
+            bool IncludeCall(ILocalReferenceOperation use, HashSet<IFieldSymbol> fields) {
+                IInvocationOperation? call = use.Parent switch {
+                    IInvocationOperation instance when instance.Instance == use => instance,
+                    IArgumentOperation { Parent: IInvocationOperation { TargetMethod.IsStatic: true } helper } => helper,
+                    _ => null
+                };
+                if (call == null || !scalarBodies.TryGetValue(call.TargetMethod, out IBlockOperation? body)) {
+                    return false;
+                }
                 foreach (IFieldReferenceOperation access in body.Descendants().OfType<IFieldReferenceOperation>()) {
                     fields.Add(access.Field);
                 }
                 plan.ScalarCalls[call] = body;
+                return true;
             }
 
             foreach ((ILocalSymbol root, IObjectCreationOperation site) in candidates) {

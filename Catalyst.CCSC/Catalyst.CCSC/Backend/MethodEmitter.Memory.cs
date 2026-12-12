@@ -446,7 +446,7 @@ namespace Catalyst.CCSC.Backend {
             if (field.Instance == null || !SourceCompiler.IsObject(field.Instance.Type)) {
                 throw CompilationError.At(field.Syntax, "Expected an instance field of a source class.");
             }
-            if (field.Instance is IInstanceReferenceOperation && _scalarReceiver != null) {
+            if (field.Instance is IInstanceReferenceOperation or IParameterReferenceOperation && _scalarReceiver != null) {
                 return _scalarReceiver[field.Field];
             }
             if (field.Instance is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {
@@ -515,8 +515,11 @@ namespace Catalyst.CCSC.Backend {
             // Finish argument evaluation before binding formals. Nested calls may
             // use the same method and mutate these same fields.
             LLVMValueRef[] values = new LLVMValueRef[arguments.Length];
-            EvaluateArguments(arguments, values);
+            EvaluateArguments(arguments, values, scalarProjection: method.IsStatic);
             foreach (IParameterSymbol parameter in method.Parameters) {
+                if (SourceCompiler.IsObject(parameter.Type)) {
+                    continue;
+                }
                 LLVMValueRef value = values[parameter.Ordinal];
                 LLVMValueRef address = Temporary(value.TypeOf);
                 Store(value, address);
@@ -531,10 +534,12 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMValueRef result = default;
             _scalarReceiver = fields;
-            if (body.Operations is [IReturnOperation { ReturnedValue: { } expression }]) {
-                result = Expression(expression);
-            } else {
-                Statement(body);
+            foreach (IOperation operation in body.Operations) {
+                if (operation is IReturnOperation { ReturnedValue: { } expression }) {
+                    result = Expression(expression);
+                } else {
+                    Statement(operation);
+                }
             }
             _scalarReceiver = null;
             foreach (IParameterSymbol parameter in method.Parameters) {
@@ -629,9 +634,11 @@ namespace Catalyst.CCSC.Backend {
         
         private LLVMValueRef Call(IInvocationOperation invocation) {
             IMethodSymbol callee = invocation.TargetMethod;
-            if (invocation.Instance is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields) &&
-                _plan.ScalarCalls.TryGetValue(invocation, out IBlockOperation? body)) {
-                return EmitScalarMember(callee, invocation.Arguments, body, fields);
+            if (_plan.ScalarCalls.TryGetValue(invocation, out IBlockOperation? body)) {
+                IOperation? operand = callee.IsStatic ? invocation.Arguments.Single(a => SourceCompiler.IsObject(a.Parameter!.Type)).Value : invocation.Instance;
+                if (operand is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {
+                    return EmitScalarMember(callee, invocation.Arguments, body, fields);
+                }
             }
             LLVMValueRef receiver = invocation.Instance == null ? default : Expression(invocation.Instance);
             return Invoke(callee, invocation.Arguments, receiver, NeedsResultStorage(callee) ? Destination(invocation) : default, invocation.Syntax);
@@ -655,9 +662,14 @@ namespace Catalyst.CCSC.Backend {
             return fresh && !plans[callee].Mixed ? args[^1] : call;
         }
 
-        private void EvaluateArguments(System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, LLVMValueRef[] args) {
+        private void EvaluateArguments(System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, LLVMValueRef[] args, bool scalarProjection = false) {
             foreach (IArgumentOperation argument in arguments) {
                 IParameterSymbol parameter = argument.Parameter!;
+                if (scalarProjection && SourceCompiler.IsObject(parameter.Type)) {
+                    // The sole object operand is a stable local. Its fields are
+                    // read by the body only after all other arguments execute.
+                    continue;
+                }
                 IOperation operand = argument.Value;
                 LLVMValueRef value;
                 if (parameter.RefKind == RefKind.None) {
