@@ -19,6 +19,7 @@ namespace Catalyst.CCSC.Backend {
         
         private LLVMValueRef function;
         private bool returnsReference;
+        private ObjectPlan _plan = null!;
         private LLVMTypeRef Pointer => context.CreatePointerType(0);
         private readonly Dictionary<ISymbol, LLVMValueRef> slots = new(SymbolEqualityComparer.Default);
         
@@ -49,6 +50,7 @@ namespace Catalyst.CCSC.Backend {
         
         internal void EmitBody(IMethodSymbol symbol, IBlockOperation body, ObjectPlan plan) {
             function = functions[symbol];
+            _plan = plan;
             returnsReference = symbol.RefKind != RefKind.None;
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
@@ -94,17 +96,10 @@ namespace Catalyst.CCSC.Backend {
                             // Still diagnose unsupported operations in unreachable source.
                             builder.PositionAtEnd(context.AppendBasicBlock(function, "unreachable"));
                         }
-                        if (i + 1 < block.Operations.Length && TryTransfer(child, block.Operations[i + 1])) {
-                            i++;
-                            continue;
-                        }
                         Statement(child);
                     }
-                    // The return edge retires the whole frame, including its count metadata.
-                    if (block.Parent is not IMethodBodyBaseOperation && builder.InsertBlock.Terminator.Handle == 0) {
-                        foreach (ILocalSymbol local in block.Locals) {
-                            EndBinding(local);
-                        }
+                    if (builder.InsertBlock.Terminator.Handle == 0) {
+                        EndBindings(block);
                     }
                     break;
                 case IVariableDeclarationGroupOperation group:
@@ -128,6 +123,9 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IExpressionStatementOperation expression:
+                    if (expression.Operation is ISimpleAssignmentOperation assignment && TryTransfer(assignment)) {
+                        break;
+                    }
                     if (expression.Operation is ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } copy && _snapshots.Contains(target.Local)) {
                         StoreSnapshot(target.Local, copy.Value);
                     } else if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared || _scalarConstructors.ContainsKey(creation))) {
@@ -163,16 +161,7 @@ namespace Catalyst.CCSC.Backend {
                     EmitLoop(loop, loop.Condition);
                     break;
                 case IBranchOperation branch when branch.BranchKind is BranchKind.Break or BranchKind.Continue:
-                    for (IOperation? scope = branch.Parent; scope != null; scope = scope.Parent) {
-                        if (scope is ILoopOperation enclosing && (SymbolEqualityComparer.Default.Equals(branch.Target, enclosing.ContinueLabel) || SymbolEqualityComparer.Default.Equals(branch.Target, enclosing.ExitLabel))) {
-                            break;
-                        }
-                        if (scope is IBlockOperation exited) {
-                            foreach (ILocalSymbol l in exited.Locals) {
-                                EndBinding(l);
-                            }
-                        }
-                    }
+                    EndBindings(branch);
                     builder.BuildBr(loopTargets[branch.Target]);
                     break;
                 case IEmptyOperation:

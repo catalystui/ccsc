@@ -135,20 +135,23 @@ namespace Catalyst.CCSC.Backend {
             return Element(region.Layout, region.Data, index);
         }
 
-        private void EndBinding(ILocalSymbol local) {
-            if (_owningBindings.ContainsKey(local) && slots.TryGetValue(local, out LLVMValueRef address)) {
-                StoreBinding(local, LLVMValueRef.CreateConstNull(Pointer), address);
+        private void EndBindings(IOperation edge) {
+            if (_plan.EndBindings.TryGetValue(edge, out List<ILocalSymbol>? locals)) {
+                foreach (ILocalSymbol local in locals) {
+                    StoreBinding(local, LLVMValueRef.CreateConstNull(Pointer), slots[local]);
+                }
             }
         }
 
-        // Two adjacent, side-effect-free owner writes can move a counted reference.
-        // The source unit survives the move, even if the two values originally alias.
-        private bool TryTransfer(IOperation first, IOperation second) {
-            if (first is not IExpressionStatementOperation { Operation: ISimpleAssignmentOperation { IsRef: false, Target: ILocalReferenceOperation to, Value: ILocalReferenceOperation from } } ||
-                second is not IExpressionStatementOperation { Operation: ISimpleAssignmentOperation { Target: ILocalReferenceOperation clear, Value.ConstantValue: { HasValue: true, Value: null } } } ||
-                !SymbolEqualityComparer.Default.Equals(from.Local, clear.Local) || SymbolEqualityComparer.Default.Equals(to.Local, from.Local) ||
+        // The source unit survives the move, including when both values alias.
+        private bool TryTransfer(ISimpleAssignmentOperation assignment) {
+            if (!_plan.LastUseCopies.Contains(assignment.Syntax) ||
+                assignment is not { IsRef: false, Target: ILocalReferenceOperation to, Value: ILocalReferenceOperation from } ||
+                SymbolEqualityComparer.Default.Equals(to.Local, from.Local) ||
                 !_owningBindings.TryGetValue(from.Local, out List<RegionStorage>? sources) || !_owningBindings.TryGetValue(to.Local, out List<RegionStorage>? targets) ||
-                !sources.SequenceEqual(targets)) return false;
+                !sources.SequenceEqual(targets) || !targets.Any(r => r.Plan.Counted)) {
+                return false;
+            }
             LLVMValueRef old = Load(Pointer, slots[to.Local]);
             foreach (RegionStorage region in targets) {
                 if (region.Counts.Handle != 0) {

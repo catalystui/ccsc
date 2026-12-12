@@ -49,6 +49,8 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<(IOperation, IFieldSymbol)> Members = [];
         }
         internal readonly Dictionary<IOperation, Region> Regions = [];
+        internal readonly HashSet<SyntaxNode> LastUseCopies = [];
+        internal readonly Dictionary<IOperation, List<ILocalSymbol>> EndBindings = [];
         internal readonly HashSet<ILocalSymbol> Snapshots = new(SymbolEqualityComparer.Default);
         internal readonly Dictionary<ILocalSymbol, ILocalSymbol> ScalarAliases = new(SymbolEqualityComparer.Default);
         internal bool ReturnsBorrow;
@@ -511,6 +513,71 @@ namespace Catalyst.CCSC.Frontend {
                 return plan;
             }
             List<IOperation> operations = flow.Operations;
+            PlanResults(method, flow, plan, summaries);
+            FindScalars(flow, plan, scalarConstructors);
+            ControlFlowGraph? cfg = !operations.Any(op => SourceCompiler.IsObject(op.Type)) ? null : method.Body.Parent switch {
+                IMethodBodyOperation body => ControlFlowGraph.Create(body),
+                IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
+                _ => null
+            };
+            Dictionary<CaptureId, List<IOperation>> captures = cfg == null ? [] : CaptureDefinitions(cfg);
+            List<(IOperation Site, ILoopOperation Loop)> repeated = ValidateAndCollectSites(flow, plan, summaries, cfg, captures);
+            // CFG captures and the original operations share source syntax. Missing mappings
+            // are conservative. Writes outside the site's strongly connected component
+            // cannot feed an object back to another evaluation of that site.
+            Dictionary<SyntaxNode, HashSet<int>> blocks = [];
+            Dictionary<int, HashSet<int>> reach = [];
+            if (cfg != null) {
+                foreach (BasicBlock block in cfg.Blocks) {
+                    foreach (IOperation top in block.Operations.Concat(block.BranchValue == null ? [] : new[] { block.BranchValue })) {
+                        foreach (IOperation mapped in top.DescendantsAndSelf()) {
+                            if (!blocks.TryGetValue(mapped.Syntax, out HashSet<int>? set)) {
+                                blocks.Add(mapped.Syntax, set = []);
+                            }
+                            set.Add(block.Ordinal);
+                        }
+                    }
+                }
+            }
+            HashSet<int> Reach(int from) {
+                if (reach.TryGetValue(from, out HashSet<int>? cached)) {
+                    return cached;
+                }
+                HashSet<int> visited = [from];
+                Stack<int> work = new();
+                work.Push(from);
+                while (work.TryPop(out int i)) {
+                    BasicBlock block = cfg!.Blocks[i];
+                    if (block.ConditionalSuccessor?.Destination is { } yes && visited.Add(yes.Ordinal)) {
+                        work.Push(yes.Ordinal);
+                    }
+                    if (block.FallThroughSuccessor?.Destination is { } next && visited.Add(next.Ordinal)) {
+                        work.Push(next.Ordinal);
+                    }
+                }
+                reach.Add(from, visited);
+                return visited;
+            }
+            bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
+                !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => Reach(i).Contains(j) && Reach(j).Contains(i)));
+
+            HashSet<ISymbol>? carried = cfg == null || repeated.Count == 0 ? null : LoopCarriedBindings(cfg, captures, plan.LastUseCopies);
+            if (repeated.Count != 0) {
+                PlanRegions(flow, plan, summaries, repeated, carried, CanCarry);
+            }
+            ValidateCaptures(flow, plan);
+            SplitReadOnlyOwners(flow, plan);
+            PlanBindingEnds(method.Body, flow, plan);
+            bool Exclusive(IOperation first, IOperation second) =>
+                blocks.TryGetValue(first.Syntax, out HashSet<int>? a) && blocks.TryGetValue(second.Syntax, out HashSet<int>? b) &&
+                !a.Any(i => b.Any(j => Reach(i).Contains(j) || Reach(j).Contains(i)));
+
+            ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive);
+            return plan;
+        }
+
+        private static void PlanResults(SourceMethod method, Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries) {
+            List<IOperation> operations = flow.Operations;
             Origins result = flow.Result;
             plan.ReturnsBorrow = SourceCompiler.IsObject(method.Symbol.ReturnType) && result.Sites.Count == 0;
             plan.Mixed = result.Sites.Count != 0 && (result.Arguments.Count != 0 || result.Static || result.Null);
@@ -529,8 +596,12 @@ namespace Catalyst.CCSC.Frontend {
             }
             plan.UsesRootSlot = plan.CallerSites.Count > plan.ResultMembers.Count;
             if (result.Unknown) {
-                throw CompilationError.At(method.Body.Syntax, "Cannot establish the lifetime of this interior object result.", "CCSC1002");
+                throw CompilationError.At(method.Body!.Syntax, "Cannot establish the lifetime of this interior object result.", "CCSC1002");
             }
+        }
+
+        private static void FindScalars(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, IBlockOperation> scalarConstructors) {
+            List<IOperation> operations = flow.Operations;
             foreach (IObjectCreationOperation construction in operations.OfType<IObjectCreationOperation>()) {
                 if (construction.Constructor != null && scalarConstructors.TryGetValue(construction.Constructor, out IBlockOperation? body)) {
                     plan.ScalarConstructors.Add(construction, body);
@@ -572,12 +643,10 @@ namespace Catalyst.CCSC.Frontend {
                     plan.ScalarAliases.Remove(alias);
                 }
             }
-            ControlFlowGraph? cfg = !operations.Any(op => SourceCompiler.IsObject(op.Type)) ? null : method.Body.Parent switch {
-                IMethodBodyOperation body => ControlFlowGraph.Create(body),
-                IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
-                _ => null
-            };
-            Dictionary<CaptureId, List<IOperation>> captures = cfg == null ? [] : CaptureDefinitions(cfg);
+        }
+
+        private static List<(IOperation Site, ILoopOperation Loop)> ValidateAndCollectSites(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, ControlFlowGraph? cfg, Dictionary<CaptureId, List<IOperation>> captures) {
+            List<IOperation> operations = flow.Operations;
             HashSet<SyntaxNode>? proven = null;
             List<(IOperation Site, ILoopOperation Loop)> repeated = [];
             foreach (IOperation operation in operations) {
@@ -642,53 +711,81 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
-            // CFG captures and the original operations share source syntax. Missing mappings
-            // are conservative. Writes outside the site's strongly connected component
-            // cannot feed an object back to another evaluation of that site.
-            Dictionary<SyntaxNode, HashSet<int>> blocks = [];
-            Dictionary<int, HashSet<int>> reach = [];
-            if (cfg != null) {
-                foreach (BasicBlock block in cfg.Blocks) {
-                    foreach (IOperation top in block.Operations.Concat(block.BranchValue == null ? [] : new[] { block.BranchValue })) {
-                        foreach (IOperation mapped in top.DescendantsAndSelf()) {
-                            if (!blocks.TryGetValue(mapped.Syntax, out HashSet<int>? set)) {
-                                blocks.Add(mapped.Syntax, set = []);
-                            }
-                            set.Add(block.Ordinal);
+            return repeated;
+        }
+
+        // A normal scope exit and a jump leaving the same scopes retire the same
+        // ownership units. A return retires the whole frame, including its metadata.
+        private static void PlanBindingEnds(IBlockOperation body, Flow flow, ObjectPlan plan) {
+            HashSet<ISymbol> counted = new(plan.Regions.Values.Where(r => r.Counted).SelectMany(r => r.Owners), SymbolEqualityComparer.Default);
+            if (counted.Count == 0) {
+                return;
+            }
+            foreach (IOperation operation in flow.Operations) {
+                if (operation is IBlockOperation block) {
+                    End(operation, block);
+                } else if (operation is IBranchOperation branch) {
+                    for (IOperation? scope = branch.Parent; scope != null && scope != body; scope = scope.Parent) {
+                        if (scope is ILoopOperation loop && (SymbolEqualityComparer.Default.Equals(branch.Target, loop.ContinueLabel) ||
+                            SymbolEqualityComparer.Default.Equals(branch.Target, loop.ExitLabel))) {
+                            break;
+                        }
+                        if (scope is IBlockOperation exited) {
+                            End(operation, exited);
                         }
                     }
                 }
             }
-            HashSet<int> Reach(int from) {
-                if (reach.TryGetValue(from, out HashSet<int>? cached)) {
-                    return cached;
-                }
-                HashSet<int> visited = [from];
-                Stack<int> work = new();
-                work.Push(from);
-                while (work.TryPop(out int i)) {
-                    BasicBlock block = cfg!.Blocks[i];
-                    if (block.ConditionalSuccessor?.Destination is { } yes && visited.Add(yes.Ordinal)) {
-                        work.Push(yes.Ordinal);
-                    }
-                    if (block.FallThroughSuccessor?.Destination is { } next && visited.Add(next.Ordinal)) {
-                        work.Push(next.Ordinal);
-                    }
-                }
-                reach.Add(from, visited);
-                return visited;
-            }
-            bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
-                !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => Reach(i).Contains(j) && Reach(j).Contains(i)));
 
-            HashSet<ISymbol>? carried = cfg == null || repeated.Count == 0 ? null : LoopCarriedBindings(cfg, captures);
+            void End(IOperation edge, IBlockOperation scope) {
+                foreach (ILocalSymbol local in scope.Locals) {
+                    if (!counted.Contains(local)) {
+                        continue;
+                    }
+                    if (!plan.EndBindings.TryGetValue(edge, out List<ILocalSymbol>? locals)) {
+                        plan.EndBindings.Add(edge, locals = []);
+                    }
+                    locals.Add(local);
+                }
+            }
+        }
+
+        private static void ValidateCaptures(Flow flow, ObjectPlan plan) {
+            foreach (Capture edge in flow.Captures) {
+                Origins receiver = flow.Value(edge.Receiver);
+                Origins source = flow.Value(edge.Source);
+                if (flow.Publish(edge.Receiver, edge.Field, edge.Source)) {
+                    continue;
+                }
+                if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
+                    receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
+                    source.Unknown || source.Reads.Count != 0 || source.Sites.Any(s => EnclosingLoop(s) != null &&
+                        (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && (policy.GroupLoop == null || !receiver.Sites.IsSubsetOf(policy.Sites)))) ||
+                    plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && (r.GroupLoop == null || !receiver.Sites.IsSubsetOf(r.Sites)))) {
+                    throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
+                }
+            }
+        }
+
+        private static void SplitReadOnlyOwners(Flow flow, ObjectPlan plan) {
+            foreach ((IOperation site, Region region) in plan.Regions.ToArray()) {
+                if (region.GroupLoop == null && !region.Sequential && region.Members.Count == 0 && site is IObjectCreationOperation creation &&
+                    (creation.Constructor!.IsImplicitlyDeclared || plan.ScalarConstructors.ContainsKey(creation)) &&
+                    TrySplitOwners(creation, region, flow, plan)) {
+                    plan.Regions.Remove(site);
+                }
+            }
+        }
+
+        private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, HashSet<ISymbol>? carried, Func<IOperation, IOperation, bool> canCarry) {
+            List<IOperation> operations = flow.Operations;
             HashSet<IOperation> crossGeneration = [];
             foreach ((IOperation site, ILoopOperation loop) in repeated) {
                 Region region = new();
                 HashSet<(IOperation, IFieldSymbol)> members = region.Members;
                 bool repeatedMember = false;
                 foreach (ISimpleAssignmentOperation assignment in operations.OfType<ISimpleAssignmentOperation>()) {
-                    if (!CanCarry(site, assignment) || !SourceCompiler.IsObject(assignment.Target.Type) || !flow.Value(assignment.Value).Sites.Contains(site)) {
+                    if (!canCarry(site, assignment) || !SourceCompiler.IsObject(assignment.Target.Type) || !flow.Value(assignment.Value).Sites.Contains(site)) {
                         continue;
                     }
                     if (BindingSymbol(assignment.Target) is { } target) {
@@ -715,7 +812,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (Capture edge in flow.Captures) {
-                    if (!flow.Value(edge.Source).Sites.Contains(site) || !CanCarry(site, edge.Call)) {
+                    if (!flow.Value(edge.Source).Sites.Contains(site) || !canCarry(site, edge.Call)) {
                         continue;
                     }
                     foreach (IOperation holder in flow.Value(edge.Receiver).Sites) {
@@ -731,7 +828,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (IVariableDeclaratorOperation local in operations.OfType<IVariableDeclaratorOperation>()) {
-                    if ((carried == null || carried.Contains(local.Symbol)) && !loop.Body.Syntax.Span.Contains(local.Syntax.Span) && local.GetVariableInitializer() is { } init && CanCarry(site, init.Value) && flow.Value(init.Value).Sites.Contains(site)) {
+                    if ((carried == null || carried.Contains(local.Symbol)) && !loop.Body.Syntax.Span.Contains(local.Syntax.Span) && local.GetVariableInitializer() is { } init && canCarry(site, init.Value) && flow.Value(init.Value).Sites.Contains(site)) {
                         region.Owners.Add(local.Symbol);
                     }
                 }
@@ -800,33 +897,6 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
-            foreach (Capture edge in flow.Captures) {
-                Origins receiver = flow.Value(edge.Receiver);
-                Origins source = flow.Value(edge.Source);
-                if (flow.Publish(edge.Receiver, edge.Field, edge.Source)) {
-                    continue;
-                }
-                if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
-                    receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
-                    source.Unknown || source.Reads.Count != 0 || source.Sites.Any(s => EnclosingLoop(s) != null &&
-                        (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && (policy.GroupLoop == null || !receiver.Sites.IsSubsetOf(policy.Sites)))) ||
-                    plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && (r.GroupLoop == null || !receiver.Sites.IsSubsetOf(r.Sites)))) {
-                    throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
-                }
-            }
-            foreach ((IOperation site, Region region) in plan.Regions.ToArray()) {
-                if (region.GroupLoop == null && !region.Sequential && region.Members.Count == 0 && site is IObjectCreationOperation creation &&
-                    (creation.Constructor!.IsImplicitlyDeclared || plan.ScalarConstructors.ContainsKey(creation)) &&
-                    TrySplitOwners(creation, region, flow, plan)) {
-                    plan.Regions.Remove(site);
-                }
-            }
-            bool Exclusive(IOperation first, IOperation second) =>
-                blocks.TryGetValue(first.Syntax, out HashSet<int>? a) && blocks.TryGetValue(second.Syntax, out HashSet<int>? b) &&
-                !a.Any(i => b.Any(j => Reach(i).Contains(j) || Reach(j).Contains(i)));
-
-            ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive);
-            return plan;
 
             // On every backedge the surviving roots must be fresh or null. A field
             // that may point backwards must be reset on every fresh receiver after
@@ -1012,7 +1082,7 @@ namespace Catalyst.CCSC.Frontend {
 
         // Compute live references independently of their storage. A definition kills
         // the previous binding only after the entire right hand side has executed.
-        private static HashSet<ISymbol> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<CaptureId, List<IOperation>> definitions) {
+        private static HashSet<ISymbol> LoopCarriedBindings(ControlFlowGraph cfg, Dictionary<CaptureId, List<IOperation>> definitions, HashSet<SyntaxNode> lastUseCopies) {
             HashSet<CaptureId> addresses = [];
             HashSet<CaptureId> values = [];
             foreach (BasicBlock block in cfg.Blocks) {
@@ -1027,10 +1097,12 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
             addresses.ExceptWith(values);
+            List<(ISymbol Binding, ISimpleAssignmentOperation? Write)>[] events = new List<(ISymbol, ISimpleAssignmentOperation?)>[cfg.Blocks.Length];
             HashSet<ISymbol>[] reads = Sets(), writes = Sets(), live = Sets();
             HashSet<ISymbol>[] Sets() => cfg.Blocks.Select(_ => new HashSet<ISymbol>(SymbolEqualityComparer.Default)).ToArray();
             foreach (BasicBlock block in cfg.Blocks) {
                 int id = block.Ordinal;
+                events[id] = [];
                 foreach (IOperation op in block.Operations) {
                     Visit(op);
                 }
@@ -1046,10 +1118,14 @@ namespace Catalyst.CCSC.Frontend {
                         BindingSymbol(AssignmentTarget(write.Target, definitions)) is { } target) {
                         Visit(write.Value);
                         writes[id].Add(target);
+                        events[id].Add((target, write));
                         return;
                     }
-                    if (SourceCompiler.IsObject(op.Type) && BindingSymbol(op) is { } symbol && !writes[id].Contains(symbol)) {
-                        reads[id].Add(symbol);
+                    if (SourceCompiler.IsObject(op.Type) && BindingSymbol(op) is { } symbol) {
+                        events[id].Add((symbol, null));
+                        if (!writes[id].Contains(symbol)) {
+                            reads[id].Add(symbol);
+                        }
                     }
                     foreach (IOperation child in op.ChildOperations) {
                         Visit(child);
@@ -1083,6 +1159,23 @@ namespace Catalyst.CCSC.Frontend {
             foreach (BasicBlock block in cfg.Blocks) {
                 if (block.Predecessors.Any(edge => edge.Source.Ordinal >= block.Ordinal)) {
                     carried.UnionWith(live[block.Ordinal]);
+                }
+                HashSet<ISymbol> after = new(SymbolEqualityComparer.Default);
+                if (block.ConditionalSuccessor?.Destination is { } yes) {
+                    after.UnionWith(live[yes.Ordinal]);
+                }
+                if (block.FallThroughSuccessor?.Destination is { } next) {
+                    after.UnionWith(live[next.Ordinal]);
+                }
+                foreach ((ISymbol binding, ISimpleAssignmentOperation? write) in events[block.Ordinal].AsEnumerable().Reverse()) {
+                    if (write == null) {
+                        after.Add(binding);
+                    } else {
+                        if (write.Value is ILocalReferenceOperation from && !after.Contains(from.Local)) {
+                            lastUseCopies.Add(write.Syntax);
+                        }
+                        after.Remove(binding);
+                    }
                 }
             }
             return carried;

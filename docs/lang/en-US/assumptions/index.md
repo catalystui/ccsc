@@ -44,6 +44,12 @@ Unsafe contexts are implicit in CCSC source. Raw pointers do not carry automatic
 
 Generated programs run without a managed runtime or garbage collector. CCSC emits thread-confined reference counts for bounded regions when shared ownership requires them. CCSC can prove storage and lifetimes for a [subset of source classes](../language-reference/index.md#compiler-directed-object-storage). Its object layout and borrowing convention are private to compiled C# methods. Runtime reflection, runtime type identification, and implicit boxing remain outside the execution model.
 
+Object analysis keeps reference provenance and field relationships on Roslyn operations. Call summaries reach a fixed point before result destinations are sized. Backward control-flow analysis identifies the bindings that survive a loop and the copies that can transfer ownership. A separate plan records which bindings end at scope exits and jumps. Returning retires the invocation's private storage. Caller destinations and immutable globals outlive that frame.
+
+Ending a binding removes one owner. A borrowed alias has no count to decrement. The last outside owner of a closed group makes its storage reusable, including any cycles within it. There is no user cleanup or finalizer contract. A future storage provider would still need a capacity, failure and release contract. The current address-based counter lookup is specific to bounded arrays.
+
+Concurrent calls can use separate frames and read immutable static objects. No supported native signature publishes a source-class reference to another thread. Mutable sharing would require a publication and reclamation contract, including how to acquire a live reference before updating a count.
+
 Native platform support routines may still be necessary. For example, Windows stack probing protects stack growth and must not be removed merely to eliminate a linker dependency. Explicitly selected native libraries and operating system APIs remain available.
 
 ## Portability and Interoperability

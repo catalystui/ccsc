@@ -191,6 +191,55 @@ public static class Graphs {
         return first + Bump(Make(3));
     }
 
+    [CCSC.NativeExport("churn")]
+    public static int Churn(int n, uint seed) {
+        Node? a = null, b = null, c = null;
+        for (int i = 1; i <= n; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            Node item = new Node { Value = i };
+            if ((seed & 128) != 0) {
+                a = item;
+            }
+            if ((seed & 256) != 0) {
+                c = b;
+                b = item;
+            }
+            if ((seed & 512) != 0) {
+                b = a;
+            }
+            if ((seed & 1024) != 0) {
+                a = null;
+            }
+            if ((seed & 2048) != 0) {
+                continue;
+            }
+            if ((seed & 4096) != 0) {
+                c = a;
+            }
+        }
+        return (a == b ? 1 : 0) + (b == c ? 2 : 0) + (a == null ? 0 : a.Value * 3) +
+            (b == null ? 0 : b.Value * 5) + (c == null ? 0 : c.Value * 7);
+    }
+
+    [CCSC.NativeExport("nested_graphs")]
+    public static int NestedGraphs(int n) {
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            Node? head = null;
+            for (int j = 0; j < 7; j++) {
+                head = new Node { Next = head, Value = j };
+                if (j == i % 7) {
+                    break;
+                }
+            }
+            while (head != null) {
+                sum += head.Value;
+                head = head.Next;
+            }
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("bounded")]
     public static int Bounded(int n) {
         Node? head = null;
