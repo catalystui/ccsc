@@ -165,6 +165,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Immutable static graphs can share earlier roots within one class declaration, including aliases and constructor arguments.
 - The portable size check combines materialized frame slots with distinct region arrays and their ownership metadata. Counter widths are shared between planning and emission.
 - Reaching definitions narrow the origins of reassigned object locals and parameters before escape and capture analysis. Unmapped assignments retain the conservative binding summary.
+- Last-use transfers can move ownership into a binding that covers additional regions. Only those additional regions need ordinary assignment accounting.
 
 ### Pre-heap scope and limits
 

@@ -196,16 +196,24 @@ namespace Catalyst.CCSC.Backend {
                 assignment is not { IsRef: false, Target: ILocalReferenceOperation to, Value: ILocalReferenceOperation from } ||
                 SymbolEqualityComparer.Default.Equals(to.Local, from.Local) ||
                 !_owningBindings.TryGetValue(from.Local, out List<RegionStorage>? sources) || !_owningBindings.TryGetValue(to.Local, out List<RegionStorage>? targets) ||
-                !sources.SequenceEqual(targets) || !targets.Any(r => r.Plan.Counted)) {
+                !sources.Any(r => r.Plan.Counted) || !sources.All(targets.Contains)) {
                 return false;
             }
             LLVMValueRef old = Load(Pointer, slots[to.Local]);
+            LLVMValueRef value = Load(Pointer, slots[from.Local]);
             foreach (RegionStorage region in targets) {
-                if (region.Counts.Handle != 0) {
+                if (!region.Plan.Counted) {
+                    continue;
+                }
+                if (sources.Contains(region)) {
                     Adjust(region, OwnerIndex(region, old), false);
+                } else {
+                    // A borrowed source can become an owner in a region that
+                    // only the destination carries across a backedge.
+                    UpdateOwner(region, old, value, default);
                 }
             }
-            Store(Load(Pointer, slots[from.Local]), slots[to.Local]);
+            Store(value, slots[to.Local]);
             Store(LLVMValueRef.CreateConstNull(Pointer), slots[from.Local]);
             return true;
         }
@@ -220,28 +228,32 @@ namespace Catalyst.CCSC.Backend {
                     if (region.Counts.Handle == 0) {
                         continue;
                     }
-                    LLVMValueRef previous = OwnerIndex(region, old);
-                    LLVMValueRef next = OwnerIndex(region, value);
-                    // Different nodes in one generation share a single owner unit.
-                    LLVMValueRef skip = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, previous, next);
-                    if (binding is IFieldSymbol) {
-                        LLVMValueRef inside = builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, OwnerIndex(region, target), Index(context.Int64Type, region.Plan.Capacity));
-                        skip = builder.BuildOr(skip, inside);
-                    }
-                    LLVMBasicBlockRef update = Block("owners.update"), finished = Block("owners.updated");
-                    builder.BuildCondBr(skip, finished, update);
-                    builder.PositionAtEnd(update);
-                    if (!value.IsNull) {
-                        Adjust(region, next, true);
-                    }
-                    Adjust(region, previous, false);
-                    builder.BuildBr(finished);
-                    builder.PositionAtEnd(finished);
+                    UpdateOwner(region, old, value, binding is IFieldSymbol ? target : default);
                 }
                 builder.BuildBr(done);
                 builder.PositionAtEnd(done);
             }
             Store(value, target);
+        }
+
+        private void UpdateOwner(RegionStorage region, LLVMValueRef old, LLVMValueRef value, LLVMValueRef fieldAddress) {
+            LLVMValueRef previous = OwnerIndex(region, old);
+            LLVMValueRef next = OwnerIndex(region, value);
+            // Different nodes in one generation share a single owner unit.
+            LLVMValueRef skip = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, previous, next);
+            if (fieldAddress.Handle != 0) {
+                LLVMValueRef inside = builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, OwnerIndex(region, fieldAddress), Index(context.Int64Type, region.Plan.Capacity));
+                skip = builder.BuildOr(skip, inside);
+            }
+            LLVMBasicBlockRef update = Block("owners.update"), finished = Block("owners.updated");
+            builder.BuildCondBr(skip, finished, update);
+            builder.PositionAtEnd(update);
+            if (!value.IsNull) {
+                Adjust(region, next, true);
+            }
+            Adjust(region, previous, false);
+            builder.BuildBr(finished);
+            builder.PositionAtEnd(finished);
         }
 
         private LLVMValueRef OwnerIndex(RegionStorage region, LLVMValueRef value) {
