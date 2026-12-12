@@ -14,7 +14,41 @@ internal sealed class Effect {
     }
 }
 
+internal sealed class Container {
+    public Node Child;
+    public Container(Node child) => Child = child;
+}
+
 public static class Graphs {
+    private static Container Wrap(Node input) => new Container(input);
+    private static Container ForwardWrap(Node input) => Wrap(input);
+    private static Container WithChild(int n) => ForwardWrap(new Node { Value = n });
+    private static Node? ReadNext(Node n) => n.Next;
+
+    private static Node? Selected(int n) {
+        Node result = new Node { Next = new Node { Value = 91 } };
+        Node unrelated = new Node();
+        for (int i = 0; i < n; i++) {
+            unrelated.Next = new Node { Value = i };
+        }
+        return ReadNext(result);
+    }
+
+    [CCSC.NativeExport("wrapped")]
+    public static int Wrapped(int n) {
+        Container a = WithChild(n);
+        Container b = WithChild(n + 1);
+        Node? first = a.Child;
+        Node? second = b.Child;
+        Node? selected = Selected(n);
+        if (first == null || second == null || selected == null || first == second || selected.Value != 91) {
+            return -1;
+        }
+        Container alias = ForwardWrap(first);
+        first.Value++;
+        return alias.Child == first && second.Value == first.Value ? first.Value : -2;
+    }
+
     private static Node Grow() => new Node { Next = new Node() };
 
     private static Node Escape(bool b) {

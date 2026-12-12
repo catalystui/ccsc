@@ -132,7 +132,6 @@ namespace Catalyst.CCSC.Tests {
 
         [TestMethod]
         [DataRow("class C { static C F() { C Inner(C p) => p; return new C(); } static C G() => F(); }", "closure capture", "CCSC1001")]
-        [DataRow("class C { C next; C(C x) { next=x; } static C Make(C x) => new C(x); }", "pooled member write", "CCSC1002")]
         [DataRow("class C { int value; static int Bad() { C a = null; return a!.value; } }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C a = null; for (int i=0;i<4;i++) { i=n; a=new C {next=a}; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { int x; static int Read() { C a = null; return a.x; } }", "non-null", "CCSC1002")]
@@ -181,7 +180,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Graphs.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, """
-                                      extern int graphs(int), graph_loop(int), snapshots(int);
+                                      extern int graphs(int), graph_loop(int), snapshots(int), wrapped(int);
                                       int main(void) {
                                           for (int i = -100; i <= 100; ++i) {
                                               int x = 0, y = 0;
@@ -192,6 +191,7 @@ namespace Catalyst.CCSC.Tests {
                                               }
                                               if (snapshots(i) != (i > 0 ? i : 0) + x + y) return 4;
                                               if (graphs(i) != 54) return 1;
+                                              if (wrapped(i) != i + 1) return 5;
                                               int k = i - 1;
                                               if (graph_loop(i) != (i <= 0 ? 0 : k + k/2*2 + k/3*3)) return 2;
                                           }

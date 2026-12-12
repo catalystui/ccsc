@@ -94,7 +94,7 @@ Materialized objects have distinct addresses while simultaneously live, includin
 
 Scalar construction supports implicit constructors and a subset of user constructors with primitive parameters. A user constructor must use its receiver only for primitive field access. Local declarations, explicit returns, loops and pointer operations prevent this optimization. Other supported constructors use materialized storage.
 
-For example, a factory can return `new Node { Next = new Node() }`. The two nodes have separate addresses in one caller-owned destination. Local aliases, field assignments and writes through stable parameters can also connect fresh nodes, including cycles. Reading a child can keep the whole destination alive. The compiler rejects recursive layouts that would require an unbounded sequence of nested destinations and stores whose borrowed input could outlive its owner.
+For example, a factory can return `new Node { Next = new Node() }`. The two nodes have separate addresses in one caller-owned destination. Local aliases, field assignments and writes through stable parameters can also connect fresh nodes, including cycles. Reading a child can keep the whole destination alive. A returned container may borrow an input. The compiler follows that field back to the actual argument at each call, including through forwarding methods. Reads of the same field on unrelated fresh receivers have separate origins. The compiler rejects recursive layouts that would require an unbounded sequence of nested destinations and stores whose borrowed input could outlive its owner.
 
 For repeated construction, the compiler accounts for earlier objects that can still be reached when execution returns to a site.
 
