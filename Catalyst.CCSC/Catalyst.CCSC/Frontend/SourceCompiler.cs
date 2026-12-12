@@ -515,8 +515,8 @@ namespace Catalyst.CCSC.Frontend {
 
                 bool External(IOperation value) {
                     Origins origins = flow.Value(value);
-                    return !origins.Unknown && !origins.Interior && origins.Sites.Count == 0 && origins.Reads.Count == 0 &&
-                        (origins.Static || origins.Null || origins.Arguments.Count != 0);
+                    return !origins.Unknown && origins.Sites.Count == 0 && (!origins.Interior || origins.Reads.Count != 0) && origins.Reads.All(path => path.Receiver.HasValue) &&
+                        (origins.Static || origins.Null || origins.Arguments.Count != 0 || origins.Reads.Count != 0);
                 }
             }
         }
@@ -591,15 +591,12 @@ namespace Catalyst.CCSC.Frontend {
                 return plan;
             }
             List<IOperation> operations = flow.Operations;
-            PlanResults(method, flow, plan, summaries);
-            FindScalars(flow, plan, scalarBodies);
             ControlFlowGraph? cfg = !operations.Any(op => SourceCompiler.IsObject(op.Type)) ? null : method.Body.Parent switch {
                 IMethodBodyOperation body => ControlFlowGraph.Create(body),
                 IConstructorBodyOperation ctor => ControlFlowGraph.Create(ctor),
                 _ => null
             };
             Dictionary<CaptureId, List<IOperation>> captures = cfg == null ? [] : CaptureDefinitions(cfg);
-            List<(IOperation Site, ILoopOperation Loop)> repeated = ValidateAndCollectSites(flow, plan, summaries, cfg, captures);
             // CFG captures and the original operations share source syntax. Missing mappings
             // are conservative. Writes outside the site's strongly connected component
             // cannot feed an object back to another evaluation of that site.
@@ -636,20 +633,30 @@ namespace Catalyst.CCSC.Frontend {
                 reach.Add(from, visited);
                 return visited;
             }
+            IEnumerable<int> Successors(int id) {
+                BasicBlock block = cfg!.Blocks[id];
+                if (block.ConditionalSuccessor?.Destination is { } yes) {
+                    yield return yes.Ordinal;
+                }
+                if (block.FallThroughSuccessor?.Destination is { } next) {
+                    yield return next.Ordinal;
+                }
+            }
+
+            Dictionary<int, int> components = cfg == null || !operations.Any(op => op is ILoopOperation) ? [] :
+                Components(cfg.Blocks.Select(b => b.Ordinal), Successors);
+
+            bool Repeats(IOperation site) => EnclosingLoop(site) != null &&
+                (!blocks.TryGetValue(site.Syntax, out HashSet<int>? locations) ||
+                    locations.Any(id => Successors(id).Any(next => components[next] == components[id])));
+
+            PlanResults(method, flow, plan, summaries, Repeats);
+            FindScalars(flow, plan, scalarBodies);
+            List<(IOperation Site, ILoopOperation Loop)> repeated = ValidateAndCollectSites(flow, plan, summaries, cfg, captures);
+            repeated.RemoveAll(entry => !Repeats(entry.Site));
             if (repeated.Count != 0) {
-                Dictionary<int, int> components = cfg == null ? [] : Components(cfg.Blocks.Select(b => b.Ordinal), Successors);
                 Dictionary<int, HashSet<ISymbol>>? live = cfg == null ? null : LoopCarriedBindings(cfg, components, captures, plan.LastUseCopies);
                 PlanRegions(flow, plan, summaries, repeated, Carried, CanCarry);
-
-                IEnumerable<int> Successors(int id) {
-                    BasicBlock block = cfg!.Blocks[id];
-                    if (block.ConditionalSuccessor?.Destination is { } yes) {
-                        yield return yes.Ordinal;
-                    }
-                    if (block.FallThroughSuccessor?.Destination is { } next) {
-                        yield return next.Ordinal;
-                    }
-                }
 
                 bool CanCarry(IOperation site, IOperation write) => !blocks.TryGetValue(site.Syntax, out HashSet<int>? a) ||
                     !blocks.TryGetValue(write.Syntax, out HashSet<int>? b) || a.Any(i => b.Any(j => components[i] == components[j]));
@@ -674,7 +681,7 @@ namespace Catalyst.CCSC.Frontend {
                         flow.Value(edge.Receiver).Sites.Any(receiver => region.Members.Contains((receiver, edge.Field))));
                 }
             }
-            ValidateCaptures(flow, plan);
+            ValidateCaptures(flow, plan, Repeats);
             SplitReadOnlyOwners(flow, plan);
             PlanBindingEnds(method.Body, flow, plan);
             bool Exclusive(IOperation first, IOperation second) =>
@@ -688,7 +695,7 @@ namespace Catalyst.CCSC.Frontend {
             return plan;
         }
 
-        private static void PlanResults(SourceMethod method, Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries) {
+        private static void PlanResults(SourceMethod method, Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, Func<IOperation, bool> repeats) {
             List<IOperation> operations = flow.Operations;
             Origins result = flow.Result;
             plan.ReturnsBorrow = SourceCompiler.IsObject(method.Symbol.ReturnType) && result.Sites.Count == 0;
@@ -698,7 +705,7 @@ namespace Catalyst.CCSC.Frontend {
             foreach (IOperation site in operations.Where(flow.Owned.Contains)) {
                 bool root = result.Sites.Contains(site);
                 if (!root || separateRoots || site is IInvocationOperation call && summaries[call.TargetMethod].HasResultMembers) {
-                    if (EnclosingLoop(site) != null) {
+                    if (repeats(site)) {
                         throw CompilationError.At(site.Syntax, "Cannot bound a repeated caller-owned graph member.", "CCSC1002");
                     }
                     plan.ResultMembers.Add(site);
@@ -911,7 +918,7 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
-        private static void ValidateCaptures(Flow flow, ObjectPlan plan) {
+        private static void ValidateCaptures(Flow flow, ObjectPlan plan, Func<IOperation, bool> repeats) {
             foreach (Capture edge in flow.Captures) {
                 Origins receiver = flow.Value(edge.Receiver);
                 Origins source = flow.Source(edge);
@@ -926,7 +933,7 @@ namespace Catalyst.CCSC.Frontend {
 
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
-                    source.Unknown || source.Reads.Any(path => path.Receiver == null) || source.Sites.Any(s => EnclosingLoop(s) != null &&
+                    source.Unknown || source.Reads.Any(path => path.Receiver == null) || source.Sites.Any(s => repeats(s) &&
                         (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && !InternalWrite(policy))) ||
                     plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && !InternalWrite(r))) {
                     throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
