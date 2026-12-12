@@ -140,6 +140,20 @@ namespace Catalyst.CCSC.Backend {
                         }
                     }
                 }
+                // A single SSA mask avoids comparing every owner at every
+                // probe. Wider groups retain the direct comparison fallback.
+                LLVMValueRef mask = default;
+                if (region.Plan.ObserveFields && region.Plan.Capacity <= 64) {
+                    LLVMValueRef none = Index(context.Int64Type, 0), bit = Index(context.Int64Type, 1);
+                    mask = none;
+                    foreach (LLVMValueRef owner in occupied) {
+                        LLVMValueRef inside = builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, owner, Index(context.Int64Type, region.Plan.Capacity));
+                        // Null and external addresses need a valid shift too.
+                        LLVMValueRef shift = builder.BuildSelect(inside, owner, none);
+                        LLVMValueRef mark = builder.BuildShl(builder.BuildSelect(inside, bit, none), shift);
+                        mask = builder.BuildOr(mask, mark);
+                    }
+                }
                 LLVMBasicBlockRef start = builder.InsertBlock, search = Block("region.search"), found = Block("region.available");
                 builder.BuildBr(search);
                 builder.PositionAtEnd(search);
@@ -148,7 +162,10 @@ namespace Catalyst.CCSC.Backend {
                 LLVMBasicBlockRef probe = builder.InsertBlock;
                 LLVMValueRef next = builder.BuildAdd(index, one);
                 LLVMValueRef available;
-                if (region.Plan.ObserveFields) {
+                if (mask.Handle != 0) {
+                    LLVMValueRef bit = builder.BuildShl(Index(context.Int64Type, 1), builder.BuildZExt(index, context.Int64Type));
+                    available = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, builder.BuildAnd(mask, bit), Index(context.Int64Type, 0));
+                } else if (region.Plan.ObserveFields) {
                     LLVMValueRef candidate = builder.BuildZExt(index, context.Int64Type);
                     available = Index(context.Int1Type, 1);
                     foreach (LLVMValueRef owner in occupied) {
