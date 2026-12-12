@@ -147,11 +147,11 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 
 ### Follow-up analysis
 
-Nested field reads retain the argument or receiver they originate from. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads. Scalar replacement also covers eligible instance methods and field-only conditional aliases. Mutually exclusive graph members with matching layouts can reuse caller storage. These changes are build-only and are outside the verification results above.
+Nested field reads retain the argument or receiver they originate from. Returned graphs can preserve those paths as embedded borrows. Recursive paths widen at repeated bound reads. Scalar replacement also covers eligible instance methods and field-only conditional aliases. Mutually exclusive graph members with matching layouts can reuse caller storage. Direct recursive graph forwarding can also carry external borrows, including the receiver. These changes are build-only and are outside the verification results above.
 
 ### Open limits
 
-The compiler still rejects some safe programs. In particular, field paths through unknown borrows lose precision. Direct recursive graph forwarding requires scalar-only static calls. A graph that grows recursively or retains arbitrary earlier generations needs another capacity proof. Runtime-sized object arenas have no approved safe backing or failure policy. The compiler does not implement dynamic cycle tracing, mutable cross-thread publication, finalizers or exception cleanup. Platform stack limits and recursion depth remain application constraints. Heap management is deferred.
+The compiler still rejects some safe programs. In particular, field paths through unknown borrows lose precision. Recursive graph forwarding excludes inputs with local construction sites or unresolved field origins. A graph that grows recursively or retains arbitrary earlier generations needs another capacity proof. Runtime-sized object arenas have no approved safe backing or failure policy. The compiler does not implement dynamic cycle tracing, mutable cross-thread publication, finalizers or exception cleanup. Platform stack limits and recursion depth remain application constraints. Heap management is deferred.
 
 ## Planned features
 

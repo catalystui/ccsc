@@ -415,7 +415,7 @@ namespace Catalyst.CCSC.Frontend {
             for (int i = 0; i < methods.Count; i++) {
                 plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarBodies));
             }
-            ShareRecursiveDestinations(plans);
+            ShareRecursiveDestinations(plans, bySymbol);
             HashSet<ObjectPlan> visiting = [];
             foreach (SourceMethod method in methods) {
                 if (plans[method.Symbol].CallerSites.Count != 0) {
@@ -461,14 +461,15 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
-        // Direct tail forwarding through scalar-only calls cannot expose a caller node
-        // to the next activation. Collapse each recursive component onto one destination.
-        // An embedded call is still a layout dependency, checked by SizeResult.
-        private static void ShareRecursiveDestinations(Dictionary<IMethodSymbol, ObjectPlan> plans) {
+        // A forwarded call may overwrite the current destination. No argument
+        // or receiver may expose its contents to the next activation.
+        private static void ShareRecursiveDestinations(Dictionary<IMethodSymbol, ObjectPlan> plans, Dictionary<IMethodSymbol, Flow> flows) {
             Dictionary<ObjectPlan, HashSet<ObjectPlan>> edges = [];
-            foreach (ObjectPlan plan in plans.Values) {
+            HashSet<IInvocationOperation> forwardable = [];
+            foreach ((IMethodSymbol symbol, ObjectPlan plan) in plans) {
                 foreach (IInvocationOperation call in plan.ResultMembers.OfType<IInvocationOperation>()) {
-                    if (CanForward(call)) {
+                    if (CanForward(call, flows[symbol])) {
+                        forwardable.Add(call);
                         if (!edges.TryGetValue(plan, out HashSet<ObjectPlan>? targets)) {
                             edges.Add(plan, targets = []);
                         }
@@ -491,7 +492,7 @@ namespace Catalyst.CCSC.Frontend {
                 List<IOperation> members = [];
                 foreach (ObjectPlan plan in plans.Values.Where(component.Contains)) {
                     foreach (IOperation member in plan.ResultMembers) {
-                        if (member is not IInvocationOperation call || !CanForward(call) || !component.Contains(plans[call.TargetMethod])) {
+                        if (member is not IInvocationOperation call || !forwardable.Contains(call) || !component.Contains(plans[call.TargetMethod])) {
                             members.Add(member);
                         }
                     }
@@ -503,8 +504,24 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
 
-            static bool CanForward(IInvocationOperation call) => IsDirectReturn(call) && call.Instance == null &&
-                call.TargetMethod.Parameters.All(p => p.RefKind == RefKind.None && SourceCompiler.IsObjectScalar(p.Type));
+            static bool CanForward(IInvocationOperation call, Flow flow) {
+                if (!IsDirectReturn(call) || call.Instance != null && !External(call.Instance)) {
+                    return false;
+                }
+                foreach (IArgumentOperation argument in call.Arguments) {
+                    if (argument.Parameter is not { RefKind: RefKind.None } parameter ||
+                        !(SourceCompiler.IsObjectScalar(parameter.Type) || SourceCompiler.IsObject(parameter.Type) && External(argument.Value))) {
+                        return false;
+                    }
+                }
+                return true;
+
+                bool External(IOperation value) {
+                    Origins origins = flow.Value(value);
+                    return !origins.Unknown && !origins.Interior && origins.Sites.Count == 0 && origins.Reads.Count == 0 &&
+                        (origins.Static || origins.Null || origins.Arguments.Count != 0);
+                }
+            }
 
             HashSet<ObjectPlan> Reach(ObjectPlan start) {
                 HashSet<ObjectPlan> seen = [];
