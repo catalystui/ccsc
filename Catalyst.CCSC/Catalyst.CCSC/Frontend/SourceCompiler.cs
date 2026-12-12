@@ -58,11 +58,24 @@ namespace Catalyst.CCSC.Frontend {
 
         // A summary names the incoming arguments a result may borrow, and the allocations
         // whose destination must be supplied by a caller. At a call, substitute actuals for formals.
+        // A field path is rooted in a formal parameter or this. A repeated read
+        // operation widens the path so recursive summaries converge.
+        private sealed record ReadPath(int? Receiver, IFieldReferenceOperation Read, ReadPath? Parent = null) {
+            internal ReadPath Append(IFieldReferenceOperation read) {
+                for (ReadPath? current = this; current != null; current = current.Parent) {
+                    if (current.Read == read) {
+                        return new(null, read);
+                    }
+                }
+                return new(Receiver, read, this);
+            }
+        }
+
         private sealed class Origins {
             internal readonly HashSet<int> Arguments = [];
             internal readonly HashSet<IOperation> Sites = [];
-            internal readonly HashSet<(int? Receiver, IFieldSymbol Field)> Reads = [];
-            internal readonly HashSet<(IFieldSymbol Field, int Argument)> BorrowedFields = [];
+            internal readonly HashSet<ReadPath> Reads = [];
+            internal readonly HashSet<(IFieldSymbol Field, int Argument, ReadPath? Path)> BorrowedFields = [];
             internal readonly HashSet<IFieldSymbol> GraphFields = new(SymbolEqualityComparer.Default);
             internal bool Static, Null, Interior, Unknown, HasResultMembers;
             internal bool SeparateRoots => Interior || Sites.Count > 1 && Sites.Any(site => !IsDirectReturn(site));
@@ -80,7 +93,7 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
-        private sealed record Capture(IOperation Call, IOperation Receiver, IFieldSymbol Field, IOperation? Source);
+        private sealed record Capture(IOperation Call, IOperation Receiver, IFieldSymbol Field, IOperation? Source, ReadPath? Path = null);
 
         private sealed class Flow(SourceMethod method, Dictionary<IMethodSymbol, Origins> summaries) {
             internal readonly List<IOperation> Operations = method.Body?.Descendants().ToList() ?? [];
@@ -107,21 +120,25 @@ namespace Catalyst.CCSC.Frontend {
                         }
                     }
                     if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation fieldRef } write && SourceCompiler.IsObject(fieldRef.Type)) {
-                        Follow(Receiver(fieldRef), fieldRef.Field, write.Value);
+                        Follow(Receiver(fieldRef), fieldRef.Field, Value(write.Value));
                     }
                 }
                 foreach (Capture capture in Captures) {
-                    Follow(capture.Receiver, capture.Field, capture.Source);
+                    Follow(capture.Receiver, capture.Field, Source(capture));
                 }
                 return changed || before != Owned.Count + Result.GraphFields.Count;
 
-                void Follow(IOperation? receiver, IFieldSymbol field, IOperation? source) {
+                void Follow(IOperation? receiver, IFieldSymbol field, Origins value) {
                     if (!Value(receiver).Sites.Overlaps(Owned)) {
                         return;
                     }
-                    Origins value = Value(source);
                     foreach (int argument in value.Arguments) {
-                        changed |= Result.BorrowedFields.Add((field, argument));
+                        changed |= Result.BorrowedFields.Add((field, argument, null));
+                    }
+                    foreach (ReadPath path in value.Reads) {
+                        if (path.Receiver is int root) {
+                            changed |= Result.BorrowedFields.Add((field, root, path));
+                        }
                     }
                     if (value.Sites.Count != 0) {
                         Result.GraphFields.Add(field);
@@ -142,7 +159,9 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (Capture capture in Captures) {
-                    Publish(capture.Receiver, capture.Field, capture.Source);
+                    if (capture.Path == null) {
+                        Publish(capture.Receiver, capture.Field, capture.Source);
+                    }
                 }
                 return before != _writes.Count;
             }
@@ -188,8 +207,8 @@ namespace Catalyst.CCSC.Frontend {
 
                     // References embedded in the result have to remain live at the
                     // caller, even when it only retains the parent or forwards it.
-                    foreach ((IFieldSymbol field, int argument) in target.Result.BorrowedFields) {
-                        Captures.Add(new(op, op, field, Actual(argument)));
+                    foreach ((IFieldSymbol field, int argument, ReadPath? path) in target.Result.BorrowedFields) {
+                        Captures.Add(new(op, op, field, Actual(argument), path));
                     }
 
                     IOperation Actual(int ordinal) {
@@ -209,8 +228,13 @@ namespace Catalyst.CCSC.Frontend {
                 return value;
             }
 
-            private bool WriteMember(IOperation? receiver, IFieldSymbol field, IOperation? source) {
-                Origins value = Value(source);
+            internal Origins Source(Capture capture) => Resolve(Value(capture.Source), capture.Path);
+
+            private Origins Resolve(Origins root, ReadPath? path) {
+                return path == null ? root : ReadMember(Resolve(root, path.Parent), path.Read);
+            }
+
+            private bool WriteMember(IOperation? receiver, IFieldSymbol field, Origins value) {
                 bool changed = Binding(field).Merge(value);
                 foreach (IOperation site in Value(receiver).Sites) {
                     changed |= Member(site, field).Merge(value);
@@ -218,22 +242,31 @@ namespace Catalyst.CCSC.Frontend {
                 return changed;
             }
 
-            // A fresh receiver cannot alias unrelated instances of the same class.
-            // Formal reads survive in the summary and are resolved against actuals.
-            // A path through an unknown borrowed field falls back to the field union.
-            private Origins ReadMember(Origins receiver, IFieldSymbol field) {
+            // A formal may alias another formal but cannot alias an unrelated
+            // allocation in this invocation. Only published writes can affect it.
+            private Origins ReadMember(Origins receiver, IFieldReferenceOperation read) {
+                IFieldSymbol field = read.Field;
                 Origins value = new() { Interior = true, Null = true };
                 foreach (IOperation site in receiver.Sites) {
                     value.Merge(Member(site, field));
                 }
                 foreach (int argument in receiver.Arguments) {
-                    value.Reads.Add((argument, field));
+                    value.Reads.Add(new(argument, read));
                 }
-                if (receiver.Reads.Count != 0 || receiver.Unknown) {
-                    value.Reads.Add((null, field));
+                foreach (ReadPath path in receiver.Reads) {
+                    value.Reads.Add(path.Append(read));
                 }
-                if (value.Reads.Count != 0) {
+                if (receiver.Unknown) {
+                    value.Reads.Add(new(null, read));
+                }
+                if (value.Reads.Any(path => path.Receiver == null)) {
                     value.Merge(Binding(field));
+                } else if (value.Reads.Count != 0) {
+                    foreach ((_, IFieldSymbol written, int? input) in _writes) {
+                        if (input.HasValue && SymbolEqualityComparer.Default.Equals(written, field)) {
+                            value.Arguments.Add(input.Value);
+                        }
+                    }
                 }
                 return value;
             }
@@ -251,7 +284,7 @@ namespace Catalyst.CCSC.Frontend {
                         if (field.Field.IsStatic) {
                             return new() { Static = true };
                         }
-                        return ReadMember(Value(Receiver(field)), field.Field);
+                        return ReadMember(Value(Receiver(field)), field);
                     case ILocalReferenceOperation l:
                         return Binding(l.Local);
                     case IParameterReferenceOperation p:
@@ -270,8 +303,8 @@ namespace Catalyst.CCSC.Frontend {
                     case IInvocationOperation call when summaries.TryGetValue(call.TargetMethod, out Origins? result):
                         Origins Actual(int ordinal) => Value(ordinal < 0 ? call.Instance : call.Arguments.First(a => a.Parameter!.Ordinal == ordinal).Value);
                         Origins actual = new() { Static = result.Static, Null = result.Null, Interior = result.Interior, Unknown = result.Unknown };
-                        foreach ((int? receiver, IFieldSymbol field) in result.Reads) {
-                            actual.Merge(ReadMember(receiver.HasValue ? Actual(receiver.Value) : new() { Unknown = true }, field));
+                        foreach (ReadPath path in result.Reads) {
+                            actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path));
                         }
                         if (result.Sites.Count != 0) {
                             actual.Sites.Add(call);
@@ -299,7 +332,7 @@ namespace Catalyst.CCSC.Frontend {
             internal bool Propagate() {
                 bool changed = false;
                 foreach (Capture edge in Captures) {
-                    changed |= WriteMember(edge.Receiver, edge.Field, edge.Source);
+                    changed |= WriteMember(edge.Receiver, edge.Field, Source(edge));
                 }
                 foreach (IOperation op in Operations) {
                     if (op is IVariableDeclaratorOperation v && SourceCompiler.IsObject(v.Symbol.Type) && v.GetVariableInitializer() is { } init) {
@@ -307,7 +340,7 @@ namespace Catalyst.CCSC.Frontend {
                     } else if (op is ISimpleAssignmentOperation a && SourceCompiler.IsObject(a.Type) && BindingSymbol(a.Target) is { } target) {
                         changed |= Binding(target).Merge(Value(a.Value));
                     } else if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation member } store && SourceCompiler.IsObject(member.Type)) {
-                        changed |= WriteMember(Receiver(member), member.Field, store.Value);
+                        changed |= WriteMember(Receiver(member), member.Field, Value(store.Value));
                     } else if (op is IReturnOperation ret && SourceCompiler.IsObject(method.Symbol.ReturnType)) {
                         changed |= Result.Merge(Value(ret.ReturnedValue));
                     }
@@ -671,7 +704,7 @@ namespace Catalyst.CCSC.Frontend {
                     Origins target = flow.Value(owner);
                     Origins value = flow.Value(store.Value);
                     if (target.Interior || target.Arguments.Count != 0 || target.Static ||
-                        target.Sites.Overlaps(plan.CallerSites) && (value.Interior || !value.Sites.IsSubsetOf(plan.CallerSites))) {
+                        target.Sites.Overlaps(plan.CallerSites) && (value.Unknown || value.Reads.Any(path => path.Receiver == null) || !value.Sites.IsSubsetOf(plan.CallerSites))) {
                         if (!flow.Publish(owner, member.Field, store.Value)) {
                             throw CompilationError.At(member.Syntax, "Cannot establish the lifetime of a reference stored through a borrowed or caller-owned receiver.", "CCSC1002");
                         }
@@ -765,13 +798,13 @@ namespace Catalyst.CCSC.Frontend {
         private static void ValidateCaptures(Flow flow, ObjectPlan plan) {
             foreach (Capture edge in flow.Captures) {
                 Origins receiver = flow.Value(edge.Receiver);
-                Origins source = flow.Value(edge.Source);
-                if (flow.Publish(edge.Receiver, edge.Field, edge.Source)) {
+                Origins source = flow.Source(edge);
+                if (edge.Path == null && flow.Publish(edge.Receiver, edge.Field, edge.Source)) {
                     continue;
                 }
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
-                    source.Unknown || source.Reads.Count != 0 || source.Sites.Any(s => EnclosingLoop(s) != null &&
+                    source.Unknown || source.Reads.Any(path => path.Receiver == null) || source.Sites.Any(s => EnclosingLoop(s) != null &&
                         (!plan.Regions.TryGetValue(s, out Region? policy) || !policy.Sequential && (policy.GroupLoop == null || !receiver.Sites.IsSubsetOf(policy.Sites)))) ||
                     plan.Regions.Values.Any(r => !r.Sequential && r.Owners.Contains(edge.Field) && (r.GroupLoop == null || !receiver.Sites.IsSubsetOf(r.Sites)))) {
                     throw CompilationError.At(edge.Call.Syntax, "Cannot establish the lifetime or account for a pooled member write through this call.", "CCSC1002");
@@ -824,7 +857,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (Capture edge in flow.Captures) {
-                    if (!flow.Value(edge.Source).Sites.Contains(site) || !canCarry(site, edge.Call)) {
+                    if (!flow.Source(edge).Sites.Contains(site) || !canCarry(site, edge.Call)) {
                         continue;
                     }
                     foreach (IOperation holder in flow.Value(edge.Receiver).Sites) {
@@ -834,7 +867,7 @@ namespace Catalyst.CCSC.Frontend {
                         region.Owners.Add(edge.Field);
                         members.Add((holder, edge.Field));
                         repeatedMember = true;
-                        if (!Current(edge.Receiver, loop) || !Current(edge.Source, loop)) {
+                        if (edge.Path != null || !Current(edge.Receiver, loop) || !Current(edge.Source, loop)) {
                             crossGeneration.Add(site);
                         }
                     }
@@ -957,7 +990,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
                 foreach (Capture edge in flow.Captures) {
-                    if (flow.Value(edge.Source).Sites.Overlaps(group) && !Current(edge.Source, loop)) {
+                    if (flow.Source(edge).Sites.Overlaps(group) && (edge.Path != null || !Current(edge.Source, loop))) {
                         return false;
                     }
                 }
@@ -986,14 +1019,14 @@ namespace Catalyst.CCSC.Frontend {
             // multiple inner iterations die together on every exit from the body.
             bool ConfinedToIteration(ILoopOperation outer) {
                 bool Inside(IOperation site) => outer.Body.Syntax.Span.Contains(site.Syntax.Span);
-                bool Escapes(IOperation? receiver, IOperation? value) {
-                    if (!flow.Value(value).Sites.Any(Inside)) {
+                bool Escapes(IOperation? receiver, Origins value) {
+                    if (!value.Sites.Any(Inside)) {
                         return false;
                     }
                     Origins target = flow.Value(receiver);
                     return target.Arguments.Count != 0 || target.Interior || target.Static || !target.Sites.All(Inside);
                 }
-                if (plan.CallerSites.Any(Inside) || flow.Captures.Any(edge => Escapes(edge.Receiver, edge.Source))) {
+                if (plan.CallerSites.Any(Inside) || flow.Captures.Any(edge => Escapes(edge.Receiver, flow.Source(edge)))) {
                     return false;
                 }
                 foreach (ISimpleAssignmentOperation write in operations.OfType<ISimpleAssignmentOperation>()) {
@@ -1001,7 +1034,7 @@ namespace Catalyst.CCSC.Frontend {
                         continue;
                     }
                     if (write.Target is IFieldReferenceOperation field) {
-                        if (Escapes(Receiver(field), write.Value)) {
+                        if (Escapes(Receiver(field), flow.Value(write.Value))) {
                             return false;
                         }
                     } else if (BindingSymbol(write.Target) is not ILocalSymbol local || !outer.Body.Syntax.Span.Contains(local.DeclaringSyntaxReferences[0].Span)) {
@@ -1276,7 +1309,7 @@ namespace Catalyst.CCSC.Frontend {
             }
             // A stored reference can survive without another explicit read of its source.
             foreach (Capture capture in flow.Captures) {
-                foreach (IOperation site in flow.Value(capture.Source).Sites) {
+                foreach (IOperation site in flow.Source(capture).Sites) {
                     last[site] = int.MaxValue;
                 }
             }
