@@ -1021,8 +1021,7 @@ namespace Catalyst.CCSC.Frontend {
             // that may point backwards must be reset on every fresh receiver after
             // the last possible backward store. Break and return do not repeat.
             bool CutsPreviousGeneration(ILoopOperation loop, HashSet<IOperation> group) {
-                if (EnclosingLoop(loop) != null || loop.Body is not IBlockOperation body || body.Descendants().OfType<IBranchOperation>().Any(b =>
-                    b.BranchKind == BranchKind.Continue && SymbolEqualityComparer.Default.Equals(b.Target, loop.ContinueLabel))) {
+                if (EnclosingLoop(loop) is { } enclosing && !ConfinedToIteration(enclosing) || loop.Body is not IBlockOperation body) {
                     return false;
                 }
                 HashSet<ISymbol> owners = new(SymbolEqualityComparer.Default);
@@ -1037,56 +1036,91 @@ namespace Catalyst.CCSC.Frontend {
                         owners.UnionWith(policy.Owners.Where(o => o is not IFieldSymbol));
                     }
                 }
-                Dictionary<ISymbol, List<ISimpleAssignmentOperation>> resets = new(SymbolEqualityComparer.Default);
-                Dictionary<ISymbol, int> lastWrite = new(SymbolEqualityComparer.Default);
-                foreach (IOperation statement in body.Operations) {
-                    if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation write }) {
-                        ISymbol? target = BindingSymbol(write.Target) ?? (write.Target as IFieldReferenceOperation)?.Field;
-                        if (target != null && Current(write.Value, loop)) {
-                            if (!resets.TryGetValue(target, out List<ISimpleAssignmentOperation>? list)) {
-                                resets.Add(target, list = []);
-                            }
-                            list.Add(write);
-                        }
-                    }
-                }
-                foreach (ISimpleAssignmentOperation write in loop.Descendants().OfType<ISimpleAssignmentOperation>()) {
-                    if (!SourceCompiler.IsObject(write.Type)) {
-                        continue;
-                    }
-                    if (BindingSymbol(write.Target) is { } target && owners.Contains(target)) {
-                        if (!body.Syntax.Span.Contains(write.Syntax.Span)) {
-                            return false;
-                        }
-                        lastWrite[target] = Math.Max(lastWrite.GetValueOrDefault(target), write.Syntax.Span.End);
-                    } else if (write.Target is IFieldReferenceOperation field && flow.Value(write.Value).Sites.Overlaps(group) && !Current(write.Value, loop)) {
-                        lastWrite[field.Field] = Math.Max(lastWrite.GetValueOrDefault(field.Field), write.Syntax.Span.End);
-                    }
-                }
                 foreach (Capture edge in flow.Captures) {
                     if (flow.Source(edge).Sites.Overlaps(group) && (edge.Path != null || !Current(edge.Source, loop))) {
                         return false;
                     }
                 }
-                foreach (ISymbol owner in owners) {
-                    if (!lastWrite.TryGetValue(owner, out int end) || !resets.TryGetValue(owner, out List<ISimpleAssignmentOperation>? writes) ||
-                        writes.Last().Syntax.Span.End < end) {
+                // Test and step run outside the body. They must not reinstall
+                // an old edge after the body has established its invariant.
+                foreach (IOperation part in loop.ChildOperations) {
+                    if (part != body && part.DescendantsAndSelf().OfType<ISimpleAssignmentOperation>().Any(w => SourceCompiler.IsObject(w.Type))) {
                         return false;
                     }
                 }
-                foreach ((ISymbol symbol, int end) in lastWrite) {
-                    if (symbol is not IFieldSymbol field) {
-                        continue;
-                    }
-                    foreach (IOperation site in group.Where(s => SymbolEqualityComparer.Default.Equals(s.Type, field.ContainingType))) {
-                        if (!resets.TryGetValue(field, out List<ISimpleAssignmentOperation>? writes) || !writes.Any(w =>
-                            w.Syntax.SpanStart >= end && w.Target is IFieldReferenceOperation member && Current(member.Instance, loop) &&
-                            flow.Value(member.Instance).Sites.SetEquals([site]))) {
+
+                // An outstanding obligation is a surviving root or a particular
+                // fresh node's field that may still reach an older generation.
+                HashSet<(ISymbol Binding, IOperation? Site)> pending = [];
+                foreach (ISymbol owner in owners) {
+                    pending.Add((owner, null));
+                }
+                bool safe = true;
+                bool repeats = Visit(body, pending);
+                return safe && (!repeats || pending.Count == 0);
+
+                bool Visit(IOperation statement, HashSet<(ISymbol Binding, IOperation? Site)> state) {
+                    switch (statement) {
+                        case IBlockOperation block:
+                            foreach (IOperation child in block.Operations) {
+                                if (!Visit(child, state)) {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        case IConditionalOperation { Type: null } branch:
+                            RecordWrites(branch.Condition, state);
+                            HashSet<(ISymbol, IOperation?)> other = new(state);
+                            bool left = Visit(branch.WhenTrue, state);
+                            bool right = branch.WhenFalse == null || Visit(branch.WhenFalse, other);
+                            if (!left) {
+                                state.Clear();
+                            }
+                            if (right) {
+                                state.UnionWith(other);
+                            }
+                            return left || right;
+                        case IReturnOperation:
                             return false;
+                        case IBranchOperation jump:
+                            if (jump.BranchKind == BranchKind.Continue && state.Count != 0) {
+                                safe = false;
+                            }
+                            return false;
+                    }
+
+                    RecordWrites(statement, state);
+                    // Only a definitely executed final store can discharge a
+                    // requirement. Nested expressions may execute conditionally.
+                    if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation write } && Current(write.Value, loop)) {
+                        if (BindingSymbol(write.Target) is { } target) {
+                            state.Remove((target, null));
+                        } else if (write.Target is IFieldReferenceOperation member && Current(member.Instance, loop)) {
+                            Origins receiver = flow.Value(member.Instance);
+                            if (receiver.Sites.Count == 1) {
+                                state.Remove((member.Field, receiver.Sites.Single()));
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                void RecordWrites(IOperation expression, HashSet<(ISymbol Binding, IOperation? Site)> state) {
+                    foreach (ISimpleAssignmentOperation write in expression.DescendantsAndSelf().OfType<ISimpleAssignmentOperation>()) {
+                        if (!SourceCompiler.IsObject(write.Type) || Current(write.Value, loop)) {
+                            continue;
+                        }
+                        if (BindingSymbol(write.Target) is { } target && owners.Contains(target)) {
+                            state.Add((target, null));
+                        } else if (write.Target is IFieldReferenceOperation field && flow.Value(write.Value).Sites.Overlaps(group)) {
+                            foreach (IOperation site in flow.Value(Receiver(field)).Sites) {
+                                if (group.Contains(site)) {
+                                    state.Add((field.Field, site));
+                                }
+                            }
                         }
                     }
                 }
-                return true;
             }
 
             // If no object created in this body can leave it, even cycles spanning
