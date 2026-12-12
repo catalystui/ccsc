@@ -46,7 +46,13 @@ Generated programs run without a managed runtime or garbage collector. CCSC emit
 
 Object analysis keeps reference provenance and field relationships on Roslyn operations. Call summaries reach a fixed point before result destinations are sized. Backward control-flow analysis identifies the bindings that survive a loop and the copies that can transfer ownership. A separate plan records which bindings end at scope exits and jumps. Returning retires the invocation's private storage. Caller destinations and immutable globals outlive that frame.
 
+Frame reuse propagates last uses from a holder to the objects it can reach. A cycle therefore stays live through its latest outside use. An unknown holder, a caller destination or a retained region can extend that interval to the end of the invocation. Slot sharing requires compatible layouts and either disjoint intervals or mutually exclusive construction paths. Caller storage uses the stricter path proof because a result can remain observable after the method returns.
+
+Loop analysis separates the number of constructions from the number of retained generations. Strongly connected components identify which writes can reach another evaluation of a site. A bound on loop trips gives a fallback capacity when a tighter lifetime proof fails. A circular region additionally requires proof that no surviving root can reach a generation about to be overwritten. A missed reset on a repeating path invalidates the proof.
+
 Ending a binding removes one owner. A borrowed alias has no count to decrement. The last outside owner of a closed group makes its storage reusable, including any cycles within it. There is no user cleanup or finalizer contract. A future storage provider would still need a capacity, failure and release contract. The current address-based counter lookup is specific to bounded arrays.
+
+When a helper can write several known owning fields, the caller can read those roots at a reuse point. The search considers only the affected region. It protects the entire generation of an interior reference. It cannot discover an unaccounted external owner, so the compiler must establish the root set first. Local tracing or trial deletion could reclaim more unreachable cycles within known storage, but neither can supply space for arbitrarily many reachable objects.
 
 Concurrent calls can use separate frames and read immutable static objects. No supported native signature publishes a source-class reference to another thread. Mutable sharing would require a publication and reclamation contract, including how to acquire a live reference before updating a count.
 

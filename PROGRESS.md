@@ -165,9 +165,18 @@ The following changes passed Release builds. The execution and measurement resul
 - Immutable static graphs can share earlier roots within one class declaration, including aliases and constructor arguments.
 - The portable size check combines materialized frame slots with distinct region arrays and their ownership metadata. Counter widths are shared between planning and emission.
 
-### Open limits
+### Pre-heap scope and limits
 
-The compiler still rejects some safe programs. In particular, field paths through unknown borrows lose precision. Recursive graph forwarding excludes inputs with local construction sites or unresolved field origins. A graph that grows recursively or retains arbitrary earlier generations needs another capacity proof. Runtime-sized object arenas have no approved safe backing or failure policy. The compiler does not implement dynamic cycle tracing, mutable cross-thread publication, finalizers or exception cleanup. Platform stack limits and recursion depth remain application constraints. Heap management is deferred.
+| Boundary | Consequence |
+| --- | --- |
+| Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Recursive forwarding excludes local constructions and unresolved field origins. A diagnostic can therefore reject a safe program. |
+| Capacity | A retained chain of unknown length has no general finite bound. The [non-replayable stream example](docs/lang/en-US/language-reference/index.md#limits-of-bounded-storage) demonstrates a genuine need for growable or external storage. A specific chain may admit a stronger proof. |
+| Reclamation | Closed groups and proven generation windows support cycles. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
+| Platform | A portable size bound cannot establish available thread stack space. Recursion still needs call frames. Runtime-sized object arenas need a backing source, safe extent and failure policy. |
+| Language and runtime | Mutable cross-thread publication, finalizers and exception cleanup have no supported contract. The private region policies assume thread confinement. |
+| Verification | The follow-up work has build evidence only. Its IR validity, native behavior, timing, stack use and binary sizes remain unverified. Windows process termination is still unresolved. |
+
+Heap work remains deferred. A growable provider would address variable live demand and independently lived objects. It would still need correct reachability, ownership transfer, failure handling and reclamation. The analysis and storage decisions are described in the [architecture notes](docs/lang/en-US/assumptions/index.md#execution-and-memory).
 
 ## Planned features
 
