@@ -41,8 +41,8 @@ namespace Catalyst.CCSC.Frontend {
             internal int Capacity;
             internal bool Sequential;
             internal ILocalSymbol? ScalarHolder;
-            internal IObjectCreationOperation? FrameHolder;
-            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null && FrameHolder == null);
+            internal bool ObserveFields;
+            internal bool Counted => !Sequential && !ObserveFields && Capacity > 1 && (Capacity > 2 || Members.Count != 0 && ScalarHolder == null);
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal ILoopOperation? ResetLoop;
@@ -657,14 +657,20 @@ namespace Catalyst.CCSC.Frontend {
                     locations.Any(id => live.TryGetValue(components[id], out HashSet<ISymbol>? bindings) && bindings.Contains(binding));
             }
             foreach (Region region in plan.Regions.Values.Distinct()) {
-                if (region.Capacity != 2 || region.Sequential || region.Members.Count != 1 ||
-                    region.Members.Single().Item1 is not IObjectCreationOperation site || EnclosingLoop(site) != null) {
+                if (region.Sequential || region.Members.Count == 0) {
                     continue;
                 }
-                if (site.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation holder } && plan.Scalars.ContainsKey(holder.Symbol)) {
+                if (region.Capacity == 2 && region.Members.Single().Item1 is IObjectCreationOperation site && EnclosingLoop(site) == null &&
+                    site.Parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation holder } && plan.Scalars.ContainsKey(holder.Symbol)) {
                     region.ScalarHolder = holder.Symbol;
-                } else if (plan.FrameSites.Contains(site) && region.SelectionLoop != null) {
-                    region.FrameHolder = site;
+                    continue;
+                }
+                // A helper cannot update the caller's private counters. Inspect
+                // the actual roots at selection instead when all are addressable.
+                if (region.SelectionLoop != null && region.Members.All(edge => edge.Item1 is IObjectCreationOperation &&
+                    EnclosingLoop(edge.Item1) == null && plan.FrameSites.Contains(edge.Item1))) {
+                    region.ObserveFields = region.Capacity == 2 || flow.Captures.Any(edge =>
+                        flow.Value(edge.Receiver).Sites.Any(receiver => region.Members.Contains((receiver, edge.Field))));
                 }
             }
             ValidateCaptures(flow, plan);
@@ -912,10 +918,10 @@ namespace Catalyst.CCSC.Frontend {
                     continue;
                 }
                 // A directly observed field needs no count updates inside the
-                // callee. Every possible receiver must be that exact holder.
+                // callee. Every possible receiver must be covered.
                 bool InternalWrite(Region region) =>
                     region.GroupLoop != null && receiver.Sites.IsSubsetOf(region.Sites) ||
-                    region.FrameHolder is { } holder && receiver.Sites.SetEquals([holder]) && region.Members.Contains((holder, edge.Field));
+                    region.ObserveFields && receiver.Sites.Count != 0 && receiver.Sites.All(site => region.Members.Contains((site, edge.Field)));
 
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
@@ -1589,7 +1595,7 @@ namespace Catalyst.CCSC.Frontend {
             if (sites.Count < 2) {
                 return;
             }
-            HashSet<IOperation> observed = plan.Regions.Values.Select(r => r.FrameHolder).OfType<IOperation>().ToHashSet();
+            HashSet<IOperation> observed = plan.Regions.Values.Distinct().Where(r => r.ObserveFields).SelectMany(r => r.Members.Select(edge => edge.Item1)).ToHashSet();
             List<List<IOperation>> slots = [];
             foreach (IOperation site in sites.ToArray()) {
                 if (observed.Contains(site)) {

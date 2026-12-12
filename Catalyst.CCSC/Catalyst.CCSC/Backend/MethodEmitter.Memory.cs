@@ -52,7 +52,7 @@ namespace Catalyst.CCSC.Backend {
         private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Counts, LLVMTypeRef CountType);
         private readonly Dictionary<ILoopOperation, List<RegionStorage>> _loopRegions = [];
         private readonly Dictionary<IOperation, RegionStorage> _regions = [];
-        private readonly Dictionary<ObjectPlan.Region, LLVMValueRef> _ownerFields = [];
+        private readonly Dictionary<ObjectPlan.Region, List<LLVMValueRef>> _ownerFields = [];
         private readonly Dictionary<ISymbol, List<RegionStorage>> _owningBindings = new(SymbolEqualityComparer.Default);
 
         private static LLVMValueRef Index(LLVMTypeRef type, int index) => LLVMValueRef.CreateConstInt(type, (uint) index);
@@ -117,14 +117,25 @@ namespace Catalyst.CCSC.Backend {
                 index = Load(context.Int32Type, region.Counts);
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
                 Store(builder.BuildAdd(index, one), region.Counts);
-            } else if (region.Counts.Handle == 0) {
-                if (!_ownerFields.TryGetValue(region.Plan, out LLVMValueRef owner)) {
-                    owner = slots[region.Plan.Owners.Single()];
-                }
+            } else if (region.Counts.Handle == 0 && region.Plan.Capacity == 2) {
+                LLVMValueRef owner = _ownerFields.TryGetValue(region.Plan, out List<LLVMValueRef>? fields) ? fields.Single() : slots[region.Plan.Owners.Single()];
                 LLVMValueRef current = Load(Pointer, owner);
                 LLVMValueRef delta = builder.BuildSub(builder.BuildPtrToInt(current, context.Int64Type), builder.BuildPtrToInt(region.Data, context.Int64Type));
                 index = builder.BuildZExt(builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, delta, region.Layout.SizeOf), context.Int32Type);
             } else {
+                // Snapshot only this group's external owners before the search.
+                // Interior pointers anywhere in a generation protect the unit.
+                List<LLVMValueRef> occupied = [];
+                if (region.Plan.ObserveFields) {
+                    foreach (LLVMValueRef address in _ownerFields[region.Plan]) {
+                        occupied.Add(OwnerIndex(region, Load(Pointer, address)));
+                    }
+                    foreach (ISymbol binding in region.Plan.Owners) {
+                        if (binding is not IFieldSymbol) {
+                            occupied.Add(OwnerIndex(region, Load(Pointer, slots[binding])));
+                        }
+                    }
+                }
                 LLVMBasicBlockRef start = builder.InsertBlock, search = Block("region.search"), found = Block("region.available");
                 builder.BuildBr(search);
                 builder.PositionAtEnd(search);
@@ -132,8 +143,18 @@ namespace Catalyst.CCSC.Backend {
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
                 LLVMBasicBlockRef probe = builder.InsertBlock;
                 LLVMValueRef next = builder.BuildAdd(index, one);
-                LLVMValueRef owners = Load(region.CountType, Element(region.CountType, region.Counts, index));
-                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, owners, Index(region.CountType, 0)), found, search);
+                LLVMValueRef available;
+                if (region.Plan.ObserveFields) {
+                    LLVMValueRef candidate = builder.BuildZExt(index, context.Int64Type);
+                    available = Index(context.Int1Type, 1);
+                    foreach (LLVMValueRef owner in occupied) {
+                        available = builder.BuildAnd(available, builder.BuildICmp(LLVMIntPredicate.LLVMIntNE, candidate, owner));
+                    }
+                } else {
+                    LLVMValueRef owners = Load(region.CountType, Element(region.CountType, region.Counts, index));
+                    available = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, owners, Index(region.CountType, 0));
+                }
+                builder.BuildCondBr(available, found, search);
                 index.AddIncoming([ zero, next ], [ start, probe ], 2);
                 builder.PositionAtEnd(found);
             }
@@ -310,16 +331,18 @@ namespace Catalyst.CCSC.Backend {
                 _objectStorage[site] = _objectStorage[slot];
             }
             foreach (ObjectPlan.Region region in plan.Regions.Values.Distinct()) {
-                if (region.ScalarHolder == null && region.FrameHolder == null) {
+                if (region.ScalarHolder == null && !region.ObserveFields) {
                     continue;
                 }
-                IFieldSymbol field = region.Members.Single().Item2;
-                LLVMValueRef address = region.FrameHolder is { } holder
-                    ? MemberAddress(SiteLayout(holder), _objectStorage[holder], _fieldIndices[field])
-                    : _scalarFields[region.ScalarHolder!][field];
-                // Selection may precede a conditional declaration of the holder.
-                Store(LLVMValueRef.CreateConstNull(Pointer), address);
-                _ownerFields.Add(region, address);
+                List<LLVMValueRef> addresses = [];
+                foreach ((IOperation holder, IFieldSymbol field) in region.Members) {
+                    LLVMValueRef address = region.ScalarHolder is { } local ? _scalarFields[local][field] :
+                        MemberAddress(SiteLayout(holder), _objectStorage[holder], _fieldIndices[field]);
+                    // Selection may precede a conditional declaration of the holder.
+                    Store(LLVMValueRef.CreateConstNull(Pointer), address);
+                    addresses.Add(address);
+                }
+                _ownerFields.Add(region, addresses);
             }
         }
 

@@ -157,6 +157,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Temporary cross-generation cycles can be cut on different branches and before a `continue`. The proof tracks individual receivers and checks every repeating path.
 - Integer ranges can bound variable loop starts and limits. Sequential storage for an inner graph can be reused when the outermost body clears all surviving local roots before object access. Region capacity remains static.
 - Interprocedural field writes use incoming identities through aliases, conditional choices and reassignment between borrows. The analysis conservatively includes all possible pairings.
+- When helpers can update several stable frame fields, selection checks those fields and owning locals directly. This avoids caller counter updates from the helper. With many owners, the search can require a quadratic number of comparisons.
 
 ### Open limits
 
