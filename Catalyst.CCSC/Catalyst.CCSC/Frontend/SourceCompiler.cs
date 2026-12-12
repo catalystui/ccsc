@@ -969,6 +969,21 @@ namespace Catalyst.CCSC.Frontend {
                 plan.Regions.Add(site, region);
                 plan.FrameSites.Remove(site);
             }
+            Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
+            Dictionary<ILocalSymbol, IOperation> initializers = new(SymbolEqualityComparer.Default);
+            if (crossGeneration.Count != 0) {
+                foreach (IVariableDeclaratorOperation declaration in operations.OfType<IVariableDeclaratorOperation>()) {
+                    if (declaration.Symbol is { RefKind: RefKind.None, Type.SpecialType: SpecialType.System_Int32 } && declaration.GetVariableInitializer() is { } init) {
+                        initializers.Add(declaration.Symbol, init.Value);
+                    }
+                }
+                foreach (ILocalReferenceOperation reference in operations.OfType<ILocalReferenceOperation>()) {
+                    if (!ReadOnlyUse(reference)) {
+                        initializers.Remove(reference.Local);
+                    }
+                }
+            }
+
             // Only connected allocations need to share a lifetime. A retained chain
             // must not force an unrelated cycle in the same loop into a growing arena.
             foreach ((ILoopOperation loop, HashSet<IOperation> group) in RegionComponents(repeated, plan)) {
@@ -998,7 +1013,7 @@ namespace Catalyst.CCSC.Frontend {
                                 policy.ResetLoop = outer;
                                 break;
                             }
-                            int bound = TripBound(outer, site);
+                            int bound = TripBound(outer, site, IntegerRange);
                             if (bound < 0) {
                                 if (outer is IWhileLoopOperation && site is IObjectCreationOperation { Initializer: { } init, Parent: ISimpleAssignmentOperation link } &&
                                     BindingSymbol(link.Target) is { } head && init.Initializers.OfType<ISimpleAssignmentOperation>().Any(a => SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Value), head))) {
@@ -1015,6 +1030,63 @@ namespace Catalyst.CCSC.Frontend {
                         policy.Capacity = (int) Math.Max(capacity, 1);
                     }
                 }
+            }
+
+            // Values are mathematical bounds on successful evaluations. Only carry
+            // arithmetic ranges through an operation when no int result can wrap.
+            (long Min, long Max)? IntegerRange(IOperation expression) {
+                IOperation value = Unwrap(expression);
+                if (value.Type?.SpecialType != SpecialType.System_Int32) {
+                    return null;
+                }
+                if (value.ConstantValue is { HasValue: true, Value: int constant }) {
+                    return (constant, constant);
+                }
+                if (value is IConversionOperation { OperatorMethod: null } conversion) {
+                    return conversion.Operand.Type?.SpecialType switch {
+                        SpecialType.System_Byte => (byte.MinValue, byte.MaxValue),
+                        SpecialType.System_SByte => (sbyte.MinValue, sbyte.MaxValue),
+                        SpecialType.System_Char or SpecialType.System_UInt16 => (ushort.MinValue, ushort.MaxValue),
+                        SpecialType.System_Int16 => (short.MinValue, short.MaxValue),
+                        SpecialType.System_Int32 => IntegerRange(conversion.Operand),
+                        _ => null
+                    };
+                }
+                if (value is ILocalReferenceOperation local) {
+                    if (!ranges.TryGetValue(local.Local, out (long Min, long Max)? range)) {
+                        ranges[local.Local] = null;
+                        if (initializers.TryGetValue(local.Local, out IOperation? initializer)) {
+                            range = IntegerRange(initializer);
+                            ranges[local.Local] = range;
+                        }
+                    }
+                    return range;
+                }
+                if (value is IConditionalOperation { WhenFalse: { } other } choice &&
+                    IntegerRange(choice.WhenTrue) is { } left && IntegerRange(other) is { } right) {
+                    return (Math.Min(left.Min, right.Min), Math.Max(left.Max, right.Max));
+                }
+                if (value is not IBinaryOperation binary) {
+                    return null;
+                }
+                if (binary.OperatorKind == BinaryOperatorKind.And) {
+                    if (binary.RightOperand.ConstantValue is { HasValue: true, Value: int mask } && mask >= 0) {
+                        return (0, mask);
+                    }
+                    if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: int reverse } && reverse >= 0) {
+                        return (0, reverse);
+                    }
+                }
+                if (binary.OperatorKind == BinaryOperatorKind.Remainder && binary.RightOperand.ConstantValue is { HasValue: true, Value: int divisor } && divisor != 0) {
+                    long magnitude = Math.Abs((long) divisor) - 1;
+                    return (-magnitude, magnitude);
+                }
+                if (binary.OperatorKind is not (BinaryOperatorKind.Add or BinaryOperatorKind.Subtract) ||
+                    IntegerRange(binary.LeftOperand) is not { } a || IntegerRange(binary.RightOperand) is not { } b) {
+                    return null;
+                }
+                (long min, long max) = binary.OperatorKind == BinaryOperatorKind.Add ? (a.Min + b.Min, a.Max + b.Max) : (a.Min - b.Max, a.Max - b.Min);
+                return min >= int.MinValue && max <= int.MaxValue ? (min, max) : null;
             }
 
             // On every backedge the surviving roots must be fresh or null. A field
@@ -1485,12 +1557,20 @@ namespace Catalyst.CCSC.Frontend {
             return null;
         }
 
-        private static int TripBound(ILoopOperation loop, IOperation site) {
+        private static bool ReadOnlyUse(IOperation op) {
+            while (op.Parent is IParenthesizedOperation parent) {
+                op = parent;
+            }
+            return op.Parent is IBinaryOperation or IConversionOperation or IArgumentOperation { Parameter.RefKind: RefKind.None } ||
+                op.Parent is ISimpleAssignmentOperation { IsRef: false } assignment && assignment.Value == op;
+        }
+
+        private static int TripBound(ILoopOperation loop, IOperation site, Func<IOperation, (long Min, long Max)?> integerRange) {
             if (loop is not IForLoopOperation { Condition: { } condition, Before.Length: 1, AtLoopBottom.Length: 1 } counted ||
                 !loop.Body.Syntax.Span.Contains(site.Syntax.Span) || counted.AtLoopBottom[0] is not IExpressionStatementOperation step ||
                 counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().ToArray() is not [ { } start ] ||
                 start.Symbol.Type.SpecialType != SpecialType.System_Int32 ||
-                start.GetVariableInitializer()?.Value.ConstantValue is not { HasValue: true, Value: int first }) {
+                start.GetVariableInitializer() is not { } init || integerRange(init.Value) is not { } initial) {
                 return -1;
             }
             long stride = step.Operation switch {
@@ -1505,8 +1585,7 @@ namespace Catalyst.CCSC.Frontend {
             // The bound must hold for every entry to the body, including when
             // a runtime guard terminates the loop sooner. Exclude rebinding and escape.
             foreach (IOperation op in condition.DescendantsAndSelf().Concat(counted.Body.DescendantsAndSelf())) {
-                if (IsIndex(op) && op.Parent is not (IBinaryOperation or IConversionOperation or IArgumentOperation { Parameter.RefKind: RefKind.None }) &&
-                    !(op.Parent is ISimpleAssignmentOperation { IsRef: false } assignment && assignment.Value == op)) {
+                if (IsIndex(op) && !ReadOnlyUse(op)) {
                     return -1;
                 }
             }
@@ -1514,10 +1593,12 @@ namespace Catalyst.CCSC.Frontend {
             if (limit == long.MaxValue) {
                 return -1;
             }
+            long first = stride > 0 ? initial.Min : initial.Max;
             long distance = stride > 0 ? limit - first : first - limit;
             long bound = distance <= 0 ? 0 : 1 + (distance - 1) / Math.Abs(stride);
             // A wrapping final update can keep the condition true indefinitely.
-            if (first + bound * stride is < int.MinValue or > int.MaxValue) {
+            long final = initial.Min == initial.Max ? first + bound * stride : limit - Math.Sign(stride) + stride;
+            if (bound != 0 && final is < int.MinValue or > int.MaxValue) {
                 return -1;
             }
             if (bound > int.MaxValue) {
@@ -1531,18 +1612,26 @@ namespace Catalyst.CCSC.Frontend {
                 if (Unwrap(op) is not IBinaryOperation test) {
                     return long.MaxValue;
                 }
-                if (test.OperatorKind == BinaryOperatorKind.ConditionalAnd) {
+                if (test.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr) {
                     long a = Limit(test.LeftOperand), b = Limit(test.RightOperand);
-                    return a == long.MaxValue ? b : b == long.MaxValue ? a : stride > 0 ? Math.Min(a, b) : Math.Max(a, b);
+                    bool both = test.OperatorKind == BinaryOperatorKind.ConditionalAnd;
+                    if (a == long.MaxValue || b == long.MaxValue) {
+                        return both ? Math.Min(a, b) : long.MaxValue;
+                    }
+                    return both == (stride > 0) ? Math.Min(a, b) : Math.Max(a, b);
                 }
-                if (!IsIndex(test.LeftOperand) || test.RightOperand.ConstantValue is not { HasValue: true, Value: int end }) {
+                bool reversed = IsIndex(Unwrap(test.RightOperand));
+                if (!reversed && !IsIndex(Unwrap(test.LeftOperand)) ||
+                    integerRange(reversed ? test.LeftOperand : test.RightOperand) is not { } range) {
                     return long.MaxValue;
                 }
+                bool less = reversed != (stride > 0);
+                long end = stride > 0 ? range.Max : range.Min;
                 return test.OperatorKind switch {
-                    BinaryOperatorKind.LessThan when stride > 0 => end,
-                    BinaryOperatorKind.LessThanOrEqual when stride > 0 => (long) end + 1,
-                    BinaryOperatorKind.GreaterThan when stride < 0 => end,
-                    BinaryOperatorKind.GreaterThanOrEqual when stride < 0 => (long) end - 1,
+                    BinaryOperatorKind.LessThan when less => end,
+                    BinaryOperatorKind.LessThanOrEqual when less => end + Math.Sign(stride),
+                    BinaryOperatorKind.GreaterThan when !less => end,
+                    BinaryOperatorKind.GreaterThanOrEqual when !less => end + Math.Sign(stride),
                     _ => long.MaxValue
                 };
             }
