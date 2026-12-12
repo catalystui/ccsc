@@ -130,7 +130,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IExpressionStatementOperation expression:
-                    if (expression.Operation is ISimpleAssignmentOperation assignment && TryTransfer(assignment)) {
+                    if (expression.Operation is ISimpleAssignmentOperation assignment && (_plan.DeadLinks.Contains(assignment) || TryTransfer(assignment))) {
                         break;
                     }
                     if (expression.Operation is ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } copy && _snapshots.Contains(target.Local)) {

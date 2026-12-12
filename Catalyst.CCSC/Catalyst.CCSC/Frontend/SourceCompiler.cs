@@ -28,6 +28,7 @@ namespace Catalyst.CCSC.Frontend {
     internal sealed class ObjectPlan {
         internal readonly List<IOperation> FrameSites = [];
         internal readonly Dictionary<IOperation, IOperation> ReusedSlots = [];
+        internal readonly HashSet<ISimpleAssignmentOperation> DeadLinks = [];
         internal readonly Dictionary<IBinaryOperation, bool> IdentityResults = [];
         internal readonly Dictionary<IInvocationOperation, IBlockOperation> ScalarCalls = [];
         internal readonly Dictionary<IObjectCreationOperation, IBlockOperation> ScalarConstructors = [];
@@ -996,6 +997,58 @@ namespace Catalyst.CCSC.Frontend {
                 return true;
             }
 
+            if (candidates.Count == 0) {
+                return;
+            }
+            // Reference-only cycles with no observable links need no stores.
+            // Walk from observed holders to their potential children. Primitive
+            // field reads and constructor effects remain in ordinary lowering.
+            Dictionary<ILocalSymbol, List<ISimpleAssignmentOperation>> links = new(SymbolEqualityComparer.Default);
+            HashSet<ILocalSymbol> observed = new(SymbolEqualityComparer.Default);
+            foreach (ILocalReferenceOperation use in operations.OfType<ILocalReferenceOperation>()) {
+                if (folded.Contains(use) || !candidates.ContainsKey(use.Local)) {
+                    continue;
+                }
+                if (use.Parent is IFieldReferenceOperation field && field.Instance == use) {
+                    if (SourceCompiler.IsObjectScalar(field.Type!)) {
+                        continue;
+                    }
+                    if (field.Parent is ISimpleAssignmentOperation { IsRef: false, Parent: IExpressionStatementOperation } write && write.Target == field &&
+                        (write.Value is ILocalReferenceOperation { Local.RefKind: RefKind.None } || write.Value.ConstantValue is { HasValue: true, Value: null })) {
+                        if (!links.TryGetValue(use.Local, out List<ISimpleAssignmentOperation>? stores)) {
+                            links.Add(use.Local, stores = []);
+                        }
+                        stores.Add(write);
+                        continue;
+                    }
+                }
+                if (use.Parent is ISimpleAssignmentOperation { IsRef: false, Parent: IExpressionStatementOperation,
+                    Target: IFieldReferenceOperation { Instance: ILocalReferenceOperation holder } } assignment &&
+                    assignment.Value == use && candidates.ContainsKey(holder.Local)) {
+                    continue;
+                }
+                observed.Add(use.Local);
+            }
+            Stack<ILocalSymbol> pending = new(observed);
+            while (pending.TryPop(out ILocalSymbol? holder)) {
+                if (links.TryGetValue(holder, out List<ISimpleAssignmentOperation>? stores)) {
+                    foreach (ISimpleAssignmentOperation store in stores) {
+                        if (store.Value is ILocalReferenceOperation child && observed.Add(child.Local)) {
+                            pending.Push(child.Local);
+                        }
+                    }
+                }
+            }
+            foreach ((ILocalSymbol holder, List<ISimpleAssignmentOperation> stores) in links) {
+                if (!observed.Contains(holder)) {
+                    foreach (ISimpleAssignmentOperation store in stores) {
+                        plan.DeadLinks.Add(store);
+                        folded.Add(((IFieldReferenceOperation) store.Target).Instance!);
+                        folded.Add(store.Value);
+                    }
+                }
+            }
+
             // A conditional reference can select addresses instead of copying
             // values when its only observations are through primitive fields.
             Dictionary<IConditionalOperation, ILocalSymbol> choices = [];
@@ -1230,7 +1283,7 @@ namespace Catalyst.CCSC.Frontend {
                 HashSet<(IOperation, IFieldSymbol)> members = region.Members;
                 bool repeatedMember = false;
                 foreach (ISimpleAssignmentOperation assignment in operations.OfType<ISimpleAssignmentOperation>()) {
-                    if (!canCarry(site, assignment) || !SourceCompiler.IsObject(assignment.Target.Type) || !flow.Value(assignment.Value).Sites.Contains(site)) {
+                    if (plan.DeadLinks.Contains(assignment) || !canCarry(site, assignment) || !SourceCompiler.IsObject(assignment.Target.Type) || !flow.Value(assignment.Value).Sites.Contains(site)) {
                         continue;
                     }
                     if (BindingSymbol(assignment.Target) is { } target) {
@@ -1943,7 +1996,7 @@ namespace Catalyst.CCSC.Frontend {
                 Connect(flow.Value(capture.Receiver), flow.Source(capture));
             }
             foreach (ISimpleAssignmentOperation write in flow.Operations.OfType<ISimpleAssignmentOperation>()) {
-                if (write.Target is IFieldReferenceOperation field && SourceCompiler.IsObject(write.Type)) {
+                if (!plan.DeadLinks.Contains(write) && write.Target is IFieldReferenceOperation field && SourceCompiler.IsObject(write.Type)) {
                     Connect(flow.Value(Receiver(field)), flow.Value(write.Value));
                 }
             }

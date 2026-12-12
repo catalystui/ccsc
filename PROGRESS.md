@@ -170,6 +170,7 @@ The following changes passed Release builds. The execution and measurement resul
 - Scalar field slots now extend through eligible multi-statement receiver methods and read-only static projections with a single object input.
 - Recursive factories may borrow local frame graphs disjoint from the forwarded result. The caller frame stays live throughout the call.
 - Branch comparisons refine bounds on unchanged integer inputs. A join widens to cover all incoming ranges before the compiler sizes the region.
+- A local reachability walk removes unobserved reference stores, including closed cycles between stable locals. Observed components keep their links.
 
 ### Pre-heap scope and limits
 
