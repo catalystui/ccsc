@@ -152,7 +152,7 @@ namespace Catalyst.CCSC.Frontend {
 
             private readonly HashSet<(int Receiver, IFieldSymbol Field, int? Source)> _writes = [];
 
-            // Summarize writes in terms of stable formals (-1 denotes this). Substitution
+            // Summarize writes in terms of incoming identities (-1 denotes this). Substitution
             // at each call preserves argument identity through forwarding methods.
             internal bool SummarizeWrites() {
                 int before = _writes.Count;
@@ -170,27 +170,24 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             internal bool Publish(IOperation? receiver, IFieldSymbol field, IOperation? source) {
-                if (Formal(receiver) is not int destination) {
+                Origins targets = Value(receiver);
+                Origins inputs = Value(source);
+                if (targets.Arguments.Count == 0 || !Incoming(targets) || !Incoming(inputs) || inputs.Arguments.Count == 0 && !inputs.Null) {
                     return false;
                 }
-                int? input = Formal(source);
-                if (input == null && source != null && source.ConstantValue is not { HasValue: true, Value: null }) {
-                    return false;
+                // A conditional alias can denote several incoming objects. Keep
+                // every possible edge, even if that loses branch correlation.
+                foreach (int destination in targets.Arguments) {
+                    if (inputs.Null) {
+                        _writes.Add((destination, field, null));
+                    }
+                    foreach (int input in inputs.Arguments) {
+                        _writes.Add((destination, field, input));
+                    }
                 }
-                _writes.Add((destination, field, input));
                 return true;
-            }
 
-            private int? Formal(IOperation? value) {
-                if (value == null) {
-                    return null;
-                }
-                return Unwrap(value) switch {
-                    IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => -1,
-                    IParameterReferenceOperation p when !Operations.OfType<ISimpleAssignmentOperation>().Any(a =>
-                        SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Target), p.Parameter)) => p.Parameter.Ordinal,
-                    _ => null
-                };
+                static bool Incoming(Origins value) => !value.Unknown && !value.Interior && !value.Static && value.Sites.Count == 0 && value.Reads.Count == 0;
             }
 
             internal void BindCaptures(Dictionary<IMethodSymbol, Flow> flows) {

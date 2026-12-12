@@ -156,6 +156,7 @@ The following changes passed Release builds. The execution and measurement resul
 - A stable field on a materialized frame object can select between two generations without counters, including after a proven helper write.
 - Temporary cross-generation cycles can be cut on different branches and before a `continue`. The proof tracks individual receivers and checks every repeating path.
 - Integer ranges can bound variable loop starts and limits. Sequential storage for an inner graph can be reused when the outermost body clears all surviving local roots before object access. Region capacity remains static.
+- Interprocedural field writes use incoming identities through aliases, conditional choices and reassignment between borrows. The analysis conservatively includes all possible pairings.
 
 ### Open limits
 
