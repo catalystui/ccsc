@@ -39,6 +39,9 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<ISymbol> Owners = new(SymbolEqualityComparer.Default);
             internal int Capacity;
             internal bool Sequential;
+            // One known root can select a free generation directly. Field
+            // owners need metadata because their receiver may vary at run time.
+            internal bool Counted => !Sequential && Capacity > 1 && (Capacity > 2 || Members.Count != 0);
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal ILoopOperation? ResetLoop;

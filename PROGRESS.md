@@ -101,6 +101,8 @@ The bounded graph extension adds caller storage for reachable fresh nodes, disti
 
 [Graphs.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Graphs.cs) exercises fresh children, alternative roots, interior results, forwarded writes, constructor effects and a million graph generations. On macOS ARM64 these positive cases passed at all six optimization levels. The initial extended suite passed 85 tests with two Windows-only skips.
 
+Native boundary cases on macOS ARM64 exercised 255 simultaneous owners with byte counters and 256 with 16-bit counters, including repeated release and reuse.
+
 The current proof covers invocation-private storage. General interprocedural capture, arbitrary cross-generation cycles, mutable sharing across threads, finalization, and exception cleanup remain open. Heap management is outside this pass. See the [language reference](docs/lang/en-US/language-reference/index.md#compiler-directed-object-storage) for the supported rules.
 
 ## Planned features

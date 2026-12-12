@@ -246,6 +246,30 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        [DataRow(255, 8)]
+        [DataRow(256, 16)]
+        public async Task OwnerCountBoundaries(int owners, int bits) {
+            string input = PathInOutput("Boundary.cs");
+            string ir = PathInOutput("boundary.ll");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "boundary.obj" : "boundary.o");
+            System.Text.StringBuilder source = new("class Item { public int Value; } public class Owners { [CCSC.NativeExport(\"boundary\")] public static int Run(int n) {");
+            for (int i = 0; i < owners; i++) {
+                source.Append($"Item x{i} = null;");
+            }
+            source.Append("for (int j = 0; j < n; j++) { Item current = new Item { Value = j };");
+            for (int i = 0; i < owners; i++) {
+                source.Append($"x{i} = current;");
+            }
+            source.Append("} return x0 == null ? -1 : x0.Value; } }");
+            File.WriteAllText(input, source.ToString());
+            Assert.AreEqual(0, await Program.Main([ input, "--emit-ir", ir, "-o", obj ]));
+            Assert.Contains($"region.counts = alloca [{owners + 1} x i{bits}]", File.ReadAllText(ir));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, "extern int boundary(int); int main(void) { return boundary(0) != -1 || boundary(1000) != 999; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         public async Task BoundedOwnershipIrAndLayout() {
             string ir = PathInOutput("lifetimes.ll");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Lifetimes.cs"), "--ir-only", "-o", ir ]));
@@ -262,11 +286,15 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("atomic", text);
                 Assert.DoesNotContain("cmpxchg", text);
                 LLVMValueRef shared = module.GetNamedFunction("shared");
-                Assert.Contains("region.counts = alloca [4 x i32]", shared.PrintToString());
+                Assert.Contains("region.counts = alloca [4 x i8]", shared.PrintToString());
                 Assert.Contains("owners.retain", shared.PrintToString());
                 Assert.Contains("owners.release", shared.PrintToString());
                 Assert.Contains("region.cursor", module.GetNamedFunction("chain").PrintToString());
-                Assert.Contains("region.counts = alloca [3 x i32]", module.GetNamedFunction("cycles").PrintToString());
+                Assert.Contains("owners.overflow", shared.PrintToString());
+                Assert.Contains("owners.underflow", shared.PrintToString());
+                Assert.Contains("region.capacity", shared.PrintToString());
+                Assert.Contains("region.counts = alloca [3 x i8]", module.GetNamedFunction("cycles").PrintToString());
+                Assert.Contains("region.counts = alloca [3 x i8]", module.GetNamedFunction("transfer").PrintToString());
                 Assert.DoesNotContain("region.counts", module.GetNamedFunction("mixed").PrintToString());
                 Assert.DoesNotContain("region.counts", module.GetNamedFunction("unique").PrintToString());
                 Assert.DoesNotContain("region.counts", module.GetNamedFunction("temporary").PrintToString());

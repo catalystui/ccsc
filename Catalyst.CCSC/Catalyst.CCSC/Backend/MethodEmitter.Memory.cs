@@ -48,7 +48,7 @@ namespace Catalyst.CCSC.Backend {
             return values.Length == 0 ? LLVMValueRef.CreateConstNull(layout) : LLVMValueRef.CreateConstNamedStruct(layout, values);
         }
 
-        private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Counts);
+        private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Counts, LLVMTypeRef CountType);
         private readonly Dictionary<ILoopOperation, List<RegionStorage>> _loopRegions = [];
         private readonly Dictionary<IOperation, RegionStorage> _regions = [];
         private readonly Dictionary<ISymbol, List<RegionStorage>> _owningBindings = new(SymbolEqualityComparer.Default);
@@ -69,12 +69,13 @@ namespace Catalyst.CCSC.Backend {
                 LLVMTypeRef array = LLVMTypeRef.CreateArray(layout, (uint) policy.Capacity);
                 LLVMValueRef data = builder.BuildAlloca(array, "region.objects");
                 LLVMValueRef counts = default;
-                if (policy.Capacity > 1 && (policy.Sequential || policy.Capacity > 2 || policy.Owners.FirstOrDefault() is IFieldSymbol)) {
-                    LLVMTypeRef metadata = policy.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(context.Int32Type, (uint) policy.Capacity);
+                LLVMTypeRef countType = policy.Capacity <= 256 ? context.Int8Type : policy.Capacity <= 65536 ? context.Int16Type : context.Int32Type;
+                if (policy.Counted || policy.Sequential && policy.Capacity > 1) {
+                    LLVMTypeRef metadata = policy.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(countType, (uint) policy.Capacity);
                     counts = builder.BuildAlloca(metadata, policy.Sequential ? "region.cursor" : "region.counts");
                     Store(LLVMValueRef.CreateConstNull(metadata), counts);
                 }
-                RegionStorage region = new(policy, layout, data, counts);
+                RegionStorage region = new(policy, layout, data, counts, countType);
                 if (policy.SelectionLoop != null) {
                     if (!_loopRegions.TryGetValue(policy.SelectionLoop, out List<RegionStorage>? selections)) {
                         selections = [];
@@ -125,8 +126,8 @@ namespace Catalyst.CCSC.Backend {
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
                 LLVMBasicBlockRef probe = builder.InsertBlock;
                 LLVMValueRef next = builder.BuildAdd(index, one);
-                LLVMValueRef owners = Load(context.Int32Type, Element(context.Int32Type, region.Counts, index));
-                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, owners, zero), found, search);
+                LLVMValueRef owners = Load(region.CountType, Element(region.CountType, region.Counts, index));
+                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, owners, Index(region.CountType, 0)), found, search);
                 index.AddIncoming([ zero, next ], [ start, probe ], 2);
                 builder.PositionAtEnd(found);
             }
@@ -202,14 +203,14 @@ namespace Catalyst.CCSC.Backend {
             LLVMBasicBlockRef update = Block(retain ? "owners.retain" : "owners.release"), done = Block("owners.next");
             builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, index, Index(context.Int64Type, region.Plan.Capacity)), update, done);
             builder.PositionAtEnd(update);
-            LLVMValueRef address = Element(context.Int32Type, region.Counts, index);
-            LLVMValueRef count = Load(context.Int32Type, address);
+            LLVMValueRef address = Element(region.CountType, region.Counts, index);
+            LLVMValueRef count = Load(region.CountType, address);
             // Capacity reserves one spare generation beyond the maximum owner count.
             LLVMValueRef invalid = retain
-                ? builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, count, Index(context.Int32Type, region.Plan.Capacity - 1))
-                : builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, count, Index(context.Int32Type, 0));
+                ? builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, count, Index(region.CountType, region.Plan.Capacity - 1))
+                : builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, count, Index(region.CountType, 0));
             TrapIf(invalid, retain ? "owners.overflow" : "owners.underflow");
-            Store(retain ? builder.BuildAdd(count, Index(context.Int32Type, 1)) : builder.BuildSub(count, Index(context.Int32Type, 1)), address);
+            Store(retain ? builder.BuildAdd(count, Index(region.CountType, 1)) : builder.BuildSub(count, Index(region.CountType, 1)), address);
             builder.BuildBr(done);
             builder.PositionAtEnd(done);
         }
