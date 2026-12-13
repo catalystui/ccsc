@@ -13,6 +13,18 @@ internal sealed class EntryNode {
     }
 }
 
+internal sealed class Tiny {
+    public byte Value;
+}
+
+internal sealed class Wide {
+    public long Value;
+}
+
+internal sealed class Handle {
+    public EntryNode? Child;
+}
+
 internal sealed class Config {
     public readonly int Code;
     public readonly Config? Parent;
@@ -144,6 +156,124 @@ public static class Stability {
                 head.Next = (seed & 64) == 0 ? fresh : null;
             }
             head = fresh;
+        }
+        return sum;
+    }
+
+    private static int Packed(Tiny a, Wide b, Tiny c) => a.Value + (int) b.Value + c.Value;
+
+    [CCSC.NativeExport("packing")]
+    public static int Packing(int n) {
+        Tiny a = new Tiny { Value = (byte) n };
+        Wide b = new Wide { Value = n };
+        Tiny c = new Tiny { Value = (byte) (n + 1) };
+        return Packed(a, b, c);
+    }
+
+    [CCSC.NativeExport("overlap")]
+    public static int Overlap(int n, uint seed) {
+        EntryNode? a = null, b = null, saved = null, other = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            EntryNode x = new EntryNode { Value = i };
+            EntryNode y = new EntryNode { Value = -i };
+            if ((seed & 64) != 0) {
+                a = x;
+                saved = x;
+            }
+            if ((seed & 128) != 0) {
+                b = y;
+                other = y;
+            }
+            if (a == saved && b != other) {
+                sum++;
+            }
+            if ((seed & 256) != 0) {
+                b = a;
+                a = null;
+            }
+            if (b != null) {
+                sum += b.Value;
+            }
+        }
+        return sum;
+    }
+
+    [CCSC.NativeExport("reset_chain")]
+    public static int ResetChain(int n) {
+        EntryNode? head = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            head = null;
+            int count = (i & 7) + 1;
+            for (int j = 0; j < count; j++) {
+                head = new EntryNode { Value = j, Next = head };
+            }
+            while (head != null) {
+                sum += head.Value;
+                head = head.Next;
+            }
+        }
+        return sum;
+    }
+
+    [CCSC.NativeExport("changing")]
+    public static int Changing(int n, uint seed) {
+        Handle? a = null, b = null;
+        EntryNode? saved = null;
+        int digest = 0;
+        for (int i = 0; i < n; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            EntryNode node = new EntryNode { Value = i };
+            node.Next = node;
+            Handle fresh = new Handle { Child = node };
+            if ((seed & 64) != 0) {
+                a = fresh;
+            }
+            if ((seed & 128) != 0) {
+                b = a;
+            }
+            if (b != null && (seed & 256) != 0) {
+                b.Child = node;
+            }
+            if (a != null && (seed & 512) != 0) {
+                saved = a.Child;
+                a = null;
+            }
+            if ((seed & 1024) != 0) {
+                b = null;
+            }
+            if ((seed & 2048) != 0) {
+                saved = null;
+            }
+            EntryNode? x = a == null ? null : a.Child;
+            EntryNode? y = b == null ? null : b.Child;
+            if (x != null && x.Next != x || y != null && y.Next != y || saved != null && saved.Next != saved) {
+                return -1;
+            }
+            digest = digest * 31 + (x == null ? 1 : x.Value) + (y == null ? 2 : y.Value) +
+                (saved == null ? 3 : saved.Value) + (x == y ? 4 : 0) + (saved == y ? 8 : 0);
+        }
+        return digest;
+    }
+
+    [CCSC.NativeExport("runtime_length")]
+    public static int RuntimeLength(int n) {
+        if (n > 256) {
+            return -1;
+        }
+        EntryNode? head = null;
+        for (int i = 0; i < n; i++) {
+            head = new EntryNode { Value = i, Next = head };
+            if (i == 97 && (n & 1) != 0) {
+                break;
+            }
+        }
+        int sum = 0;
+        while (head != null) {
+            sum += head.Value;
+            head = head.Next;
         }
         return sum;
     }

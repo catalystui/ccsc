@@ -136,4 +136,8 @@ Errors are written to standard error and return a nonzero exit code.
 
 A combined object frame diagnostic means the sum of conservative size bounds for materialized objects, region arrays and bookkeeping exceeds the signed 32-bit portable range. It can reject layouts that would fit a particular target. Passing this check gives no native stack budget guarantee. Scalar locals, explicit `stackalloc`, spills and recursion also consume resources. The target backend determines final layout and stack probing.
 
+For a runtime-sized sequential region the same check uses the proven maximum. The entry block selects a positive extent within that maximum before LLVM computes the target stride. The cursor starts at zero and is checked against the selected extent. A violation traps as an internal capacity failure. There is no fallback allocation or recoverable stack-exhaustion handler. Budget for simultaneous regions, target padding, saved registers, native callees, recursion and reentrant calls. Each activation needs its own storage until it returns. An operating system may terminate a thread or process on stack exhaustion even with correct probing.
+
+An exported parameterless `void` entry has no specified process exit code. The Windows example calls `ExitProcess` explicitly. The Windows-only `WindowsEntryTermination` check compares that path with returning from the entry under a timeout. A cross-compiled return instruction alone cannot establish how the loader and remaining threads behave.
+
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.

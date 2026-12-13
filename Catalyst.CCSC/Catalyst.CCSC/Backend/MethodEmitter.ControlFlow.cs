@@ -55,7 +55,7 @@ namespace Catalyst.CCSC.Backend {
             }
             builder.PositionAtEnd(body);
             foreach (RegionStorage sequential in _regions.Values) {
-                if (sequential.Plan.ResetLoop == loop && sequential.Counts.Handle != 0) {
+                if (sequential.Plan.Lifetime.ResetLoop == loop && sequential.Counts.Handle != 0) {
                     Store(Index(context.Int32Type, 0), sequential.Counts);
                 }
             }

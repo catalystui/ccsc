@@ -49,7 +49,7 @@ namespace Catalyst.CCSC.Backend {
             return values.Length == 0 ? LLVMValueRef.CreateConstNull(layout) : LLVMValueRef.CreateConstNamedStruct(layout, values);
         }
 
-        private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Counts, LLVMTypeRef CountType);
+        private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Capacity, LLVMValueRef Counts, LLVMTypeRef CountType);
         private readonly Dictionary<ILoopOperation, List<RegionStorage>> _loopRegions = [];
         private readonly Dictionary<IOperation, RegionStorage> _regions = [];
         private readonly Dictionary<ObjectPlan.Region, List<LLVMValueRef>> _ownerFields = [];
@@ -68,17 +68,7 @@ namespace Catalyst.CCSC.Backend {
                 if (policy.GroupLoop != null && policy.Sites[0] != site) {
                     continue;
                 }
-                LLVMTypeRef layout = policy.GroupLoop != null ? context.GetStructType(policy.Sites.Select(SiteLayout).ToArray(), false) : SiteLayout(site);
-                LLVMTypeRef array = LLVMTypeRef.CreateArray(layout, (uint) policy.Capacity);
-                LLVMValueRef data = builder.BuildAlloca(array, "region.objects");
-                LLVMValueRef counts = default;
-                LLVMTypeRef countType = policy.CounterBytes == 1 ? context.Int8Type : policy.CounterBytes == 2 ? context.Int16Type : context.Int32Type;
-                if (policy.MetadataBytes != 0) {
-                    LLVMTypeRef metadata = policy.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(countType, (uint) policy.Capacity);
-                    counts = builder.BuildAlloca(metadata, policy.Sequential ? "region.cursor" : "region.counts");
-                    Store(LLVMValueRef.CreateConstNull(metadata), counts);
-                }
-                RegionStorage region = new(policy, layout, data, counts, countType);
+                RegionStorage region = AcquireRegion(site, policy);
                 if (policy.SelectionLoop != null) {
                     if (!_loopRegions.TryGetValue(policy.SelectionLoop, out List<RegionStorage>? selections)) {
                         selections = [];
@@ -88,8 +78,8 @@ namespace Catalyst.CCSC.Backend {
                 } else {
                     _regions.Add(site, region);
                 }
-                if (!policy.Sequential) {
-                    foreach (ISymbol owner in policy.Owners) {
+                if (!policy.Lifetime.Sequential) {
+                    foreach (ISymbol owner in policy.Lifetime.Owners) {
                         if (!_owningBindings.TryGetValue(owner, out List<RegionStorage>? regions)) {
                             regions = [];
                             _owningBindings.Add(owner, regions);
@@ -98,6 +88,32 @@ namespace Catalyst.CCSC.Backend {
                     }
                 }
             }
+        }
+
+        private RegionStorage AcquireRegion(IOperation site, ObjectPlan.Region policy) {
+            LLVMTypeRef layout = policy.GroupLoop != null ? context.GetStructType(policy.Sites.Select(SiteLayout).ToArray(), false) : SiteLayout(site);
+            LLVMValueRef capacity = Index(context.Int32Type, policy.Capacity);
+            LLVMValueRef data;
+            if (policy.Extent is { } parameter) {
+                // The guard may exit before reaching the loop. Never use an
+                // unchecked argument for the entry-block allocation.
+                LLVMValueRef count = function.GetParam((uint) parameter.Ordinal);
+                LLVMValueRef one = Index(context.Int32Type, 1);
+                LLVMValueRef valid = builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, builder.BuildSub(count, one), capacity);
+                capacity = builder.BuildSelect(valid, count, one);
+                data = builder.BuildArrayAlloca(layout, capacity, "region.objects");
+            } else {
+                LLVMTypeRef array = LLVMTypeRef.CreateArray(layout, (uint) policy.Capacity);
+                data = builder.BuildAlloca(array, "region.objects");
+            }
+            LLVMValueRef counts = default;
+            LLVMTypeRef countType = policy.CounterBytes == 1 ? context.Int8Type : policy.CounterBytes == 2 ? context.Int16Type : context.Int32Type;
+            if (policy.MetadataBytes != 0) {
+                LLVMTypeRef metadata = policy.Lifetime.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(countType, (uint) policy.Capacity);
+                counts = builder.BuildAlloca(metadata, policy.Lifetime.Sequential ? "region.cursor" : "region.counts");
+                Store(LLVMValueRef.CreateConstNull(metadata), counts);
+            }
+            return new(policy, layout, data, capacity, counts, countType);
         }
 
         private LLVMValueRef Destination(IOperation site) {
@@ -113,16 +129,16 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMValueRef zero = Index(context.Int32Type, 0), one = Index(context.Int32Type, 1);
             LLVMValueRef index;
-            if (region.Plan.Sequential) {
+            if (region.Plan.Lifetime.Sequential) {
                 index = Load(context.Int32Type, region.Counts);
-                TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
+                TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, region.Capacity), "region.capacity");
                 LLVMValueRef next = builder.BuildAdd(index, one);
-                if (region.Plan.Circular) {
-                    next = builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, next, Index(context.Int32Type, region.Plan.Capacity)), zero, next);
+                if (region.Plan.Lifetime.Release == ObjectPlan.Reclamation.SlidingWindow) {
+                    next = builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, next, region.Capacity), zero, next);
                 }
                 Store(next, region.Counts);
-            } else if (region.Counts.Handle == 0 && region.Plan.Capacity == 2) {
-                LLVMValueRef owner = _ownerFields.TryGetValue(region.Plan, out List<LLVMValueRef>? fields) ? fields.Single() : slots[region.Plan.Owners.Single()];
+            } else if (region.Counts.Handle == 0 && region.Plan.Capacity == 2 && region.Plan.Lifetime.RootFields.Count == 0) {
+                LLVMValueRef owner = _ownerFields.TryGetValue(region.Plan, out List<LLVMValueRef>? fields) ? fields.Single() : slots[region.Plan.Lifetime.Owners.Single()];
                 LLVMValueRef current = Load(Pointer, owner);
                 LLVMValueRef delta = builder.BuildSub(builder.BuildPtrToInt(current, context.Int64Type), builder.BuildPtrToInt(region.Data, context.Int64Type));
                 index = builder.BuildZExt(builder.BuildICmp(LLVMIntPredicate.LLVMIntULT, delta, region.Layout.SizeOf), context.Int32Type);
@@ -130,11 +146,14 @@ namespace Catalyst.CCSC.Backend {
                 // Snapshot only this group's external owners before the search.
                 // Interior pointers anywhere in a generation protect the unit.
                 List<LLVMValueRef> occupied = [];
-                if (region.Plan.ObserveFields) {
+                if (region.Plan.Lifetime.ObserveRoots) {
+                    foreach ((ILocalSymbol root, IFieldSymbol field) in region.Plan.Lifetime.RootFields) {
+                        occupied.Add(OwnerIndex(region, ReadRootField(root, field)));
+                    }
                     foreach (LLVMValueRef address in _ownerFields[region.Plan]) {
                         occupied.Add(OwnerIndex(region, Load(Pointer, address)));
                     }
-                    foreach (ISymbol binding in region.Plan.Owners) {
+                    foreach (ISymbol binding in region.Plan.Lifetime.Owners) {
                         if (binding is not IFieldSymbol) {
                             occupied.Add(OwnerIndex(region, Load(Pointer, slots[binding])));
                         }
@@ -143,7 +162,7 @@ namespace Catalyst.CCSC.Backend {
                 // A single SSA mask avoids comparing every owner at every
                 // probe. Wider groups retain the direct comparison fallback.
                 LLVMValueRef mask = default;
-                if (region.Plan.ObserveFields && region.Plan.Capacity <= 64) {
+                if (region.Plan.Lifetime.ObserveRoots && region.Plan.FitsOccupancyMask) {
                     LLVMValueRef none = Index(context.Int64Type, 0), bit = Index(context.Int64Type, 1);
                     mask = none;
                     foreach (LLVMValueRef owner in occupied) {
@@ -158,14 +177,14 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildBr(search);
                 builder.PositionAtEnd(search);
                 index = builder.BuildPhi(context.Int32Type);
-                TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, Index(context.Int32Type, region.Plan.Capacity)), "region.capacity");
+                TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, region.Capacity), "region.capacity");
                 LLVMBasicBlockRef probe = builder.InsertBlock;
                 LLVMValueRef next = builder.BuildAdd(index, one);
                 LLVMValueRef available;
                 if (mask.Handle != 0) {
                     LLVMValueRef bit = builder.BuildShl(Index(context.Int64Type, 1), builder.BuildZExt(index, context.Int64Type));
                     available = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, builder.BuildAnd(mask, bit), Index(context.Int64Type, 0));
-                } else if (region.Plan.ObserveFields) {
+                } else if (region.Plan.Lifetime.ObserveRoots) {
                     LLVMValueRef candidate = builder.BuildZExt(index, context.Int64Type);
                     available = Index(context.Int1Type, 1);
                     foreach (LLVMValueRef owner in occupied) {
@@ -182,6 +201,21 @@ namespace Catalyst.CCSC.Backend {
             return Element(region.Layout, region.Data, index);
         }
 
+        private LLVMValueRef ReadRootField(ILocalSymbol root, IFieldSymbol field) {
+            LLVMValueRef holder = Load(Pointer, slots[root]);
+            LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
+            LLVMBasicBlockRef start = builder.InsertBlock, read = Block("region.read"), done = Block("region.root");
+            builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, holder, empty), done, read);
+            builder.PositionAtEnd(read);
+            LLVMTypeRef layout = Layout(root.Type, root.DeclaringSyntaxReferences[0].GetSyntax());
+            LLVMValueRef value = Load(Pointer, MemberAddress(layout, holder, _fieldIndices[field]));
+            builder.BuildBr(done);
+            builder.PositionAtEnd(done);
+            LLVMValueRef result = builder.BuildPhi(Pointer);
+            result.AddIncoming([ empty, value ], [ start, read ], 2);
+            return result;
+        }
+
         private void EndBindings(IOperation edge) {
             if (_plan.EndBindings.TryGetValue(edge, out List<ILocalSymbol>? locals)) {
                 foreach (ILocalSymbol local in locals) {
@@ -196,13 +230,13 @@ namespace Catalyst.CCSC.Backend {
                 assignment is not { IsRef: false, Target: ILocalReferenceOperation to, Value: ILocalReferenceOperation from } ||
                 SymbolEqualityComparer.Default.Equals(to.Local, from.Local) ||
                 !_owningBindings.TryGetValue(from.Local, out List<RegionStorage>? sources) || !_owningBindings.TryGetValue(to.Local, out List<RegionStorage>? targets) ||
-                !sources.Any(r => r.Plan.Counted) || !sources.All(targets.Contains)) {
+                !sources.Any(r => r.Plan.Lifetime.Counted) || !sources.All(targets.Contains)) {
                 return false;
             }
             LLVMValueRef old = Load(Pointer, slots[to.Local]);
             LLVMValueRef value = Load(Pointer, slots[from.Local]);
             foreach (RegionStorage region in targets) {
-                if (!region.Plan.Counted) {
+                if (!region.Plan.Lifetime.Counted) {
                     continue;
                 }
                 if (sources.Contains(region)) {
@@ -364,12 +398,12 @@ namespace Catalyst.CCSC.Backend {
                 _objectStorage[site] = _objectStorage[slot];
             }
             foreach (ObjectPlan.Region region in plan.Regions.Values.Distinct()) {
-                if (region.ScalarHolder == null && !region.ObserveFields) {
+                if (region.Lifetime.ScalarHolder == null && !region.Lifetime.ObserveRoots) {
                     continue;
                 }
                 List<LLVMValueRef> addresses = [];
-                foreach ((IOperation holder, IFieldSymbol field) in region.Members) {
-                    LLVMValueRef address = region.ScalarHolder is { } local ? _scalarFields[local][field] :
+                foreach ((IOperation holder, IFieldSymbol field) in region.Lifetime.Members) {
+                    LLVMValueRef address = region.Lifetime.ScalarHolder is { } local ? _scalarFields[local][field] :
                         MemberAddress(SiteLayout(holder), _objectStorage[holder], _fieldIndices[field]);
                     // Selection may precede a conditional declaration of the holder.
                     Store(LLVMValueRef.CreateConstNull(Pointer), address);

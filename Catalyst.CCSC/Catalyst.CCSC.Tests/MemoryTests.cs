@@ -153,6 +153,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { C next; static void Bad(int n) { C x=null; while(n-->0) { C y=new C{next=x}; if(x!=null && n>1)x.next=null; x=y; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad() { C a=null,b=null; for(int i=0;i<150000000;i++) { a=new C{next=a}; b=new C{next=b}; } } }", "combined object frame", "CCSC1002")]
         [DataRow("class C { static readonly C First=Second; static readonly C Second=new C(); }", "immutable object", "CCSC1001")]
+        [DataRow("class C { C next; static void Bad(int n) { C h=null; while(n-->0) { C a=new C {next=h}; C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -315,9 +316,10 @@ namespace Catalyst.CCSC.Tests {
                         Graphs.NestedGraphs(n), Graphs.Bounded(n), Graphs.SeparateGroups(n), Graphs.Wrapped(n),
                         Graphs.Overwrite(n), Graphs.RecursiveGraph(n), Graphs.Branches(n), Graphs.SlidingCycle(n), Graphs.Churn(n, seed),
                         Stability.Projection(n), Stability.Unobserved(n), Stability.Provenance(n), Stability.Configuration(n),
-                        Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed)
+                        Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed), Stability.RuntimeLength(n), Stability.Changing(n, seed),
+                        Stability.Packing(n), Stability.Overlap(n, seed), Stability.ResetChain(n)
                     ];
-                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n)];
+                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n), Stability.Changing(n, seed)];
                 }
                 """;
             CSharpCompilation compilation = CSharpCompilation.Create("OwnershipOracle",
@@ -344,23 +346,26 @@ namespace Catalyst.CCSC.Tests {
                 extern int graphs(int), loop_scope(int), field_owner(int), snapshots(int), graph_loop(int), nested_graphs(int),
                     bounded(int), separate_groups(int), wrapped(int), overwrite(int), recursive_graph(int), branches(int), sliding_cycle(int),
                     churn(int,unsigned), projection(int), unobserved(int), provenance(int), configuration(int), observe(int,unsigned),
-                    window(int,unsigned), ranges(int), copies(int,unsigned);
-                static int results[4][3];
+                    window(int,unsigned), ranges(int), copies(int,unsigned), runtime_length(int), changing(int,unsigned), packing(int), overlap(int,unsigned), reset_chain(int);
+                static int results[4][4];
                 static WORKER run(void *arg) {
                     int k = (int)(uintptr_t)arg, n = 500000 + k;
                     results[k][0] = window(n, k);
                     results[k][1] = observe(n, k);
                     results[k][2] = configuration(n);
+                    results[k][3] = changing(n, k);
                     return 0;
                 }
                 int main(void) {
+                    if (runtime_length(INT32_MIN)!=0 || runtime_length(INT32_MAX)!=-1 || runtime_length(256)!=32640) return 3;
                     unsigned seed = 1847;
                     for (int i = 0; i < 4096; ++i) {
                         seed = seed * 1664525u + 1013904223u;
                         int n = (int)((seed >> 8) % 562) - 50;
                         int values[] = {graphs(n),loop_scope(n),field_owner(n),snapshots(n),graph_loop(n),nested_graphs(n),bounded(n),
                             separate_groups(n),wrapped(n),overwrite(n),recursive_graph(n),branches(n),sliding_cycle(n),churn(n,seed),
-                            projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed)};
+                            projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed),runtime_length(n),changing(n,seed),
+                            packing(n),overlap(n,seed),reset_chain(n)};
                         for (size_t j = 0; j < sizeof(values)/sizeof(values[0]); ++j) printf("%d%c",values[j],j+1==sizeof(values)/sizeof(values[0])?'\n':' ');
                     }
                 #ifdef _WIN32
@@ -373,7 +378,7 @@ namespace Catalyst.CCSC.Tests {
                     for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,run,(void*)i)) return 1;
                     for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
                 #endif
-                    for (int i=0;i<4;i++) printf("%d %d %d\n", results[i][0],results[i][1],results[i][2]);
+                    for (int i=0;i<4;i++) printf("%d %d %d %d\n", results[i][0],results[i][1],results[i][2],results[i][3]);
                     return 0;
                 }
                 """);
@@ -404,8 +409,19 @@ namespace Catalyst.CCSC.Tests {
                 Assert.Contains("select i1", Function("projection"));
                 Assert.DoesNotContain("object.", Function("unobserved"));
                 Assert.DoesNotContain("region.", Function("copies"));
+                Assert.Contains("region.objects = alloca { i32, ptr }, i32 %", Function("runtime_length"));
                 Assert.Contains("region.objects = alloca [18 x", Function("ranges"));
                 Assert.Contains("region.objects = alloca [3 x", Function("window"));
+                Assert.Contains("region.objects = alloca [8 x", Function("reset_chain"));
+                Assert.Contains("region.counts", Function("overlap"));
+                LLVMTypeRef packed = module.GetNamedFunction("packing").EntryBasicBlock.FirstInstruction.AllocatedType;
+                Assert.AreEqual(8UL, module.DataLayoutObject.OffsetOfElement(packed, 1));
+                Assert.AreEqual(bits == 32 ? 12UL : 16UL, module.DataLayoutObject.ABISizeOfType(packed));
+                Assert.Contains("region.root", Function("changing"));
+                Assert.Contains("region.objects = alloca [4 x", Function("changing"));
+                Assert.DoesNotContain("region.cursor", Function("changing"));
+                Assert.DoesNotContain("region.counts", Function("changing"));
+                Assert.DoesNotContain("region.root", Function("projection"));
                 Assert.Contains("shl i64", Function("observe"));
                 Assert.DoesNotContain("region.counts", Function("observe"));
                 Assert.Contains("@ccsc.static.Root", module.GetNamedGlobal("ccsc.static.Linked").PrintToString());
