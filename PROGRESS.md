@@ -381,7 +381,99 @@ foreach ($level in "O2", "Oz", "O0", "O1", "O3", "Os") {
 
 A temporary tree whose nodes die with a call can use frame storage. A bounded tree returned by a factory can use a caller destination. A recursive rebuild that may still borrow that destination has an unresolved lifetime hazard. A traversal that follows an unproven nullable link lacks a safe dereference proof. A bounded collection with opaque updates may have enough slots but lack a complete root map. None of those failures establishes a need for more bytes. Conversely, an independently retained mutable result that must survive every available activation needs another owner with sufficiently long-lived backing. Publishing it through a native interface would separately require an ABI and release contract.
 
-Heap work remains deferred. A growable provider would address variable live demand and independently lived objects. It would still need correct reachability, ownership transfer, failure handling and reclamation. The analysis and storage decisions are described in the [architecture notes](docs/lang/en-US/assumptions/index.md#execution-and-memory).
+Heap work was deferred at this milestone. The next section records the subsequent implementation. The analysis and storage decisions are described in the [architecture notes](docs/lang/en-US/assumptions/index.md#execution-and-memory).
+
+## On-demand heap storage from `cc4af57`
+
+CCSC now selects native backing for a subset of graphs that retain construction history. The [language reference](docs/lang/en-US/language-reference/index.md#dynamic-object-storage) describes eligibility and [compiler reference](docs/lang/en-US/compiler-reference/index.md#dynamic-storage-linkage) specifies the portable provider contract. The [architecture notes](docs/lang/en-US/assumptions/index.md#additional-backing-storage) describe lifetime and storage responsibilities.
+
+### Selection and limitations
+
+A cross-iteration edge that can return to its holder can keep many generations live. Existing elimination, scalar, caller, frame and bounded reuse proofs run first. For supported outermost loops the remaining choice is one lazy allocation for a proven exact indexing range or a series of nonmoving blocks for incremental construction. The exact case uses the original induction variable. A positive lower-bound guard that leaves the whole positive int range can still select dynamic storage. A later direct update of the limit outside the loop no longer forces incremental growth. Escaped limits still prevent that optimization.
+
+A local graph needs an observable reference after the loop and a common release scope. An eligible factory can return an independently allocated chain to a nonrepeating call site. The receiving invocation owns the backing even after it loses the original root. Each normal exit evaluates its result before releasing its owned blocks. Null owner cells make skipped calls safe. No per-object ownership metadata, independent counts or cycle collector is required for these lifetimes. Shared aliases, cyclic components and references into longer-lived storage remain valid through that scope.
+
+This milestone does not provide arbitrary individual release, an unbounded reference-count representation or general dynamic cycle collection. Repeated receiving sites, forwarding a transferred result, unresolved escapes and several nested or multi-site factory cases remain conservative errors. Some programs can retain unreachable nodes until the owning call exits. An invocation that never exits cannot rely on scope release to recycle them. Additional providers cannot replace missing lifetime proofs. Mutable cross-thread ownership, composite native object signatures, finalizers and exceptions remain unsupported.
+
+Allocation failure, an unrepresentable extent and a reported Windows release failure take an isolated terminal trap path. The process does not recover or unwind. A permanent failure policy remains an owner decision. A recoverable alternative would need explicit semantics for signaling failure and disposing partially constructed regions without repeating effects. No public allocation API was added.
+
+### CATMMLIB investigation
+
+Reviewed the [Catalyst Core sources at a96b6bc](https://github.com/catalystui/lib-core-c/tree/a96b6bc), including the public and internal headers, common allocator, Win32, Darwin and Linux backends, API reference, correctness tests and performance driver. The Apache-2.0 implementation separates backing from policy. Its power-of-two classes, partially filled lists, lazy slots, reusable free slots and surplus-empty-slab release serve clients that can release and resize individual allocations. Its platform paths include the process heap, Mach VM and anonymous mappings.
+
+CCSC already knows the target stride and release scope. It uses lazy slot initialization and direct acquisition without copying Core source, importing CATMMLIB or maintaining global size classes. A process allocator handles cross-thread allocator safety. For a common lifetime, growing per-site blocks avoid allocator lookup per node, in-place resize requirements and synchronization between unrelated invocations. Individual VM mappings would impose page granularity even for small graphs. The experiments below compare direct allocation with a local CATMMLIB build. They do not establish a universally fastest provider.
+
+### Verification
+
+- The unchanged baseline passed 112 tests. Final Release builds from the checkout and a clean source archive produced zero warnings and errors. Each suite passed 131 tests with zero failures and three Windows-only skips. The new tests include target binding, unused private allocation, a positive range guard, rejected transfers and [native input reversal](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HeapInput.cs).
+- Native execution on Apple M4 Max, macOS 27.2.1 ARM64, covered O0, O1, O2, O3, Os and Oz. The [heap fixture](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Heap.cs) added 172,032 deterministic .NET comparisons across seven results and 4,096 inputs at each level. Including the previous 786,552 gives 958,584 .NET comparisons plus 24,480 independent graph-model checks. Four concurrent workers each exercised both allocation paths. A separate native callback driver verified each of one million non-replayable values in reverse order per level.
+- [VerifyHeap.ps1](Catalyst.CCSC/Catalyst.CCSC.Tests/VerifyHeap.ps1) redirects only a private copy of portable IR to a [guarded provider](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HeapProvider.c). LLVM O0 and O2 each checked 4,096 lengths and 12 injected allocation failures including partial growth. Checks include alignment, guard bytes, exact requested sizes, expected acquisition counts, release-family membership and zero outstanding allocations after normal exits. On injected failure the harness intercepts the trap and disposes the abandoned test blocks. Production never returns from that path. A separate LLVM 23 AddressSanitizer run on instrumented IR and provider also passed.
+- Independent LLVM assembly and verification covered 16 modules, two pointer layouts and 48 cross-target objects for i386 Linux, x64 Linux and x64 Windows. These objects come from portable IR and can still reference the portable provider names. Separate tests verify the bound Windows x64 and 32-/64-bit Unix IR. Native Windows and Linux linking and execution were unavailable. Windows entry termination remains unresolved. The committed test was skipped. Windows executable linkage still uses an explicit entry, no default CRT, stack probing and unwind information.
+- All 24 pairs of portable IR and host objects for OwnershipBench, Stability, Reachability and HelloWorldWindows matched `cc4af57` byte for byte at all six levels. The Windows example's host Oz object remained 1,072 bytes. No current PE size or Windows loader result is claimed. Heap-free regression checks also cover primitive code, local objects, bounded regions, factory graphs and an unreachable private builder.
+
+### Heap measurements
+
+.NET SDK 11.0.101, LLVM 23.1.6, Apple clang 21.0.0. Native drivers used `cc -O2` and libSystem. The [small module](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HeapExtent.cs) has one exported exact-chain method. The full module contains the seven heap workloads and internal helpers. Sizes below are bytes. Instruction counts are static ARM64 instructions across each object. Linked sizes include the [C driver](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HeapBench.c). Timing columns show the full driver in ns per constructed node at 32,768 nodes per call.
+
+| Level | Small object | Instructions | Small driver | Full object | Instructions | Full driver | Exact ns | Growing ns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| O0 | 1104 | 90 | 33736 | 6312 | 1050 | 34152 | 3.740 | 4.801 |
+| O1 | 632 | 50 | 33736 | 3232 | 614 | 34008 | 1.636 | 1.801 |
+| O2 | 616 | 45 | 33736 | 2936 | 545 | 34008 | 1.647 | 1.774 |
+| O3 | 632 | 50 | 33736 | 2976 | 555 | 34008 | 1.633 | 1.801 |
+| Os | 616 | 45 | 33736 | 2904 | 537 | 34008 | 1.894 | 2.039 |
+| Oz | 592 | 39 | 33736 | 3088 | 476 | 34280 | 1.948 | 2.042 |
+
+The small O2 object contained 180 bytes of text, two branch relocations and no data sections. Its only undefined symbols were malloc and free. Full O2 object inspection and the linker map showed the same backing symbols and no embedded pool or collector. O2 compiler wall time and peak RSS over five fresh invocations including IR output had medians of 0.60 s and 140,738,560 bytes for the small input and 0.71 s and 150,536,192 bytes for the full input.
+
+The following local samples use seven batches of 1,048,576 nodes at each length. Values are medians in ns per node. The C control uses the same layouts and strategies, with either malloc/free or the existing local Apple ARM64 release archive of CATMMLIB. The NativeAOT comparison compiles the same Heap.cs with a stub for the export attribute and a Stopwatch driver. It uses conventional individual managed objects and GC. C-based drivers measure process CPU time and NativeAOT measures elapsed time. The executables contain different drivers, and the measurements include construction, traversal and any reclamation during the timed work. Small differences are inconclusive.
+
+| O2 or Release | Exact 1 | Growing 1 | Exact 32,768 | Growing 32,768 | Executable bytes | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CCSC | 20.152 | 20.496 | 1.647 | 1.774 | 34,008 | 2,883,584 |
+| C | 20.076 | 20.950 | 1.718 | 1.792 | 33,808 | 4,161,536 |
+| C with CATMMLIB | 12.221 | 15.050 | 3.434 | 3.027 | 34,392 | 2,818,048 |
+| .NET NativeAOT | 5.987 | 5.925 | 8.130 | 7.915 | 1,450,776 | 20,217,856 |
+
+The pool and managed alternatives were faster for the single-node samples. For the larger lists, compiler-selected regions approached the C control and reduced acquisition frequency. An exact 32,768-node list uses 786,432 bytes in one request. Growth uses 16 requests with 65,535 slots and 128 bytes of links, or 1,572,968 requested bytes. Capacity is nearly twice the live payload immediately after this growth step. This tradeoff preserves identity without copying. No heap workload in this group emits reference-count updates or atomic ownership operations.
+
+A separate macOS provider probe recorded 786,432 and 1,662,960 aggregate usable bytes respectively via malloc_size. The median interval from entering the first release through the last free over 1,001 calls was 166 and 875 ns respectively, including timing overhead. Single-node requests were 24 and 32 bytes, both rounded to 32 by the allocator, with a 41 ns median release interval. These samples measure request slack and allocator rounding. They do not measure external fragmentation, allocator-private bookkeeping or tail latency.
+
+### Reproduction
+
+Run on macOS ARM64 from the repository root with PowerShell 7.3 or later, the host C toolchain and LLVM 23 on PATH. The guarded provider fixture expects the tested 64-bit layout. The optional C control can also be built with `-DCATMM`, the Core include and generated configuration directories, and a compatible libcatmm archive. Core is unnecessary for CCSC builds and generated applications.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+$tests = "Catalyst.CCSC/Catalyst.CCSC.Tests"
+$programs = "$tests/Programs"
+$d = "artifacts/heap"
+$compiler = "artifacts/bin/Catalyst.CCSC/release/ccsc"
+New-Item -ItemType Directory -Force $d | Out-Null
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $tests -c Release --no-build
+pwsh -NoProfile -File "$tests/VerifyPortable.ps1"
+pwsh -NoProfile -File "$tests/VerifyHeap.ps1"
+foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
+    foreach ($inputName in "Heap", "HeapExtent") {
+        $small = $inputName -eq "HeapExtent"
+        $tag = if ($small) { "tiny" } else { "heap" }
+        $extra = @()
+        if ($small) { $extra += "-DEXACT_ONLY" }
+        $out = "$d/$tag-$level"
+        & /usr/bin/time -l $compiler "$programs/$inputName.cs" "-$level" --emit-ir "$out.ll" -o "$out.o"
+        & /usr/bin/cc -O2 @extra "$programs/HeapBench.c" "$out.o" "-Wl,-map,$out.map" -o $out
+        & /usr/bin/time -l $out
+        & /usr/bin/wc -c "$out.o" $out
+        llvm-objdump -d -h -r "$out.o" > "$out.inspection"
+        & /usr/bin/nm -u "$out.o"
+        & /usr/bin/otool -L $out
+    }
+}
+& /usr/bin/cc -O2 -DREFERENCE_C "$programs/HeapBench.c" -o "$d/C"
+& /usr/bin/time -l "$d/C"
+```
 
 ## Planned features
 

@@ -49,6 +49,11 @@ namespace Catalyst.CCSC.Backend {
             return values.Length == 0 ? LLVMValueRef.CreateConstNull(layout) : LLVMValueRef.CreateConstNamedStruct(layout, values);
         }
 
+        private sealed record DynamicStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Head, LLVMValueRef Used, LLVMValueRef Limit);
+        private readonly Dictionary<IOperation, DynamicStorage> _dynamic = [];
+        private readonly List<(LLVMValueRef Head, ObjectPlan.Backing Storage)> _ownedBlocks = [];
+        private LLVMValueRef _acquire, _release;
+
         private sealed record RegionStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Data, LLVMValueRef Capacity, LLVMValueRef Counts, LLVMTypeRef CountType);
         private readonly Dictionary<ILoopOperation, List<RegionStorage>> _loopRegions = [];
         private readonly Dictionary<IOperation, RegionStorage> _observedSites = [];
@@ -62,6 +67,18 @@ namespace Catalyst.CCSC.Backend {
         private LLVMValueRef Element(LLVMTypeRef element, LLVMValueRef address, LLVMValueRef index) => builder.BuildGEP2(element, address, [ index ]);
 
         private void PrepareRegions(ObjectPlan plan) {
+            _dynamic.Clear();
+            _ownedBlocks.Clear();
+            if (_acquire.Handle == 0 && (plan.Received.Count != 0 || plan.Regions.Values.Any(r => r.Storage != ObjectPlan.Backing.Frame))) {
+                _acquire = module.AddFunction("ccsc.heap.acquire", LLVMTypeRef.CreateFunction(Pointer, [ context.Int64Type ]));
+                _release = module.AddFunction("ccsc.heap.release", LLVMTypeRef.CreateFunction(context.VoidType, [ Pointer ]));
+            }
+            foreach ((IInvocationOperation call, ObjectPlan.Backing storage) in plan.Received) {
+                LLVMValueRef owner = builder.BuildAlloca(Pointer, "heap.owner");
+                Store(LLVMValueRef.CreateConstNull(Pointer), owner);
+                _objectStorage.Add(call, owner);
+                _ownedBlocks.Add((owner, storage));
+            }
             _regions.Clear();
             _observedSites.Clear();
             _rootValues.Clear();
@@ -69,6 +86,23 @@ namespace Catalyst.CCSC.Backend {
             _loopRegions.Clear();
             _owningBindings.Clear();
             foreach ((IOperation site, ObjectPlan.Region policy) in plan.Regions) {
+                if (policy.Storage != ObjectPlan.Backing.Frame) {
+                    LLVMValueRef head = _resultStorage;
+                    if (policy != plan.Transferred) {
+                        head = builder.BuildAlloca(Pointer, "heap.head");
+                        _ownedBlocks.Add((head, policy.Storage));
+                    }
+                    Store(LLVMValueRef.CreateConstNull(Pointer), head);
+                    LLVMValueRef used = default, limit = default;
+                    if (policy.Storage == ObjectPlan.Backing.Growing) {
+                        used = builder.BuildAlloca(context.Int32Type, "heap.used");
+                        limit = builder.BuildAlloca(context.Int32Type, "heap.limit");
+                        Store(Index(context.Int32Type, 0), used);
+                        Store(Index(context.Int32Type, 0), limit);
+                    }
+                    _dynamic.Add(site, new(policy, SiteLayout(site), head, used, limit));
+                    continue;
+                }
                 if (policy.ExtentLoop != null || policy.GroupLoop != null && policy.Sites[0] != site) {
                     continue;
                 }
@@ -124,10 +158,94 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private LLVMValueRef Destination(IOperation site) {
+            if (_dynamic.TryGetValue(site, out DynamicStorage? storage)) {
+                return Reserve(storage);
+            }
             if (!_regions.TryGetValue(site, out RegionStorage? region)) {
                 return _objectStorage[site];
             }
             return SelectStorage(region);
+        }
+
+        // Allocation is lazy even for a known extent. A skipped construction
+        // or a zero-trip loop must not touch the native provider.
+        private LLVMValueRef Reserve(DynamicStorage storage) {
+            LLVMValueRef zero = Index(context.Int32Type, 0), one = Index(context.Int32Type, 1);
+            bool growing = storage.Plan.Storage == ObjectPlan.Backing.Growing;
+            LLVMValueRef previous = Load(Pointer, storage.Head);
+            LLVMValueRef used = default, limit = default;
+            LLVMValueRef need;
+            if (growing) {
+                used = Load(context.Int32Type, storage.Used);
+                limit = Load(context.Int32Type, storage.Limit);
+                need = builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, used, limit);
+            } else {
+                need = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, previous, LLVMValueRef.CreateConstNull(Pointer));
+            }
+            LLVMBasicBlockRef start = builder.InsertBlock, acquire = Block("heap.acquire"), ready = Block("heap.ready");
+            builder.BuildCondBr(need, acquire, ready);
+            builder.PositionAtEnd(acquire);
+            LLVMValueRef count;
+            if (growing) {
+                LLVMValueRef maximum = Index(context.Int32Type, storage.Plan.Capacity);
+                LLVMValueRef doubled = builder.BuildAdd(limit, limit);
+                LLVMValueRef bounded = builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, doubled, maximum), maximum, doubled);
+                count = builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, limit, zero), one, bounded);
+            } else {
+                count = Expression(storage.Plan.Extent!);
+            }
+            // Signed int counts and a checked portable stride fit the i64
+            // product. A 32-bit consumer must also be able to address it.
+            LLVMValueRef bytes = builder.BuildMul(builder.BuildZExt(count, context.Int64Type), storage.Layout.SizeOf);
+            if (growing) {
+                bytes = builder.BuildAdd(bytes, Index(context.Int64Type, 8));
+            } else {
+                LLVMValueRef small = builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, Pointer.SizeOf, Index(context.Int64Type, 4));
+                LLVMValueRef large = builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, bytes, Index(context.Int64Type, int.MaxValue));
+                TrapIf(builder.BuildAnd(small, large), "heap.size");
+            }
+            LLVMValueRef block = builder.BuildCall2(_acquire.GlobalValueType, _acquire, [ bytes ]);
+            TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, LLVMValueRef.CreateConstNull(Pointer)), "heap.allocation");
+            if (growing) {
+                Store(previous, block);
+                Store(count, storage.Limit);
+            }
+            Store(block, storage.Head);
+            LLVMBasicBlockRef acquired = builder.InsertBlock;
+            builder.BuildBr(ready);
+            builder.PositionAtEnd(ready);
+            LLVMValueRef data = builder.BuildPhi(Pointer);
+            data.AddIncoming([ previous, block ], [ start, acquired ], 2);
+            LLVMValueRef index;
+            if (growing) {
+                index = builder.BuildPhi(context.Int32Type);
+                index.AddIncoming([ used, zero ], [ start, acquired ], 2);
+                Store(builder.BuildAdd(index, one), storage.Used);
+                data = Element(context.Int8Type, data, Index(context.Int32Type, 8));
+            } else {
+                // The induction proof supplies a unique index in [0, count).
+                index = Load(context.Int32Type, slots[storage.Plan.Induction!]);
+            }
+            return Element(storage.Layout, data, index);
+        }
+
+        private void ReleaseRegions() {
+            foreach ((LLVMValueRef head, ObjectPlan.Backing storage) in _ownedBlocks) {
+                bool growing = storage == ObjectPlan.Backing.Growing;
+                LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
+                LLVMBasicBlockRef test = Block("heap.test"), release = Block("heap.release"), done = Block("heap.done");
+                builder.BuildBr(test);
+                builder.PositionAtEnd(test);
+                LLVMValueRef block = Load(Pointer, head);
+                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, empty), done, release);
+                builder.PositionAtEnd(release);
+                if (growing) {
+                    Store(Load(Pointer, block), head);
+                }
+                builder.BuildCall2(_release.GlobalValueType, _release, [ block ]);
+                builder.BuildBr(growing ? test : done);
+                builder.PositionAtEnd(done);
+            }
         }
 
         private LLVMValueRef SelectStorage(RegionStorage region) {
@@ -392,10 +510,10 @@ namespace Catalyst.CCSC.Backend {
             }
             _scalarConstructors = plan.ScalarConstructors;
             _this = symbol.IsStatic ? default : function.GetParam((uint) symbol.Parameters.Length);
-            PrepareRegions(plan);
             _objectStorage.Clear();
             _scalarFields.Clear();
             _resultStorage = NeedsResultStorage(symbol) ? function.GetParam((uint) (symbol.Parameters.Length + (symbol.IsStatic ? 0 : 1))) : default;
+            PrepareRegions(plan);
             foreach (IOperation site in plan.CallerSites) {
                 _objectStorage.Add(site, _resultStorage);
             }

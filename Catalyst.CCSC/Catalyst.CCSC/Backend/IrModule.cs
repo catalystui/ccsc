@@ -76,10 +76,23 @@ namespace Catalyst.CCSC.Backend {
                         emitter.EmitBody(method.Symbol, method.Body, plans[method.Symbol]);
                     }
                 }
-                if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
-                    throw new CompilationError($"error CCSC2002: Invalid LLVM IR: {error}");
+                Verify();
+                // An unreachable internal factory must not pull a provider
+                // into a primitive-only module, including at O0.
+                if (ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0) {
+                    using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
+                    if (!ir.Module.TryRunPasses("globaldce,strip-dead-prototypes", default, options, out string passError)) {
+                        throw new CompilationError($"error CCSC2004: Cannot determine reachable storage support: {passError}");
+                    }
+                    Verify();
                 }
                 return ir;
+
+                void Verify() {
+                    if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
+                        throw new CompilationError($"error CCSC2002: Invalid LLVM IR: {error}");
+                    }
+                }
             } catch {
                 ir.Dispose();
                 throw;

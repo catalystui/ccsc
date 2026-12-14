@@ -79,6 +79,7 @@ namespace Catalyst.CCSC.Backend {
             Statement(body);
             if (builder.InsertBlock.Terminator.Handle == 0) {
                 if (symbol.ReturnsVoid) {
+                    ReleaseRegions();
                     builder.BuildRetVoid();
                 } else {
                     // Roslyn has checked all reachable exits. Only dead code can fall through here.
@@ -147,12 +148,16 @@ namespace Catalyst.CCSC.Backend {
                     break;
                 case IReturnOperation ret:
                     if (ret.ReturnedValue == null) {
+                        ReleaseRegions();
                         builder.BuildRetVoid();
                     } else if (_resultStorage.Handle != 0 && function.ReturnType == context.VoidType) {
                         Expression(ret.ReturnedValue);
+                        ReleaseRegions();
                         builder.BuildRetVoid();
                     } else {
-                        builder.BuildRet(returnsReference ? Address(ret.ReturnedValue) : Expression(ret.ReturnedValue));
+                        LLVMValueRef returned = returnsReference ? Address(ret.ReturnedValue) : Expression(ret.ReturnedValue);
+                        ReleaseRegions();
+                        builder.BuildRet(returned);
                     }
                     break;
                 case IConditionalOperation conditional when conditional.Type == null:

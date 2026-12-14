@@ -34,6 +34,7 @@ namespace Catalyst.CCSC.Backend {
                 LLVMTargetDataRef layout = machine.CreateTargetDataLayout();
                 try {
                     module.DataLayout = layout.StringRepresentation;
+                    BindStorage(module, triple.Contains("windows"), layout.PointerSize);
                 } finally {
                     LLVM.DisposeTargetData(layout);
                 }
@@ -66,6 +67,74 @@ namespace Catalyst.CCSC.Backend {
             }
         }
         
+        // Portable IR has two private C ABI declarations. Bind them only
+        // after target selection, before optimization and executable linkage.
+        internal static void BindStorage(LLVMModuleRef module, bool windows, uint width) {
+            LLVMValueRef acquire = module.GetNamedFunction("ccsc.heap.acquire");
+            if (acquire.Handle == 0) {
+                return;
+            }
+            LLVMValueRef release = module.GetNamedFunction("ccsc.heap.release");
+            LLVMContextRef context = module.Context;
+            LLVMTypeRef pointer = context.CreatePointerType(0);
+            LLVMTypeRef size = width == 8 ? context.Int64Type : context.Int32Type;
+            if (width is not (4 or 8) || windows && width != 8) {
+                throw new CompilationError("error CCSC2001: Unsupported native allocation ABI.");
+            }
+            if (!windows && width == 8 && module.GetNamedFunction("malloc").Handle == 0 && module.GetNamedFunction("free").Handle == 0) {
+                // Both signatures already match the native C ABI.
+                acquire.Name = "malloc";
+                if (release.Handle != 0) {
+                    release.Name = "free";
+                }
+                return;
+            }
+            using LLVMBuilderRef builder = context.CreateBuilder();
+            LLVMValueRef heap = windows ? Import("GetProcessHeap", pointer, []) : default;
+            LLVMValueRef alloc = windows ? Import("HeapAlloc", pointer, [ pointer, context.Int32Type, size ]) : Import("malloc", pointer, [ size ]);
+            LLVMValueRef zero = LLVMValueRef.CreateConstNull(context.Int32Type);
+            acquire.Linkage = LLVMLinkage.LLVMInternalLinkage;
+            builder.PositionAtEnd(context.AppendBasicBlock(acquire, "entry"));
+            LLVMValueRef bytes = acquire.GetParam(0);
+            if (width == 4) {
+                bytes = builder.BuildTrunc(bytes, size);
+            }
+            builder.BuildRet(Call(alloc, bytes));
+            if (release.Handle != 0) {
+                LLVMValueRef free = windows ? Import("HeapFree", context.Int32Type, [ pointer, context.Int32Type, pointer ]) : Import("free", context.VoidType, [ pointer ]);
+                release.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                builder.PositionAtEnd(context.AppendBasicBlock(release, "entry"));
+                LLVMValueRef status = Call(free, release.GetParam(0));
+                if (windows) {
+                    LLVMBasicBlockRef failure = context.AppendBasicBlock(release, "failure"), done = context.AppendBasicBlock(release, "done");
+                    builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, status, zero), failure, done);
+                    builder.PositionAtEnd(failure);
+                    LLVMValueRef trap = module.GetNamedFunction("llvm.trap");
+                    builder.BuildCall2(trap.GlobalValueType, trap, []);
+                    builder.BuildUnreachable();
+                    builder.PositionAtEnd(done);
+                }
+                builder.BuildRetVoid();
+            }
+
+            LLVMValueRef Import(string name, LLVMTypeRef result, LLVMTypeRef[] args) {
+                LLVMTypeRef type = LLVMTypeRef.CreateFunction(result, args);
+                LLVMValueRef existing = module.GetNamedFunction(name);
+                if (existing.Handle == 0) {
+                    return module.AddFunction(name, type);
+                }
+                if (!existing.IsDeclaration || existing.GlobalValueType != type) {
+                    throw new CompilationError($"error CCSC2001: Native storage symbol '{name}' conflicts with a source declaration.");
+                }
+                return existing;
+            }
+
+            LLVMValueRef Call(LLVMValueRef target, LLVMValueRef argument) {
+                LLVMValueRef[] arguments = windows ? [ builder.BuildCall2(heap.GlobalValueType, heap, []), zero, argument ] : [ argument ];
+                return builder.BuildCall2(target.GlobalValueType, target, arguments);
+            }
+        }
+
         private static void PrepareExecutable(LLVMModuleRef module, string entry) {
             LLVMValueRef start = module.GetNamedFunction(entry);
             if (start.Handle == 0 || start.IsDeclaration || start.Linkage != LLVMLinkage.LLVMExternalLinkage ||

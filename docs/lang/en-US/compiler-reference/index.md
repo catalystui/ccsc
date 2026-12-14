@@ -60,6 +60,23 @@ LLVM IR output can be consumed by external tools and compatible LLVM backends in
 
 Target-specific ABI and representation requirements still apply when lowering the intermediate representation into machine code.
 
+### Dynamic storage linkage
+
+Portable modules that require additional storage can declare these C calling convention functions. The names include dots to avoid conflicts with supported source-level native identifiers.
+
+```llvm
+declare ptr @ccsc.heap.acquire(i64)
+declare void @ccsc.heap.release(ptr)
+```
+
+The argument is a positive byte extent. The provider must return disjoint writable storage aligned to at least eight bytes and stable until release, or null on failure. The contents need not be initialized. Release takes the original non-null base, once, in the same allocation family. Release must succeed or terminate. An independent IR consumer can implement these symbols or bind them to equivalent target functions before linking. A 32-bit consumer must preserve the checked conversion from i64. The portable declarations do not by themselves select a platform library.
+
+Native emission binds these functions after setting the target data layout. On macOS and Linux heap-using objects reference `malloc` and `free` through the native system library. With a 64-bit matching ABI the compiler normally renames the declarations directly. On Windows x64 it uses `GetProcessHeap`, `HeapAlloc` and `HeapFree`, with a zero flags argument. Use `--lib kernel32.lib` when linking such an executable. No CRT startup is needed for the Windows provider. Incompatible native symbol definitions are diagnosed. The compiler adds no provider dependency to programs without reachable dynamic allocations.
+
+The compiler verifies portable IR, removes unreachable internal definitions and unused declarations in modules requesting heap support, then verifies the result. Exported definitions remain roots. An unused private graph builder cannot by itself require native allocation. A source program's own imports are separate from compiler-generated storage support.
+
+The current failure path uses `llvm.trap`. The compiler checks dynamic sizes using target layout, keeps per-block growth within the portable range and rejects an exact request larger than the signed 32-bit addressable extent on a 32-bit layout. Windows release status is checked. This interim behavior has no cleanup guarantee on abnormal termination. It is not an implementation of C# exceptions.
+
 ## Native Interoperability
 
 The compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes establish explicit native linker names.
@@ -138,7 +155,7 @@ Before lowering, CCSC checks region capacity against the root plan, verifies tha
 
 A combined object frame diagnostic means the sum of conservative size bounds for materialized objects, region arrays and bookkeeping exceeds the signed 32-bit portable range. It can reject layouts that would fit a particular target. Passing this check gives no native stack budget guarantee. Scalar locals, explicit `stackalloc`, spills and recursion also consume resources. The target backend determines final layout and stack probing.
 
-For a runtime-sized sequential region the same check uses the proven maximum. Entry or the outer loop preheader selects a positive extent within that maximum before LLVM computes the target stride. Previously computed limits are read from initialized storage. A proof of a safe extent never authorizes replaying an effectful computation. The cursor starts at zero and is checked against the selected extent. A violation traps as an internal capacity failure. There is no fallback allocation or recoverable stack-exhaustion handler. Budget for simultaneous regions, target padding, saved registers, native callees, recursion and reentrant calls. Each activation needs its own storage until it returns. An operating system may terminate a thread or process on stack exhaustion even with correct probing.
+For a stack-backed runtime-sized sequential region the same check uses the proven maximum. Entry or the outer loop preheader selects a positive extent within that maximum before LLVM computes the target stride. Previously computed limits are read from initialized storage. A proof of a safe extent never authorizes replaying an effectful computation. The cursor starts at zero and is checked against the selected extent. A violation traps as an internal capacity failure. There is no fallback allocation or recoverable stack-exhaustion handler. Budget for simultaneous regions, target padding, saved registers, native callees, recursion and reentrant calls. Each activation needs its own storage until it returns. An operating system may terminate a thread or process on stack exhaustion even with correct probing.
 
 An exported parameterless `void` entry has no specified process exit code. The Windows example calls `ExitProcess` explicitly. The Windows-only `WindowsEntryTermination` check compares that path with returning from the entry under a timeout. A cross-compiled return instruction alone cannot establish how the loader and remaining threads behave.
 

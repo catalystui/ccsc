@@ -51,7 +51,7 @@ public static class Mathematics {
 
 For raw pointers, the application and its libraries remain responsible for ownership, validity, buffer extents, and resource lifetimes.
 
-Heap allocation may be provided through native library imports. CCSC does not currently provide an intrinsic heap allocator or managed standard library.
+Native imports remain available for explicitly managed raw storage. Supported source objects can also use [dynamic object storage](#dynamic-object-storage) automatically. Raw pointers do not acquire these lifetime guarantees.
 
 
 ### Compiler-directed object storage
@@ -135,7 +135,19 @@ while (head != null) {
 
 If the input length has no contract bound, every earlier value may still be needed at the end. For a length of *n* even binary input has 2ⁿ distinguishable sequences. No fixed number of bits can represent every length. A growable store or external backing is necessary under those assumptions. Recursion consumes stack in proportion to input and does not remove the requirement. A known maximum or a replayable input changes the problem. A chain diagnostic alone does not prove these assumptions.
 
-Object layout and hidden caller storage are private to compiled methods. Native object signatures, unsafe interior escapes, finalizers, weak references, exception unwinding, and mutable cross-thread ownership remain outside the subset. Complex interprocedural member writes and graphs without a proven capacity or safe reuse point can receive a diagnostic. A future heap policy belongs in the bound-operation storage plan, before the emitter chooses an address. The present compiler supplies no heap allocator.
+Object layout and hidden caller storage are private to compiled methods. Native object signatures, unsafe interior escapes, finalizers, weak references, exception unwinding, and mutable cross-thread ownership remain outside the subset. Complex interprocedural member writes and graphs without a proven capacity or safe reuse point can receive a diagnostic. Heap backing does not relax those escape and access checks.
+
+### Dynamic object storage
+
+The reverse-stream example above can use a growing region when the chain stays within the invocation. For an outermost construction loop, CCSC looks for a cycle of reference relationships between allocation sites that can retain earlier iterations. In the local case it also requires evidence that a local reference to the graph is read after the loop. Existing elimination, frame, caller and bounded reuse proofs take priority. A failed trip-count proof alone does not select heap storage.
+
+- A zero-based unit-step loop with a proven invariant runtime count can acquire one contiguous range on the first construction. Its induction variable indexes the slots. A skipped loop acquires nothing. A conditional construction or early exit can leave reserved slots unused.
+- An incrementally constructed chain can acquire additional blocks as it grows. Existing nodes retain their addresses. Objects with several aliases or cyclic links share the owning region's lifetime. Dropping the last alias does not immediately return a slot.
+- An internal factory can transfer a supported single-site chain to a caller. The factory prepends to one local and the caller receives a distinct owner for each supported call site. Interior references may remain live after a root is reassigned. Repeated receiving calls in a loop, returning the result through another factory and multiple dynamic result sites are outside this transfer proof.
+
+The owner releases its blocks on normal method exit, after evaluating the return expression. It can borrow objects backed by longer-lived storage. No per-node retain or release is needed. Recursive calls and independent threads use separate ownership state. The implementation does not support arbitrary independent lifetimes, mutable publication to other threads or tracing of general growing graphs. Long-lived invocations may retain disconnected nodes until exit.
+
+**Experimental failure behavior.** A native allocation failure, an unrepresentable dynamic extent or a reported provider release failure terminates execution through a trap. Construction never silently produces null. This is an interim implementation boundary. It defines no recoverable exception, unwinding or finalization behavior. See the [compiler reference](../compiler-reference/index.md#dynamic-storage-linkage).
 
 ## Primitive Types
 

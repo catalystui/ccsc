@@ -155,6 +155,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { static readonly C First=Second; static readonly C Second=new C(); }", "immutable object", "CCSC1001")]
         [DataRow("class C { C next; static void Link(C a,C b){ a.next=b; } static void Bad(int n) { C h=null; while(n-->0) { C a=new C(); if(h!=null)Link(a,h); C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C h=null; while(n-->0) { C a=new C {next=h}; C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
+        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static C Bad(int n)=>Build(n); }", "single receiving lifetime", "CCSC1002")]
+        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static void Bad(int n){while(n-->0)Build(n);} }", "single receiving lifetime", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -431,6 +433,218 @@ namespace Catalyst.CCSC.Tests {
                 }
             }
             Assert.IsNull(rows.ReadLine());
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task DynamicStorageAgainstDotNet(string optimization) {
+            string source = ProgramFile("Heap.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "heap.obj" : "heap.o");
+            string ir = PathInOutput("heap.ll");
+            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            string exact = module.GetNamedFunction("heap_exact").PrintToString();
+            string stream = module.GetNamedFunction("heap_stream").PrintToString();
+            Assert.Contains("call ptr @ccsc.heap.acquire", exact);
+            Assert.Contains("call void @ccsc.heap.release", exact);
+            Assert.Contains("heap.size.error", exact);
+            Assert.DoesNotContain("heap.used", exact);
+            Assert.DoesNotContain("heap.limit", exact);
+            string received = module.GetNamedFunction("heap_received").PrintToString();
+            Assert.Contains("heap.owner", received);
+            Assert.DoesNotContain("@ccsc.heap.acquire", received);
+            Assert.Contains("call void @ccsc.heap.release", received);
+            Assert.DoesNotContain("heap.size.error", stream);
+            Assert.Contains("heap.allocation.error", stream);
+            Assert.AreEqual(IntPtr.Zero, module.FirstGlobal.Handle);
+            string text = File.ReadAllText(ir);
+            foreach (string absent in new[] { "@malloc", "@HeapAlloc", "owners.", "region.counts", "atomic", "region.search", "region.root", "global_ctors" }) {
+                Assert.DoesNotContain(absent, text);
+            }
+            string oracle = """
+                namespace CCSC {
+                    public sealed class NativeExportAttribute(string name) : System.Attribute {}
+                }
+                public static class HeapOracle {
+                    public static int[] Run(int n, uint seed) => [
+                        Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n)
+                    ];
+                }
+                """;
+            CSharpCompilation compilation = CSharpCompilation.Create("HeapReference",
+                [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)), CSharpSyntaxTree.ParseText(oracle) ],
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using MemoryStream image = new();
+            Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
+            Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Type type = System.Reflection.Assembly.Load(image.ToArray()).GetType("HeapOracle")!;
+            Func<int, uint, int[]> reference = type.GetMethod("Run")!.CreateDelegate<Func<int, uint, int[]>>();
+            string caller = PathInOutput("heap.c");
+            File.WriteAllText(caller, """
+                #include <stdio.h>
+                #include <stdint.h>
+                #ifdef _WIN32
+                #include <windows.h>
+                #define WORKER DWORD WINAPI
+                #else
+                #include <pthread.h>
+                #define WORKER void *
+                #endif
+                extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
+                static unsigned sums[4];
+                static WORKER work(void *arg) {
+                    int k = (int)(uintptr_t)arg;
+                    int n = 250000+k;
+                    sums[k] = (unsigned)heap_exact(n) + (unsigned)heap_stream(n);
+                    return 0;
+                }
+                int main(void) {
+                    unsigned seed = 1847;
+                    for (int i=0;i<4096;i++) {
+                        seed = seed * 1664525u + 1013904223u;
+                        int n = (int)((seed >> 8) % 524) - 8;
+                        printf("%d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n));
+                    }
+                #ifdef _WIN32
+                    HANDLE threads[4];
+                    for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,work,(void*)i,0,NULL))) return 1;
+                    if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
+                    for (int i=0;i<4;i++) CloseHandle(threads[i]);
+                #else
+                    pthread_t threads[4];
+                    for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,work,(void*)i)) return 1;
+                    for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
+                #endif
+                    for (unsigned i=0;i<4;i++) if (sums[i] != (250000u+i)*(249999u+i)) return 3;
+                    return 0;
+                }
+                """);
+            using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
+            uint seed = 1847;
+            for (int i = 0; i < 4096; i++) {
+                seed = unchecked(seed * 1664525u + 1013904223u);
+                int n = (int) ((seed >> 8) % 524) - 8;
+                Assert.AreEqual(string.Join(" ", reference(n, seed)), rows.ReadLine(), $"{optimization}, i={i}, n={n}");
+            }
+            Assert.IsNull(rows.ReadLine());
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task NonReplayableInputRetainsEveryValue(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "input.obj" : "input.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("HeapInput.cs"), optimization, "-o", obj ]));
+            string caller = PathInOutput("input.c");
+            File.WriteAllText(caller, """
+                #include <stdlib.h>
+                static int count, consumed, remaining;
+                extern void reverse_samples(void);
+                int read_sample(void) {
+                    if (consumed > count) abort();
+                    int index = consumed++;
+                    return index < count ? index ^ 1847 : -1;
+                }
+                void write_sample(int value) {
+                    if (consumed != count+1 || remaining == 0 || value != ((--remaining) ^ 1847)) abort();
+                }
+                int main(void) {
+                    for (int i=0;i<3;i++) {
+                        count = remaining = i == 0 ? 0 : i == 1 ? 1 : 1000000;
+                        consumed = 0;
+                        reverse_samples();
+                        if (consumed != count+1 || remaining != 0) return 1;
+                    }
+                    return 0;
+                }
+                """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow(true, 8)]
+        [DataRow(false, 4)]
+        [DataRow(false, 8)]
+        public async Task HeapBindingUsesTargetAbi(bool windows, int pointerBytes) {
+            string ir = PathInOutput("portable.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Heap.cs"), "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            module.DataLayout = $"e-p:{pointerBytes * 8}:{pointerBytes * 8}";
+            // Exercise target binding independently of the test host and linker.
+            Type emitter = typeof(Program).Assembly.GetType("Catalyst.CCSC.Backend.ObjectEmitter")!;
+            emitter.GetMethod("BindStorage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [ module, windows, (uint) pointerBytes ]);
+            Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+            string text = module.PrintToString();
+            if (windows) {
+                Assert.Contains("declare ptr @GetProcessHeap()", text);
+                Assert.Contains("declare ptr @HeapAlloc(ptr, i32, i64)", text);
+                Assert.Contains("declare i32 @HeapFree(ptr, i32, ptr)", text);
+                Assert.DoesNotContain("@malloc", text);
+                Assert.Contains("call void @llvm.trap", module.GetNamedFunction("ccsc.heap.release").PrintToString());
+            } else {
+                Assert.Contains($"declare ptr @malloc(i{pointerBytes * 8})", text);
+                Assert.Contains("declare void @free(ptr)", text);
+                Assert.DoesNotContain("@HeapAlloc", text);
+            }
+        }
+
+        [TestMethod]
+        public async Task PositiveGuardStillRequiresDynamicStorage() {
+            string source = PathInOutput("guarded.cs"), ir = PathInOutput("guarded.ll");
+            File.WriteAllText(source, """
+                class Node { public Node Next; public int Value; }
+                public class Example {
+                    public static int Build(int n) {
+                        if (n <= 0) return 0;
+                        Node head = null;
+                        for (int i = 0; i < n; i++) head = new Node { Next = head, Value = i };
+                        int sum = 0;
+                        while (head != null) { sum += head.Value; head = head.Next; }
+                        return sum;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
+            string text = File.ReadAllText(ir);
+            Assert.Contains("call ptr @ccsc.heap.acquire", text);
+            Assert.DoesNotContain("heap.used", text);
+            Assert.DoesNotContain("region.objects", text);
+        }
+
+        [TestMethod]
+        public async Task StorageSupportFollowsReachability() {
+            string ir = PathInOutput("minimal.ll");
+            string source = PathInOutput("unreachable.cs");
+            File.WriteAllText(source, """
+                class Node { public Node Next; }
+                public class Demo {
+                    public static int Double(int n) => n+n;
+                    private static int Unused(int n) {
+                        Node head = null;
+                        while (n-- > 0) head = new Node { Next = head };
+                        return head == null ? 0 : 1;
+                    }
+                }
+                """);
+            foreach (string input in new[] { source, ProgramFile("PrimitiveControlFlow.cs"), ProgramFile("Objects.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs"), ProgramFile("OwnershipBench.cs") }) {
+                Assert.AreEqual(0, await Program.Main([ input, "--ir-only", "-o", ir ]));
+                string text = File.ReadAllText(ir);
+                foreach (string absent in new[] { "ccsc.heap.", "heap.head", "heap.limit", "heap.used", "heap.allocation", "global_ctors", "global_dtors", "@malloc", "@free", "@HeapAlloc" }) {
+                    Assert.DoesNotContain(absent, text, input);
+                }
+            }
         }
 
         [TestMethod]

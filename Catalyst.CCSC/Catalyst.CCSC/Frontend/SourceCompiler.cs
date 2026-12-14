@@ -67,7 +67,11 @@ namespace Catalyst.CCSC.Frontend {
             internal bool Counted => Release == Reclamation.LastOwner && (RootCount > 1 || Members.Count != 0 && ScalarHolder == null);
         }
 
+        internal enum Backing { Frame, Exact, Growing }
+
         internal sealed class Region {
+            internal Backing Storage;
+            internal ILocalSymbol? Induction;
             internal readonly Lifetime Lifetime = new();
             internal int Capacity;
             internal IOperation? Extent;
@@ -86,6 +90,10 @@ namespace Catalyst.CCSC.Frontend {
         internal readonly Dictionary<ILocalSymbol, HashSet<IFieldSymbol>> ScalarChoices = new(SymbolEqualityComparer.Default);
         internal readonly HashSet<ILocalSymbol> Snapshots = new(SymbolEqualityComparer.Default);
         internal readonly Dictionary<ILocalSymbol, ILocalSymbol> ScalarAliases = new(SymbolEqualityComparer.Default);
+        // A transferred region uses the existing private destination argument
+        // for its owner cell. The normal result is the selected object pointer.
+        internal Region? Transferred;
+        internal readonly Dictionary<IInvocationOperation, Backing> Received = [];
         internal bool ReturnsBorrow;
         internal bool Mixed;
 
@@ -609,8 +617,25 @@ namespace Catalyst.CCSC.Frontend {
                 }
             } while (changed);
             Dictionary<IMethodSymbol, ObjectPlan> plans = new(SymbolEqualityComparer.Default);
+            List<Action> packFrames = [];
             for (int i = 0; i < methods.Count; i++) {
-                plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarBodies));
+                plans.Add(methods[i].Symbol, Analyze(methods[i], flows[i], summaries, scalarBodies, packFrames));
+            }
+            // Resolve calls after all callee policies are known. The owner cell
+            // must remain live through caller exit, even when its root is lost.
+            foreach (SourceMethod method in methods) {
+                ObjectPlan plan = plans[method.Symbol];
+                foreach (IInvocationOperation call in bySymbol[method.Symbol].Operations.OfType<IInvocationOperation>()) {
+                    if (plans.TryGetValue(call.TargetMethod, out ObjectPlan? callee) && callee.Transferred is { } result) {
+                        if (EnclosingLoop(call) != null || plan.CallerSites.Contains(call) || !plan.FrameSites.Remove(call)) {
+                            throw CompilationError.At(call.Syntax, "Cannot prove a single receiving lifetime for the dynamic factory result.", "CCSC1002");
+                        }
+                        plan.Received.Add(call, result.Storage);
+                    }
+                }
+            }
+            foreach (Action pack in packFrames) {
+                pack();
             }
             ShareRecursiveDestinations(plans, bySymbol);
             Dictionary<ITypeSymbol, int> ranks = new(SymbolEqualityComparer.Default);
@@ -623,9 +648,9 @@ namespace Catalyst.CCSC.Frontend {
             foreach (ObjectPlan plan in plans.Values) {
                 Pack(plan.FrameSites);
                 Pack(plan.ResultMembers);
-                long frameUnits = plan.FrameSites.Sum(SiteUnits);
+                long frameUnits = plan.FrameSites.Sum(SiteUnits) + plan.Received.Count;
                 if (frameUnits > int.MaxValue / 8) {
-                    throw CompilationError.At(plan.FrameSites[0].Syntax, "Object frame exceeds the portable object size range.", "CCSC1002");
+                    throw CompilationError.At((plan.FrameSites.FirstOrDefault() ?? plan.Received.Keys.First()).Syntax, "Object frame exceeds the portable object size range.", "CCSC1002");
                 }
                 HashSet<Region> accounted = [];
                 foreach ((IOperation site, Region region) in plan.Regions) {
@@ -633,6 +658,30 @@ namespace Catalyst.CCSC.Frontend {
                         continue;
                     }
                     Lifetime lifetime = region.Lifetime;
+                    if (region.Storage != Backing.Frame) {
+                        // One cursor and owner per site. A growing block also
+                        // stores its predecessor before the aligned payload.
+                        if (lifetime.Release != Reclamation.ScopeExit || region.SelectionLoop != null ||
+                            region.GroupLoop != null || (region.Storage == Backing.Exact) != (region.Extent != null && region.Induction != null)) {
+                            throw CompilationError.At(site.Syntax, "Inconsistent dynamic region lifetime.", "CCSC1002");
+                        }
+                        long stride = SiteUnits(site) * 8;
+                        if (stride > int.MaxValue - 8) {
+                            throw CompilationError.At(site.Syntax, "Object exceeds the portable region stride.", "CCSC1002");
+                        }
+                        // Limit each individual block, never the number of blocks.
+                        region.Capacity = (int) ((int.MaxValue - 8) / stride);
+                        if (region != plan.Transferred) {
+                            frameUnits++;
+                        }
+                        if (region.Storage == Backing.Growing) {
+                            frameUnits++;
+                        }
+                        if (frameUnits > int.MaxValue / 8) {
+                            throw CompilationError.At(site.Syntax, "Dynamic region bookkeeping exceeds the portable frame size.", "CCSC1002");
+                        }
+                        continue;
+                    }
                     if (region.Capacity < 1 || !lifetime.Sequential && region.Capacity != 1 + lifetime.RootCount ||
                         lifetime.Paths.Count != 0 && (!lifetime.ObserveRoots || region.SelectionLoop == null) ||
                         region.Extent != null && lifetime.Release != Reclamation.ScopeExit ||
@@ -689,9 +738,6 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             long SiteUnits(IOperation site) => site is IInvocationOperation call ? SizeResult(call.TargetMethod) : Units(site.Type!);
-
-            // Eight bytes bound each padded primitive or pointer on the supported layouts.
-            static long Units(ITypeSymbol type) => Math.Max(1, ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Count(f => !f.IsStatic));
 
             long SizeResult(IMethodSymbol symbol) {
                 ObjectPlan plan = plans[symbol];
@@ -847,7 +893,7 @@ namespace Catalyst.CCSC.Frontend {
             return true;
         }
 
-        private static ObjectPlan Analyze(SourceMethod method, Flow flow, Dictionary<IMethodSymbol, Origins> summaries, Dictionary<IMethodSymbol, IBlockOperation> scalarBodies) {
+        private static ObjectPlan Analyze(SourceMethod method, Flow flow, Dictionary<IMethodSymbol, Origins> summaries, Dictionary<IMethodSymbol, IBlockOperation> scalarBodies, List<Action> packFrames) {
             ObjectPlan plan = new();
             if (method.Body == null) {
                 return plan;
@@ -951,7 +997,7 @@ namespace Catalyst.CCSC.Frontend {
             // Returned references may be observed after this method exits. Only
             // mutually exclusive constructions can share their destination.
             ReuseSlots(plan.ResultMembers, plan, summaries, Exclusive, callerOwned: true);
-            ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive);
+            packFrames.Add(() => ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive));
             return plan;
         }
 
@@ -1319,6 +1365,9 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
+        // Eight bytes bound each padded primitive or pointer on the supported layouts.
+        private static long Units(ITypeSymbol type) => Math.Max(1, ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Count(f => !f.IsStatic));
+
         private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, Func<IOperation, ISymbol, bool> carried, Func<IOperation, IOperation, bool> canCarry) {
             List<IOperation> operations = flow.Operations;
             HashSet<(IOperation Holder, IOperation Child)> crossing = [];
@@ -1382,7 +1431,7 @@ namespace Catalyst.CCSC.Frontend {
                 if (region.Lifetime.Owners.Count == 0) {
                     continue;
                 }
-                if (plan.CallerSites.Contains(site)) {
+                if (plan.CallerSites.Contains(site) && !TransferCandidate(site, loop)) {
                     throw CompilationError.At(site.Syntax, "Cannot prove that reusing the caller destination preserves a previous loop-carried identity.", "CCSC1002");
                 }
                 if (!repeatedMember) {
@@ -1396,6 +1445,9 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 plan.Regions.Add(site, region);
                 plan.FrameSites.Remove(site);
+            }
+            if (plan.CallerSites.Any(site => plan.Regions.TryGetValue(site, out Region? region) && region.Capacity != 0)) {
+                throw CompilationError.At(plan.CallerSites.First().Syntax, "Cannot safely reuse the caller destination.", "CCSC1002");
             }
             Dictionary<ISymbol, Dictionary<SyntaxNode, (long Min, long Max)>> guards = new(SymbolEqualityComparer.Default);
             Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
@@ -1416,7 +1468,23 @@ namespace Catalyst.CCSC.Frontend {
             // Only connected allocations need to share a lifetime. A retained chain
             // must not force an unrelated cycle in the same loop into a growing arena.
             foreach ((ILoopOperation loop, HashSet<IOperation> group) in RegionComponents(repeated, plan)) {
+                if (group.Overlaps(plan.CallerSites)) {
+                    if (group.Count != 1) {
+                        throw CompilationError.At(group.First().Syntax, "Cannot transfer multiple dynamic sites through one caller destination.", "CCSC1002");
+                    }
+                    IOperation member = group.Single();
+                    Region result = plan.Regions[member];
+                    if (!TransferCandidate(member, loop) || !NeedsBacking(loop, member, TripBound(loop, member, IntegerRange)) ||
+                        !crossing.Contains((member, member)) || result.Lifetime.Members.Any(edge => edge.Item1 != member)) {
+                        throw CompilationError.At(member.Syntax, "Cannot establish a transferable dynamic caller destination.", "CCSC1002");
+                    }
+                    SelectDynamic(result, loop, member);
+                    plan.Transferred = result;
+                    plan.Mixed = true;
+                    continue;
+                }
                 bool local = group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s));
+                bool history = RetainsHistory(group);
                 bool closed = local && (!crossing.Any(edge => group.Contains(edge.Child)) || CutsPreviousGeneration(loop, group, false));
                 if (closed) {
                     Region graph = new() { GroupLoop = loop, SelectionLoop = loop };
@@ -1437,7 +1505,7 @@ namespace Catalyst.CCSC.Frontend {
                     Region window = plan.Regions[group.Single()];
                     window.Lifetime.Release = Reclamation.SlidingWindow;
                     window.Capacity = 3;
-                } else if (local && TryObserveGraph(loop, group, plan, flow, crossing)) {
+                } else if (local && !history && TryObserveGraph(loop, group, plan, flow)) {
                     continue;
                 } else {
                     foreach (IOperation site in group) {
@@ -1451,6 +1519,11 @@ namespace Catalyst.CCSC.Frontend {
                                 break;
                             }
                             int bound = TripBound(outer, site, IntegerRange);
+                            if (local && history && outer == loop && EnclosingLoop(loop) == null &&
+                                NeedsBacking(loop, site, bound) && ConsumedAfterLoop(loop, group)) {
+                                SelectDynamic(policy, loop, site);
+                                break;
+                            }
                             if (bound < 0) {
                                 if (outer is IWhileLoopOperation && site is IObjectCreationOperation { Initializer: { } init, Parent: ISimpleAssignmentOperation link } &&
                                     BindingSymbol(link.Target) is { } head && init.Initializers.OfType<ISimpleAssignmentOperation>().Any(a => SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Value), head))) {
@@ -1462,6 +1535,9 @@ namespace Catalyst.CCSC.Frontend {
                                 throw CompilationError.At(site.Syntax, "The required region exceeds the portable index range.", "CCSC1002");
                             }
                             capacity *= bound;
+                        }
+                        if (policy.Storage != Backing.Frame) {
+                            continue;
                         }
                         policy.Lifetime.Release = Reclamation.ScopeExit;
                         policy.Capacity = (int) Math.Max(capacity, 1);
@@ -1475,10 +1551,84 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
 
+            bool TransferCandidate(IOperation site, ILoopOperation loop) =>
+                plan.CallerSites.Count == 1 && plan.UsesRootSlot && EnclosingLoop(loop) == null &&
+                loop.Body.Syntax.Span.Contains(site.Syntax.Span) &&
+                site is IObjectCreationOperation { Initializer: { } init, Parent: ISimpleAssignmentOperation { Target: ILocalReferenceOperation head } } &&
+                init.Initializers.OfType<ISimpleAssignmentOperation>().Any(write =>
+                    SymbolEqualityComparer.Default.Equals(BindingSymbol(write.Value), head.Local));
+
+            void SelectDynamic(Region policy, ILoopOperation loop, IOperation site) {
+                policy.Lifetime.Release = Reclamation.ScopeExit;
+                policy.Extent = ExactExtent(loop, site);
+                policy.Storage = policy.Extent == null ? Backing.Growing : Backing.Exact;
+                if (policy.Extent != null) {
+                    policy.Induction = ((IForLoopOperation) loop).Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().Single().Symbol;
+                }
+            }
+
+            // Require positive evidence of a retained graph consumed beyond
+            // the construction loop. A failed trip proof alone is insufficient.
+            bool ConsumedAfterLoop(ILoopOperation loop, HashSet<IOperation> group) {
+                return group.All(site => site is IObjectCreationOperation && !flow.Owned.Contains(site)) &&
+                    operations.OfType<ILocalReferenceOperation>().Any(read =>
+                        read.Syntax.SpanStart >= loop.Syntax.Span.End &&
+                        (read.Parent is not ISimpleAssignmentOperation write || write.Target != read) &&
+                        flow.Value(read).Sites.Overlaps(group));
+            }
+
+            // A lower-bound guard can leave the full positive int range.
+            // A count representable as int need not fit a portable frame.
+            bool NeedsBacking(ILoopOperation loop, IOperation site, int bound) =>
+                bound < 0 || site is IObjectCreationOperation && bound > int.MaxValue / 8 / Units(site.Type!) &&
+                    ExactExtent(loop, site) != null;
+
+            // Walk incoming links backwards. If a cross-generation edge
+            // closes a cycle, revisiting a site can mean an older identity.
+            bool RetainsHistory(HashSet<IOperation> group) {
+                foreach ((IOperation holder, IOperation child) in crossing) {
+                    if (!group.Contains(child) || !group.Contains(holder)) {
+                        continue;
+                    }
+                    Stack<IOperation> pending = new();
+                    HashSet<IOperation> visited = [];
+                    pending.Push(holder);
+                    while (pending.TryPop(out IOperation? current)) {
+                        if (current == child) {
+                            return true;
+                        }
+                        if (visited.Add(current) && plan.Regions.TryGetValue(current, out Region? region)) {
+                            foreach ((IOperation parent, _) in region.Lifetime.Members) {
+                                if (group.Contains(parent)) {
+                                    pending.Push(parent);
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+
+            IOperation? ExactExtent(ILoopOperation loop, IOperation site) {
+                // Reuse the induction proof with the entire int range for
+                // the otherwise unknown input. Do not assume an invariant
+                // limit, unit step or non-wrapping progression from syntax.
+                if (loop is not IForLoopOperation { Condition: IBinaryOperation test } ||
+                    test.OperatorKind is not (BinaryOperatorKind.LessThan or BinaryOperatorKind.GreaterThan)) {
+                    return null;
+                }
+                IOperation limit = Unwrap(test.OperatorKind == BinaryOperatorKind.LessThan ? test.RightOperand : test.LeftOperand);
+                if (limit.Type?.SpecialType != SpecialType.System_Int32 ||
+                    TripBound(loop, site, value => Unwrap(value) == limit ? (int.MinValue, int.MaxValue) : IntegerRange(value)) != int.MaxValue) {
+                    return null;
+                }
+                return RuntimeExtent(loop, readAtConstruction: true);
+            }
+
             // TripBound has already proved non-wrapping progression and a
             // portable maximum. Use the incoming count only when it is the
             // exact trip limit and there is one extent per invocation.
-            IOperation? RuntimeExtent(ILoopOperation loop) {
+            IOperation? RuntimeExtent(ILoopOperation loop, bool readAtConstruction = false) {
                 if (loop is not IForLoopOperation {
                     Condition: IBinaryOperation { OperatorKind: BinaryOperatorKind.LessThan or BinaryOperatorKind.GreaterThan } test,
                     AtLoopBottom: [IExpressionStatementOperation { Operation.Kind: OperationKind.Increment }]
@@ -1495,11 +1645,19 @@ namespace Catalyst.CCSC.Frontend {
                 IOperation operand = bound is IConversionOperation { IsImplicit: true, OperatorMethod: null, Type.SpecialType: SpecialType.System_Int32 } promotion
                     ? Unwrap(promotion.Operand) : bound;
                 if (operand is IParameterReferenceOperation limit && limit.Parameter.RefKind == RefKind.None &&
-                    operations.OfType<IParameterReferenceOperation>().All(r => !SymbolEqualityComparer.Default.Equals(r.Parameter, limit.Parameter) || ReadOnlyUse(r))) {
+                    operations.OfType<IParameterReferenceOperation>().All(r => !SymbolEqualityComparer.Default.Equals(r.Parameter, limit.Parameter) || ReadOnlyUse(r) ||
+                        readAtConstruction && !loop.Syntax.Span.Contains(r.Syntax.Span) && DirectWrite(r))) {
                     return bound;
                 }
                 return null;
             }
+
+            // Direct writes outside the construction loop do not invalidate
+            // a limit read there. Taking an address or alias anywhere still can.
+            static bool DirectWrite(IOperation op) =>
+                op.Parent is IIncrementOrDecrementOperation update && update.Target == op ||
+                op.Parent is ISimpleAssignmentOperation { IsRef: false } write && write.Target == op ||
+                op.Parent is ICompoundAssignmentOperation compound && compound.Target == op;
 
             // Values are mathematical bounds on successful evaluations. Only carry
             // arithmetic ranges through an operation when no int result can wrap.
@@ -1803,7 +1961,7 @@ namespace Catalyst.CCSC.Frontend {
         // a path therefore denotes the same object if every edge around the
         // cycle connects current constructions. A crossing edge on a cycle
         // could instead lead to an arbitrarily long chain of older objects.
-        private static bool TryObserveGraph(ILoopOperation loop, HashSet<IOperation> group, ObjectPlan plan, Flow flow, HashSet<(IOperation Holder, IOperation Child)> crossing) {
+        private static bool TryObserveGraph(ILoopOperation loop, HashSet<IOperation> group, ObjectPlan plan, Flow flow) {
             if (group.Count < 2 || EnclosingLoop(loop) != null || group.Any(site =>
                 site is not IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true } ||
                 EnclosingLoop(site) != loop || !plan.Regions.ContainsKey(site))) {
@@ -1829,24 +1987,6 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 foreach (ILocalSymbol root in lifetime.Owners.OfType<ILocalSymbol>()) {
                     work.Enqueue((site, root, null));
-                }
-            }
-            foreach ((IOperation holder, IOperation child) in crossing) {
-                if (!group.Contains(child)) {
-                    continue;
-                }
-                Stack<IOperation> pending = new();
-                HashSet<IOperation> visited = [];
-                pending.Push(child);
-                while (pending.TryPop(out IOperation? current)) {
-                    if (current == holder) {
-                        return false;
-                    }
-                    if (visited.Add(current)) {
-                        foreach ((IOperation next, _) in edges[current]) {
-                            pending.Push(next);
-                        }
-                    }
                 }
             }
 
