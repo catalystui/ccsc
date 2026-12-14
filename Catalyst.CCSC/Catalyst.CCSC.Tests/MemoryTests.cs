@@ -153,6 +153,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { C next; static void Bad(int n) { C x=null; while(n-->0) { C y=new C{next=x}; if(x!=null && n>1)x.next=null; x=y; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad() { C a=null,b=null; for(int i=0;i<150000000;i++) { a=new C{next=a}; b=new C{next=b}; } } }", "combined object frame", "CCSC1002")]
         [DataRow("class C { static readonly C First=Second; static readonly C Second=new C(); }", "immutable object", "CCSC1001")]
+        [DataRow("class C { C next; static void Link(C a,C b){ a.next=b; } static void Bad(int n) { C h=null; while(n-->0) { C a=new C(); if(h!=null)Link(a,h); C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C h=null; while(n-->0) { C a=new C {next=h}; C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
@@ -302,7 +303,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-Oz")]
         public async Task CompareOwnershipWithDotNet(string optimization) {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "stable.obj" : "stable.o");
-            string[] inputs = [ ProgramFile("Stability.cs"), ProgramFile("Graphs.cs") ];
+            string[] inputs = [ ProgramFile("Stability.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs") ];
             Assert.AreEqual(0, await Program.Main([ .. inputs, optimization, "-o", obj ]));
 
             // Compile the identical source under CLR object identity and lifetime semantics.
@@ -317,13 +318,13 @@ namespace Catalyst.CCSC.Tests {
                         Graphs.Overwrite(n), Graphs.RecursiveGraph(n), Graphs.Branches(n), Graphs.SlidingCycle(n), Graphs.Churn(n, seed),
                         Stability.Projection(n), Stability.Unobserved(n), Stability.Provenance(n), Stability.Configuration(n),
                         Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed), Stability.RuntimeLength(n), Stability.Changing(n, seed),
-                        Stability.Packing(n), Stability.Overlap(n, seed), Stability.ResetChain(n)
+                        Stability.Packing(n), Stability.Overlap(n, seed), Stability.ResetChain(n), Reachability.Topology(n, seed), Reachability.Computed(n), Reachability.MixedRoots(n, seed), Reachability.NarrowLength(n), Reachability.SingleRoot(n, seed)
                     ];
-                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n), Stability.Changing(n, seed)];
+                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n), Stability.Changing(n, seed), Reachability.Topology(n, seed)];
                 }
                 """;
             CSharpCompilation compilation = CSharpCompilation.Create("OwnershipOracle",
-                [ CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[0])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[1])), CSharpSyntaxTree.ParseText(oracle) ],
+                [ CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[0])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[1])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[2])), CSharpSyntaxTree.ParseText(oracle) ],
                 [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
@@ -346,14 +347,16 @@ namespace Catalyst.CCSC.Tests {
                 extern int graphs(int), loop_scope(int), field_owner(int), snapshots(int), graph_loop(int), nested_graphs(int),
                     bounded(int), separate_groups(int), wrapped(int), overwrite(int), recursive_graph(int), branches(int), sliding_cycle(int),
                     churn(int,unsigned), projection(int), unobserved(int), provenance(int), configuration(int), observe(int,unsigned),
-                    window(int,unsigned), ranges(int), copies(int,unsigned), runtime_length(int), changing(int,unsigned), packing(int), overlap(int,unsigned), reset_chain(int);
-                static int results[4][4];
+                    window(int,unsigned), ranges(int), copies(int,unsigned), runtime_length(int), changing(int,unsigned), packing(int), overlap(int,unsigned), reset_chain(int),
+                    topology(int,unsigned), computed(int), mixed_roots(int,unsigned), narrow_length(int), single_root(int,unsigned);
+                static int results[4][5];
                 static WORKER run(void *arg) {
                     int k = (int)(uintptr_t)arg, n = 500000 + k;
                     results[k][0] = window(n, k);
                     results[k][1] = observe(n, k);
                     results[k][2] = configuration(n);
                     results[k][3] = changing(n, k);
+                    results[k][4] = topology(n, k);
                     return 0;
                 }
                 int main(void) {
@@ -365,7 +368,7 @@ namespace Catalyst.CCSC.Tests {
                         int values[] = {graphs(n),loop_scope(n),field_owner(n),snapshots(n),graph_loop(n),nested_graphs(n),bounded(n),
                             separate_groups(n),wrapped(n),overwrite(n),recursive_graph(n),branches(n),sliding_cycle(n),churn(n,seed),
                             projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed),runtime_length(n),changing(n,seed),
-                            packing(n),overlap(n,seed),reset_chain(n)};
+                            packing(n),overlap(n,seed),reset_chain(n),topology(n,seed),computed(n),mixed_roots(n,seed),narrow_length(n),single_root(n,seed)};
                         for (size_t j = 0; j < sizeof(values)/sizeof(values[0]); ++j) printf("%d%c",values[j],j+1==sizeof(values)/sizeof(values[0])?'\n':' ');
                     }
                 #ifdef _WIN32
@@ -378,7 +381,10 @@ namespace Catalyst.CCSC.Tests {
                     for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,run,(void*)i)) return 1;
                     for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
                 #endif
-                    for (int i=0;i<4;i++) printf("%d %d %d %d\n", results[i][0],results[i][1],results[i][2],results[i][3]);
+                    for (int i=0;i<4;i++) printf("%d %d %d %d %d\n", results[i][0],results[i][1],results[i][2],results[i][3],results[i][4]);
+                    if (computed(INT32_MAX)!=132385 || computed(INT32_MIN)!=100000) return 4;
+                    for (unsigned s=0;s<16;s++)
+                        for (int n=1;n<=255;n++) printf("%d\n",topology(n,s));
                     return 0;
                 }
                 """);
@@ -392,7 +398,60 @@ namespace Catalyst.CCSC.Tests {
             for (int i = 0; i < 4; i++) {
                 Assert.AreEqual(string.Join(" ", stress(500000 + i, (uint) i)), rows.ReadLine(), $"Worker {i}");
             }
+            // Each byte is an exact generation ID for prefixes up to 255.
+            // Model the roots and aliasing without constructing a C# graph.
+            for (uint initial = 0; initial < 16; initial++) {
+                uint state = initial;
+                int left = 0, right = 0, saved = 0;
+                int[] contents = new int[256];
+                for (int i = 1; i <= 255; i++) {
+                    state = unchecked(state * 1664525u + 1013904223u);
+                    contents[i] = i;
+                    if ((state & 64) != 0) {
+                        left = i;
+                    }
+                    if ((state & 128) != 0) {
+                        right = left;
+                    }
+                    if (right != 0 && (state & 256) != 0) {
+                        contents[right] = i;
+                    }
+                    if (left != 0 && (state & 512) != 0) {
+                        saved = contents[left];
+                        left = 0;
+                    }
+                    if ((state & 1024) != 0) {
+                        right = 0;
+                    }
+                    if ((state & 2048) != 0) {
+                        saved = 0;
+                    }
+                    int expected = (contents[left] << 16) | (contents[right] << 8) | saved;
+                    Assert.AreEqual(expected.ToString(), rows.ReadLine(), $"{optimization}, seed={initial}, prefix={i}");
+                }
+            }
             Assert.IsNull(rows.ReadLine());
+        }
+
+        [TestMethod]
+        public async Task ObservedGraphAndComputedExtent() {
+            string ir = PathInOutput("reachable.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Reachability.cs"), "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            string graph = module.GetNamedFunction("topology").PrintToString();
+            Assert.AreEqual(2, graph.Split("alloca [4 x { i32, ptr }]").Length - 1);
+            Assert.AreEqual(2, graph.Split("alloca [3 x { ptr }]").Length - 1);
+            Assert.Contains("region.root", graph);
+            Assert.DoesNotContain("region.counts", graph);
+            Assert.DoesNotContain("atomic", graph);
+            string single = module.GetNamedFunction("single_root").PrintToString();
+            Assert.AreEqual(3, single.Split("alloca [2 x").Length - 1);
+            Assert.DoesNotContain("region.search", single);
+            string computed = module.GetNamedFunction("computed").PrintToString();
+            Assert.Contains("region.objects = alloca { i32, ptr }, i32 %", computed);
+            Assert.AreEqual(1, computed.Split("call i32").Length - 1);
+            Assert.AreEqual(2, File.ReadAllText(ir).Split("region.objects = alloca { i32, ptr }, i32 %").Length - 1);
         }
 
         [TestMethod]

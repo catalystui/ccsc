@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 
+using Catalyst.CCSC.Frontend;
+
 using LLVMSharp.Interop;
 
 using Microsoft.CodeAnalysis;
@@ -39,6 +41,13 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private void EmitLoop(ILoopOperation loop, IOperation? condition) {
+            // A computed bound is available here, after its source evaluation.
+            // Only outermost loops have a single-entry acquisition point.
+            foreach ((IOperation site, ObjectPlan.Region policy) in _plan.Regions) {
+                if (policy.ExtentLoop == loop) {
+                    _regions.Add(site, AcquireRegion(site, policy));
+                }
+            }
             LLVMBasicBlockRef test = Block("loop.test");
             LLVMBasicBlockRef body = Block("loop.body");
             LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : test;

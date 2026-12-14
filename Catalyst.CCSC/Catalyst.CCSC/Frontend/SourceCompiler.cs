@@ -43,23 +43,35 @@ namespace Catalyst.CCSC.Frontend {
         // used to store a generation. Only the emitter needs a membership test.
         internal enum Reclamation { LastOwner, ObservedRoots, ScopeExit, SlidingWindow }
 
+        // Each step is a reference path prefix shared by its descendants.
+        // Keep identity by instance so long paths need no recursive hashing.
+        internal sealed class RootStep(ILocalSymbol root, RootStep? parent, IOperation holder, IFieldSymbol field, bool exclusive) {
+            internal readonly ILocalSymbol Root = root;
+            internal readonly RootStep? Parent = parent;
+            internal readonly IOperation Holder = holder;
+            internal readonly IFieldSymbol Field = field;
+            internal readonly bool Exclusive = exclusive;
+        }
+
         internal sealed class Lifetime {
             internal readonly HashSet<ISymbol> Owners = new(SymbolEqualityComparer.Default);
             internal readonly HashSet<(IOperation, IFieldSymbol)> Members = [];
-            internal readonly HashSet<(ILocalSymbol Root, IFieldSymbol Field)> RootFields = [];
+            internal readonly List<RootStep> Paths = [];
+            internal readonly HashSet<(IOperation, IFieldSymbol)> ObservedEdges = [];
             internal Reclamation Release;
             internal ILocalSymbol? ScalarHolder;
             internal ILoopOperation? ResetLoop;
             internal bool Sequential => Release is Reclamation.ScopeExit or Reclamation.SlidingWindow;
             internal bool ObserveRoots => Release == Reclamation.ObservedRoots;
-            internal int RootCount => checked(Members.Count + RootFields.Count + Owners.Count(s => s is not IFieldSymbol));
+            internal int RootCount => checked(Members.Count + Paths.Count + Owners.Count(s => s is not IFieldSymbol));
             internal bool Counted => Release == Reclamation.LastOwner && (RootCount > 1 || Members.Count != 0 && ScalarHolder == null);
         }
 
         internal sealed class Region {
             internal readonly Lifetime Lifetime = new();
             internal int Capacity;
-            internal IParameterSymbol? Extent;
+            internal IOperation? Extent;
+            internal ILoopOperation? ExtentLoop;
             internal bool FitsOccupancyMask => Capacity <= 64;
             internal int CounterBytes => Capacity <= 256 ? 1 : Capacity <= 65536 ? 2 : 4;
             internal long MetadataBytes => Lifetime.Counted ? (long) Capacity * CounterBytes : Lifetime.Sequential && Capacity > 1 ? sizeof(int) : 0;
@@ -619,6 +631,13 @@ namespace Catalyst.CCSC.Frontend {
                 foreach ((IOperation site, Region region) in plan.Regions) {
                     if (!accounted.Add(region)) {
                         continue;
+                    }
+                    Lifetime lifetime = region.Lifetime;
+                    if (region.Capacity < 1 || !lifetime.Sequential && region.Capacity != 1 + lifetime.RootCount ||
+                        lifetime.Paths.Count != 0 && (!lifetime.ObserveRoots || region.SelectionLoop == null) ||
+                        region.Extent != null && lifetime.Release != Reclamation.ScopeExit ||
+                        lifetime.Release == Reclamation.SlidingWindow && region.Capacity != 3) {
+                        throw CompilationError.At(site.Syntax, "Inconsistent object lifetime and storage plan.", "CCSC1002");
                     }
                     Pack(region.Sites);
                     long units = region.GroupLoop == null ? SiteUnits(site) : region.Sites.Sum(SiteUnits);
@@ -1276,7 +1295,8 @@ namespace Catalyst.CCSC.Frontend {
                 // callee. Every possible receiver must be covered.
                 bool InternalWrite(Region region) =>
                     region.GroupLoop != null && receiver.Sites.IsSubsetOf(region.Sites) ||
-                    region.Lifetime.ObserveRoots && receiver.Sites.Count != 0 && receiver.Sites.All(site => region.Lifetime.Members.Contains((site, edge.Field)));
+                    region.Lifetime.ObserveRoots && receiver.Sites.Count != 0 && receiver.Sites.All(site =>
+                        region.Lifetime.Members.Contains((site, edge.Field)) || region.Lifetime.ObservedEdges.Contains((site, edge.Field)));
 
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
@@ -1289,8 +1309,9 @@ namespace Catalyst.CCSC.Frontend {
         }
 
         private static void SplitReadOnlyOwners(Flow flow, ObjectPlan plan) {
+            HashSet<IOperation> holders = plan.Regions.Values.SelectMany(r => r.Lifetime.Paths).Select(path => path.Holder).ToHashSet();
             foreach ((IOperation site, Region region) in plan.Regions.ToArray()) {
-                if (region.GroupLoop == null && !region.Lifetime.Sequential && region.Lifetime.RootFields.Count == 0 && region.Lifetime.Members.Count == 0 && site is IObjectCreationOperation creation &&
+                if (!holders.Contains(site) && region.GroupLoop == null && !region.Lifetime.Sequential && region.Lifetime.Paths.Count == 0 && region.Lifetime.Members.Count == 0 && site is IObjectCreationOperation creation &&
                     (creation.Constructor!.IsImplicitlyDeclared || plan.ScalarConstructors.ContainsKey(creation)) &&
                     TrySplitOwners(creation, region, flow, plan)) {
                     plan.Regions.Remove(site);
@@ -1300,7 +1321,7 @@ namespace Catalyst.CCSC.Frontend {
 
         private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, Func<IOperation, ISymbol, bool> carried, Func<IOperation, IOperation, bool> canCarry) {
             List<IOperation> operations = flow.Operations;
-            HashSet<IOperation> crossGeneration = [];
+            HashSet<(IOperation Holder, IOperation Child)> crossing = [];
             foreach ((IOperation site, ILoopOperation loop) in repeated) {
                 Region region = new();
                 HashSet<(IOperation, IFieldSymbol)> members = region.Lifetime.Members;
@@ -1326,7 +1347,7 @@ namespace Catalyst.CCSC.Frontend {
                             if (EnclosingLoop(holder) != null) {
                                 repeatedMember = true;
                                 if (EnclosingLoop(holder) != loop || !Current(owner, loop) || !Current(assignment.Value, loop)) {
-                                    crossGeneration.Add(site);
+                                    crossing.Add((holder, site));
                                 }
                             }
                         }
@@ -1349,7 +1370,7 @@ namespace Catalyst.CCSC.Frontend {
                         members.Add((holder, edge.Field));
                         repeatedMember = true;
                         if (edge.Path != null || !Current(edge.Receiver, loop) || !Current(edge.Source, loop)) {
-                            crossGeneration.Add(site);
+                            crossing.Add((holder, site));
                         }
                     }
                 }
@@ -1379,7 +1400,7 @@ namespace Catalyst.CCSC.Frontend {
             Dictionary<ISymbol, Dictionary<SyntaxNode, (long Min, long Max)>> guards = new(SymbolEqualityComparer.Default);
             Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
             Dictionary<ILocalSymbol, IOperation> initializers = new(SymbolEqualityComparer.Default);
-            if (crossGeneration.Count != 0) {
+            if (crossing.Count != 0) {
                 foreach (IVariableDeclaratorOperation declaration in operations.OfType<IVariableDeclaratorOperation>()) {
                     if (declaration.Symbol is { RefKind: RefKind.None, Type.SpecialType: SpecialType.System_Int32 } && declaration.GetVariableInitializer() is { } init) {
                         initializers.Add(declaration.Symbol, init.Value);
@@ -1396,7 +1417,7 @@ namespace Catalyst.CCSC.Frontend {
             // must not force an unrelated cycle in the same loop into a growing arena.
             foreach ((ILoopOperation loop, HashSet<IOperation> group) in RegionComponents(repeated, plan)) {
                 bool local = group.All(s => loop.Body.Syntax.Span.Contains(s.Syntax.Span) && !plan.CallerSites.Contains(s));
-                bool closed = local && (!group.Overlaps(crossGeneration) || CutsPreviousGeneration(loop, group, false));
+                bool closed = local && (!crossing.Any(edge => group.Contains(edge.Child)) || CutsPreviousGeneration(loop, group, false));
                 if (closed) {
                     Region graph = new() { GroupLoop = loop, SelectionLoop = loop };
                     graph.Sites.AddRange(operations.Where(group.Contains));
@@ -1416,7 +1437,7 @@ namespace Catalyst.CCSC.Frontend {
                     Region window = plan.Regions[group.Single()];
                     window.Lifetime.Release = Reclamation.SlidingWindow;
                     window.Capacity = 3;
-                } else if (local && TryObserveChildren(loop, group)) {
+                } else if (local && TryObserveGraph(loop, group, plan, flow, crossing)) {
                     continue;
                 } else {
                     foreach (IOperation site in group) {
@@ -1446,95 +1467,36 @@ namespace Catalyst.CCSC.Frontend {
                         policy.Capacity = (int) Math.Max(capacity, 1);
                         if (policy.Capacity > 1 && EnclosingLoop(loop) == null) {
                             policy.Extent = RuntimeExtent(loop);
-                        }
-                    }
-                }
-            }
-
-            // A changing edge can cross generations without needing a trip
-            // bound when every path to a child is either a direct local or
-            // one field of a directly rooted holder. Self links add no roots.
-            bool TryObserveChildren(ILoopOperation loop, HashSet<IOperation> group) {
-                if (group.Count < 2 || EnclosingLoop(loop) != null || group.Any(site =>
-                    site is not IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true } ||
-                    EnclosingLoop(site) != loop || !plan.Regions.ContainsKey(site)) ||
-                    flow.Captures.Any(edge => flow.Source(edge).Sites.Overlaps(group) || flow.Value(edge.Receiver).Sites.Overlaps(group))) {
-                    return false;
-                }
-                Dictionary<IOperation, HashSet<(ILocalSymbol Root, IFieldSymbol Field)>> paths = [];
-                foreach (IOperation site in group) {
-                    Lifetime lifetime = plan.Regions[site].Lifetime;
-                    if (lifetime.Owners.Any(owner => owner is not (ILocalSymbol or IFieldSymbol))) {
-                        return false;
-                    }
-                    foreach ((IOperation holder, IFieldSymbol field) in lifetime.Members) {
-                        if (!group.Contains(holder)) {
-                            return false;
-                        }
-                        if (holder == site) {
-                            // Equal sites alone do not imply equal identities.
-                            foreach (ISimpleAssignmentOperation write in operations.OfType<ISimpleAssignmentOperation>()) {
-                                if (write.Target is IFieldReferenceOperation target && SymbolEqualityComparer.Default.Equals(target.Field, field) &&
-                                    flow.Value(Receiver(target)).Sites.Contains(site) && flow.Value(write.Value).Sites.Contains(site) &&
-                                    (!Current(Receiver(target), loop) || !Current(write.Value, loop))) {
-                                    return false;
-                                }
+                            if (policy.Extent is not (null or IParameterReferenceOperation)) {
+                                policy.ExtentLoop = loop;
                             }
-                            continue;
-                        }
-                        Lifetime parent = plan.Regions[holder].Lifetime;
-                        if (parent.Members.Any(edge => edge.Item1 != holder)) {
-                            return false;
-                        }
-                        foreach (ILocalSymbol root in parent.Owners.OfType<ILocalSymbol>()) {
-                            if (!flow.OnlyLocalSite(root, holder)) {
-                                return false;
-                            }
-                            if (!paths.TryGetValue(site, out HashSet<(ILocalSymbol, IFieldSymbol)>? fields)) {
-                                paths.Add(site, fields = []);
-                            }
-                            fields.Add((root, field));
                         }
                     }
                 }
-                if (paths.Count == 0) {
-                    return false;
-                }
-                // Commit only after proving the entire component. A previous
-                // root may be nulled or aliased during the body, so all probes
-                // run before any construction or mutation in this iteration.
-                foreach (IOperation site in group) {
-                    Region policy = plan.Regions[site];
-                    Lifetime lifetime = policy.Lifetime;
-                    lifetime.Members.Clear();
-                    lifetime.Owners.RemoveWhere(owner => owner is IFieldSymbol);
-                    if (paths.TryGetValue(site, out HashSet<(ILocalSymbol, IFieldSymbol)>? fields)) {
-                        lifetime.RootFields.UnionWith(fields);
-                    }
-                    policy.Capacity = checked(1 + lifetime.RootCount);
-                    // The holder references are already loaded to inspect their
-                    // children. Reuse them when occupancy fits one mask.
-                    if (lifetime.RootFields.Count != 0 || policy.Capacity > 2 && policy.FitsOccupancyMask) {
-                        lifetime.Release = Reclamation.ObservedRoots;
-                    }
-                    policy.SelectionLoop = loop;
-                    policy.Sites.Clear();
-                    policy.Sites.Add(site);
-                }
-                return true;
             }
 
             // TripBound has already proved non-wrapping progression and a
             // portable maximum. Use the incoming count only when it is the
             // exact trip limit and there is one extent per invocation.
-            IParameterSymbol? RuntimeExtent(ILoopOperation loop) {
-                if (loop is IForLoopOperation {
-                    Condition: IBinaryOperation { OperatorKind: BinaryOperatorKind.LessThan, RightOperand: IParameterReferenceOperation limit },
+            IOperation? RuntimeExtent(ILoopOperation loop) {
+                if (loop is not IForLoopOperation {
+                    Condition: IBinaryOperation { OperatorKind: BinaryOperatorKind.LessThan or BinaryOperatorKind.GreaterThan } test,
                     AtLoopBottom: [IExpressionStatementOperation { Operation.Kind: OperationKind.Increment }]
-                } counted && limit.Parameter.RefKind == RefKind.None &&
-                    counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().Single().GetVariableInitializer()?.Value.ConstantValue is { HasValue: true, Value: 0 } &&
+                } counted || counted.Before[0].DescendantsAndSelf().OfType<IVariableDeclaratorOperation>().Single().GetVariableInitializer()?.Value.ConstantValue is not { HasValue: true, Value: 0 }) {
+                    return null;
+                }
+                IOperation bound = Unwrap(test.OperatorKind == BinaryOperatorKind.LessThan ? test.RightOperand : test.LeftOperand);
+                if (bound is ILocalReferenceOperation local && initializers.TryGetValue(local.Local, out IOperation? initializer) &&
+                    !initializer.ConstantValue.HasValue && EnclosingLoop(initializer) == null) {
+                    return bound;
+                }
+                // An implicit integer promotion is safe to read again. Never
+                // replay a call, update or arbitrary conversion for sizing.
+                IOperation operand = bound is IConversionOperation { IsImplicit: true, OperatorMethod: null, Type.SpecialType: SpecialType.System_Int32 } promotion
+                    ? Unwrap(promotion.Operand) : bound;
+                if (operand is IParameterReferenceOperation limit && limit.Parameter.RefKind == RefKind.None &&
                     operations.OfType<IParameterReferenceOperation>().All(r => !SymbolEqualityComparer.Default.Equals(r.Parameter, limit.Parameter) || ReadOnlyUse(r))) {
-                    return limit.Parameter;
+                    return bound;
                 }
                 return null;
             }
@@ -1835,6 +1797,92 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 return false;
             }
+        }
+
+        // Each site executes at most once per iteration. A repeated site on
+        // a path therefore denotes the same object if every edge around the
+        // cycle connects current constructions. A crossing edge on a cycle
+        // could instead lead to an arbitrarily long chain of older objects.
+        private static bool TryObserveGraph(ILoopOperation loop, HashSet<IOperation> group, ObjectPlan plan, Flow flow, HashSet<(IOperation Holder, IOperation Child)> crossing) {
+            if (group.Count < 2 || EnclosingLoop(loop) != null || group.Any(site =>
+                site is not IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true } ||
+                EnclosingLoop(site) != loop || !plan.Regions.ContainsKey(site))) {
+                return false;
+            }
+            Dictionary<IOperation, List<(IOperation Child, IFieldSymbol Field)>> edges = [];
+            Dictionary<IOperation, List<RootStep>> paths = [];
+            Queue<(IOperation Site, ILocalSymbol Root, RootStep? Path)> work = [];
+            foreach (IOperation site in group) {
+                edges.Add(site, []);
+                paths.Add(site, []);
+            }
+            foreach (IOperation site in group) {
+                Lifetime lifetime = plan.Regions[site].Lifetime;
+                if (lifetime.Owners.Any(owner => owner is not (ILocalSymbol or IFieldSymbol))) {
+                    return false;
+                }
+                foreach ((IOperation holder, IFieldSymbol field) in lifetime.Members) {
+                    if (!edges.TryGetValue(holder, out List<(IOperation, IFieldSymbol)>? outgoing)) {
+                        return false;
+                    }
+                    outgoing.Add((site, field));
+                }
+                foreach (ILocalSymbol root in lifetime.Owners.OfType<ILocalSymbol>()) {
+                    work.Enqueue((site, root, null));
+                }
+            }
+            foreach ((IOperation holder, IOperation child) in crossing) {
+                if (!group.Contains(child)) {
+                    continue;
+                }
+                Stack<IOperation> pending = new();
+                HashSet<IOperation> visited = [];
+                pending.Push(child);
+                while (pending.TryPop(out IOperation? current)) {
+                    if (current == holder) {
+                        return false;
+                    }
+                    if (visited.Add(current)) {
+                        foreach ((IOperation next, _) in edges[current]) {
+                            pending.Push(next);
+                        }
+                    }
+                }
+            }
+
+            // Reserve one possible survivor per simple path. Aliases may
+            // overlap at runtime. Each prefix is loaded once before mutation.
+            while (work.Count != 0) {
+                (IOperation site, ILocalSymbol root, RootStep? path) = work.Dequeue();
+                foreach ((IOperation child, IFieldSymbol field) in edges[site]) {
+                    RootStep? ancestor = path;
+                    while (ancestor != null && ancestor.Holder != child) {
+                        ancestor = ancestor.Parent;
+                    }
+                    if (site == child || ancestor != null) {
+                        continue;
+                    }
+                    RootStep next = new(root, path, site, field, path == null && flow.OnlyLocalSite(root, site));
+                    paths[child].Add(next);
+                    work.Enqueue((child, root, next));
+                }
+            }
+            foreach (IOperation site in group) {
+                Region policy = plan.Regions[site];
+                Lifetime lifetime = policy.Lifetime;
+                lifetime.ObservedEdges.UnionWith(lifetime.Members);
+                lifetime.Members.Clear();
+                lifetime.Owners.RemoveWhere(owner => owner is IFieldSymbol);
+                lifetime.Paths.AddRange(paths[site]);
+                policy.Capacity = checked(1 + lifetime.RootCount);
+                if (lifetime.Paths.Count != 0 || policy.Capacity > 2 && policy.FitsOccupancyMask) {
+                    lifetime.Release = Reclamation.ObservedRoots;
+                }
+                policy.SelectionLoop = loop;
+                policy.Sites.Clear();
+                policy.Sites.Add(site);
+            }
+            return true;
         }
 
         private static IEnumerable<(ILoopOperation, HashSet<IOperation>)> RegionComponents(List<(IOperation Site, ILoopOperation Loop)> repeated, ObjectPlan plan) {

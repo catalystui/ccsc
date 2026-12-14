@@ -275,13 +275,106 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 }
 ```
 
+### Pre-heap acceptance from `cc532af`
+
+The unchanged revision passed 110 tests. The acceptance build and a separate clean source archive each passed 112 with zero failures and three Windows-only skips. Both built without warnings or errors. Verification used Release builds on Apple M4 Max, macOS 27.2.1 ARM64 with .NET SDK 11.0.101, LLVM 23.1.6 and Apple clang 21.0.0. The earlier stabilization numbers above are historical.
+
+- Native code at O0, O1, O2, O3, Os and Oz matched .NET for 32 results on each of 4,096 inputs and five results on each of four concurrent workers per level. That gives 786,552 comparisons. Each level also checked 16 seeds at every prefix from 1 through 255 against an independent integer model of aliasing, redirection and retained generations, or 24,480 additional checks. The model encodes three generation IDs without collisions in this range. Longer workloads use identity assertions and accumulated results.
+- [Reachability.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Reachability.cs) adds helper mutation, independently retained interior references, mutual cycles, borrowed inputs, temporary references during root replacement, a narrow signed bound and a computed extent with a side effect. The graph stress case executes 2,000,006 iterations per optimization level across four independent invocations. The full suite retains the earlier recursion, reentry, count boundaries, capacity overflow, alias transfer and negative cases. An accumulating two-site chain through a helper is still rejected.
+- Independent LLVM tools assembled and verified 13 portable modules, optimized and verified both pointer layouts, and emitted 39 objects targeting Linux i386, Linux x64 and Windows x64. The [verification script](Catalyst.CCSC/Catalyst.CCSC.Tests/VerifyPortable.ps1) and Release commands above reproduce these checks. Only macOS ARM64 was available for native linking and execution.
+- The Windows loader question remains open. The empty entry still lowers to a single return. The x64 Reachability object includes unwind records and references `__chkstk`. The Windows Hello World input still produces identical portable IR, a 1,072-byte host Oz object and a 796-byte x64 Windows object from llc. Its Windows object references GetStdHandle, WriteFile and ExitProcess. No PE size, linked imports, loader behavior or process status was verified here. Run the complete Release suite on native Windows x64 with MSVC and the Windows SDK. `WindowsEntryTermination` checks explicit status 37 and then a bare return under a timeout. No CRT startup or implicit exit call was added.
+
+#### Reclamation and storage audit
+
+`Topology` previously failed with `CCSC1002`. The old one-hop proof could not account for paths through a bucket to a mutually linked pair. The planner now rejects the path proof when any potentially cross-generation edge can lead back to its holder. It enumerates the remaining simple paths from live local roots, including saved interior objects. Each shared prefix is evaluated once before the body can overwrite a binding. Null and foreign holders are excluded before dereference. The emitter maps observed references to slot indices separately. A single survivor path can use the same direct comparison as a single owning local.
+
+Each of two anchors can retain one bucket and one pair, and a saved peer can keep a third pair alive. The conservative upper bound is ten prior objects plus four under construction. The prefix model reached eight retained objects after an iteration in the sampled inputs. The implementation reserves three anchor and three bucket slots and four slots per side of the pair. This is 176 bytes of object storage on ARM64. At most seven guarded path loads and fourteen candidate probes are needed per iteration. No recursive traversal, counts, atomic operations or persistent mark bits are emitted. Aliases share occupancy bits. Selection occurs before temporary borrows can lose their roots. Pressure-only deferral would require tracking free slots or retaining additional temporary roots.
+
+The planner now validates capacity, path selection, extent and window consistency before lowering. The audit found conservative rejection of valid graphs and missed opportunities for dynamic sizing. No wrong native result was reproduced. A computed, invariant int local can size a bounded region at the loop preheader. The side-effecting computation runs once. A promoted narrow parameter and a reversed strict comparison are also supported. `Computed` uses one to 255 slots of 16 bytes plus a 16-byte frame record at O2. The maximum is checked before lowering. This does not guarantee space on a particular stack.
+
+The existing source divisions keep the fixed-point summaries, loop proofs and layout checks together in ObjectPlan. The new graph analysis is a separate method there. The backend handles root loads, membership, acquisition and slot reuse. A file split would have exposed shared internal flow state without changing that contract. The [architecture notes](docs/lang/en-US/assumptions/index.md#additional-backing-storage) describe where an additional provider could participate.
+
+#### Acceptance measurements
+
+The same source and C drivers were compiled against both revisions on the host above. Times are median CPU ns per iteration over seven batches. Each ownership batch has 10,004,950 iterations. Each graph batch has 1,000,045 iterations. The computed case sums work over 8,192 calls cycling through counts 1 to 255. The C drivers link libSystem. The CCSC host objects have no undefined symbols. Object and executable sizes are bytes. Output filenames can affect linked file sizes.
+
+The ownership columns list primitive, scalar, borrow, factory, shared and cycle. The stability columns list window, stable fields, changing and runtime length. Object files matched byte for byte at all six levels on both workloads. Consequently timing differences in this table do not establish a compiler regression or speedup. At O2 the first four ownership functions still have 24 instructions each.
+
+| Workload | Level | cc532af ns | Acceptance ns | Object | Driver |
+| --- | --- | --- | --- | ---: | ---: |
+| OwnershipBench | O0 | 1.862, 2.032, 2.055, 2.683, 2.049, 6.958 | 2.344, 2.180, 1.958, 2.626, 1.998, 6.994 | 4312 | 34024 |
+| OwnershipBench | O1 | 0.513, 0.473, 0.468, 0.468, 0.618, 1.278 | 0.521, 0.471, 0.472, 0.479, 0.642, 1.071 | 1512 | 33896 |
+| OwnershipBench | O2 | 0.511, 0.466, 0.468, 0.466, 0.271, 0.964 | 0.482, 0.467, 0.473, 0.478, 0.274, 1.066 | 2536 | 33896 |
+| OwnershipBench | O3 | 0.489, 0.462, 0.469, 0.467, 0.223, 0.990 | 0.493, 0.456, 0.453, 0.471, 0.225, 0.998 | 2544 | 33896 |
+| OwnershipBench | Os | 0.529, 0.487, 0.484, 0.494, 0.313, 1.393 | 0.527, 0.494, 0.499, 0.499, 0.312, 1.376 | 2448 | 33896 |
+| OwnershipBench | Oz | 0.611, 0.519, 0.498, 0.501, 0.619, 1.682 | 0.555, 0.498, 0.506, 0.506, 0.625, 1.637 | 1448 | 33944 |
+| Stability | O0 | 3.856, 7.788, 13.711, 4.060 | 3.862, 7.274, 13.612, 4.224 | 11424 | 34944 |
+| Stability | O1 | 1.157, 1.721, 5.589, 1.083 | 1.114, 1.752, 5.307, 1.066 | 4208 | 34288 |
+| Stability | O2 | 1.143, 1.824, 5.597, 1.091 | 1.216, 2.065, 5.449, 1.091 | 4152 | 34288 |
+| Stability | O3 | 1.202, 2.048, 5.398, 0.978 | 1.162, 1.980, 5.454, 0.963 | 4328 | 34288 |
+| Stability | Os | 1.142, 2.288, 5.216, 1.104 | 1.318, 2.457, 5.851, 1.090 | 3536 | 34288 |
+| Stability | Oz | 1.159, 1.955, 5.594, 1.129 | 0.977, 1.903, 4.992, 1.052 | 3456 | 34272 |
+
+The [new driver](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/ReachabilityBench.c) measures complete workloads including the actual mutations and reads. Topology had no executable baseline. The values do not isolate collector latency.
+
+| Level | Topology | Mixed roots | Single root | Computed | Object | Driver |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| O0 | 24.487 | 12.551 | 6.247 | 3.976 | 6992 | 34192 |
+| O1 | 7.992 | 2.632 | 2.494 | 1.077 | 2784 | 33904 |
+| O2 | 7.694 | 2.686 | 2.202 | 1.031 | 2728 | 33904 |
+| O3 | 7.766 | 2.614 | 2.180 | 1.001 | 2856 | 33904 |
+| Os | 8.432 | 3.014 | 2.121 | 0.965 | 2720 | 33904 |
+| Oz | 8.114 | 2.687 | 2.157 | 1.554 | 2656 | 33936 |
+
+O2 disassembly gives 272 instructions and a 240-byte frame for Topology, 119 and 144 bytes for MixedRoots, 87 and 96 bytes for SingleRoot, and 32 instructions for Computed. SingleRoot uses two slots per site without a search loop. MixedRoots switches between a caller borrow and region storage. The narrow bound fixture is also in the object. The compiler columns below use medians over five fresh O2 processes including IR output. Driver RSS includes the harness.
+
+| Input | Revision | Compiler seconds | Compiler peak bytes | Driver peak bytes |
+| --- | --- | ---: | ---: | ---: |
+| OwnershipBench | cc532af | 0.41 | 147161088 | 1818624 |
+| OwnershipBench | Acceptance | 0.41 | 147177472 | 1818624 |
+| Stability | cc532af | 0.49 | 157958144 | 1802240 |
+| Stability | Acceptance | 0.49 | 158089216 | 1818624 |
+| Reachability | Acceptance | 0.47 | 151945216 | 1818624 |
+
+Reproduce from the repository root after the Release build. Use the same PowerShell environment as the LLVM verification. Each driver calculates its own seven-sample median. Repeat the timed O2 compiler invocation five times for the process comparison.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+$d = "artifacts/accept"
+$programs = "Catalyst.CCSC/Catalyst.CCSC.Tests/Programs"
+$compiler = "artifacts/bin/Catalyst.CCSC/release/ccsc"
+New-Item -ItemType Directory -Force "$d/base" | Out-Null
+git archive -o "$d/base.tar" cc532af Catalyst.CCSC
+tar -xf "$d/base.tar" -C "$d/base"
+dotnet build "$d/base/Catalyst.CCSC/Catalyst.CCSC.slnx" -c Release
+foreach ($level in "O2", "Oz", "O0", "O1", "O3", "Os") {
+    foreach ($case in "OwnershipBench", "Stability", "Reachability") {
+        $driver = if ($case -eq "OwnershipBench") { "$case.c" } else { "${case}Bench.c" }
+        foreach ($version in "base", "new") {
+            if ($version -eq "base" -and $case -eq "Reachability") { continue }
+            $ccsc = if ($version -eq "base") { "$d/base/$compiler" } else { $compiler }
+            $out = "$d/$version-$case-$level"
+            & /usr/bin/time -l $ccsc "$programs/$case.cs" "-$level" --emit-ir "$out.ll" -o "$out.o"
+            & /usr/bin/cc -O2 "$programs/$driver" "$out.o" -o $out
+            & /usr/bin/time -l $out
+            & /usr/bin/wc -c "$out.o" $out
+            llvm-objdump -d "$out.o" > "$out.asm"
+        }
+        if ($case -ne "Reachability") {
+            & /usr/bin/cmp "$d/base-$case-$level.o" "$d/new-$case-$level.o"
+        }
+    }
+}
+```
+
 ### Pre-heap scope and limits
 
 | Boundary | Consequence |
 | --- | --- |
 | Analysis precision | A repeated borrow path widens. Conditional writes lose correlations between inputs. Reference fields can retain historical writes even when a later store replaces them. Recursive forwarding excludes graphs that may reach the overwritten destination and unresolved field origins. A diagnostic can therefore reject a safe program. |
 | Capacity | A retained chain of unknown length has no general finite bound. The [non-replayable stream example](docs/lang/en-US/language-reference/index.md#limits-of-bounded-storage) demonstrates a genuine need for growable or external storage. A specific chain may admit a stronger proof. |
-| Reclamation | Closed groups, proven generation windows and observed one-hop graphs support cycles. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
+| Reclamation | Closed groups, proven generation windows and observed multi-level graphs support cycles. Dense graphs can generate many simple paths and excessive compile-time and native code costs. Arbitrary changing graphs have no dynamic reachability collector. A collector could free dead nodes within a bounded region only when the compiler can establish all external roots and sufficient live capacity. |
 | Platform | A portable size bound cannot establish available thread stack space. Recursion still needs call frames. Runtime extents without a static maximum need an approved backing source, safe extent and failure policy. |
 | Language and runtime | Mutable cross-thread publication, finalizers and exception cleanup have no supported contract. The private region policies assume thread confinement. |
 | Verification | Windows process termination remains unresolved. Cross-target objects and layout checks do not establish native behavior. |
