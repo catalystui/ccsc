@@ -9,6 +9,8 @@
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
 extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
 
+extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int);
+
 typedef struct {
     unsigned char *data;
     size_t bytes;
@@ -89,19 +91,47 @@ int main(void) {
         assert(acquired > 0 && acquired <= blocks);
         check(acquired);
     }
+    /* Sample live requests inside every acquisition, before any exit cleanup.
+       A million iterations must fit the same envelopes as a short run. */
+    for (int n = 1024; n <= 1048576; n *= 1024) {
+        (void)node_unique(n, 1);
+        printf("unique %d: %d calls, %zu peak bytes\n", n, acquired, peak);
+        assert(peak == 26 * 16);
+        check(26);
+        (void)node_shared(n, 1847);
+        printf("shared %d: %d calls, %zu peak bytes\n", n, acquired, peak);
+        assert(peak == 16 * 17);
+        check(16);
+        (void)node_cycles(n, 1847);
+        printf("cycles %d: %d calls, %zu peak bytes\n", n, acquired, peak);
+        assert(peak == 7 * 32);
+        check(7);
+        (void)node_repeat(n);
+        printf("repeat %d: %d calls, %zu peak bytes\n", n, acquired, peak);
+        assert(peak == 7 * 16 + 3 * 8);
+        check(17 * (n / 8));
+    }
+    /* Exceed the idle cache budget. Nodes in use must never be recycled. */
+    (void)node_unique(256, 0);
+    assert(peak > 512);
+    check(acquired);
     /* Intercept only the test copy's terminal trap. The production path never
        returns. The harness owns and disposes the abandoned allocations. */
-    for (fail_at = 1; fail_at <= 12; fail_at++) {
-        if (setjmp(failure) == 0) {
-            (void) heap_both(1024);
-            abort();
+    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_cycles};
+    for (int scenario = 0; scenario < 4; scenario++) {
+        for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++) {
+            if (setjmp(failure) == 0) {
+                if (!scenario) (void) heap_both(1024);
+                else (void) cases[scenario - 1](1024, 1847);
+                abort();
+            }
+            for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+                if (live[i].data) test_release(live[i].data);
+            }
+            assert(!requested && released == acquired - 1);
+            acquired = released = 0;
         }
-        for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
-            if (live[i].data) test_release(live[i].data);
-        }
-        assert(!requested && released == acquired - 1);
-        acquired = released = 0;
     }
-    puts("Verified 4096 lengths and 12 allocation failures");
+    puts("Verified 4096 lengths and 43 allocation failures");
     return 0;
 }

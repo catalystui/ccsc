@@ -69,9 +69,25 @@ namespace Catalyst.CCSC.Backend {
         private void PrepareRegions(ObjectPlan plan) {
             _dynamic.Clear();
             _ownedBlocks.Clear();
-            if (_acquire.Handle == 0 && (plan.Received.Count != 0 || plan.Regions.Values.Any(r => r.Storage != ObjectPlan.Backing.Frame))) {
+            if (_acquire.Handle == 0 && (plan.Independent != null || plan.Received.Count != 0 || plan.Regions.Values.Any(r => r.Storage != ObjectPlan.Backing.Frame))) {
                 _acquire = module.AddFunction("ccsc.heap.acquire", LLVMTypeRef.CreateFunction(Pointer, [ context.Int64Type ]));
                 _release = module.AddFunction("ccsc.heap.release", LLVMTypeRef.CreateFunction(context.VoidType, [ Pointer ]));
+            }
+            if (plan.Independent is { CacheLimit: > 0 }) {
+                _spare = builder.BuildAlloca(Pointer, "reuse.head");
+                _available = builder.BuildAlloca(context.Int32Type, "reuse.count");
+                Store(LLVMValueRef.CreateConstNull(Pointer), _spare);
+                Store(Index(context.Int32Type, 0), _available);
+                _ownedBlocks.Add((_spare, ObjectPlan.Backing.Growing));
+            }
+            if (plan.Independent is { Policy: ObjectPlan.Retirement.Trace }) {
+                _nodes = builder.BuildAlloca(Pointer, "trace.nodes");
+                _work = builder.BuildAlloca(Pointer, "trace.work");
+                _budget = builder.BuildAlloca(context.Int64Type, "trace.budget");
+                Store(LLVMValueRef.CreateConstNull(Pointer), _nodes);
+                Store(Index(context.Int64Type, 1), _budget);
+                // The first word already links the allocation list.
+                _ownedBlocks.Add((_nodes, ObjectPlan.Backing.Growing));
             }
             foreach ((IInvocationOperation call, ObjectPlan.Backing storage) in plan.Received) {
                 LLVMValueRef owner = builder.BuildAlloca(Pointer, "heap.owner");
@@ -148,7 +164,7 @@ namespace Catalyst.CCSC.Backend {
                 data = builder.BuildAlloca(array, "region.objects");
             }
             LLVMValueRef counts = default;
-            LLVMTypeRef countType = policy.CounterBytes == 1 ? context.Int8Type : policy.CounterBytes == 2 ? context.Int16Type : context.Int32Type;
+            LLVMTypeRef countType = CounterType(policy.CounterBytes);
             if (policy.MetadataBytes != 0) {
                 LLVMTypeRef metadata = policy.Lifetime.Sequential ? context.Int32Type : LLVMTypeRef.CreateArray(countType, (uint) policy.Capacity);
                 counts = builder.BuildAlloca(metadata, policy.Lifetime.Sequential ? "region.cursor" : "region.counts");
@@ -158,6 +174,9 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private LLVMValueRef Destination(IOperation site) {
+            if (_plan.Independent is { } domain && domain.Site == site) {
+                return AllocateNode(domain);
+            }
             if (_dynamic.TryGetValue(site, out DynamicStorage? storage)) {
                 return Reserve(storage);
             }
@@ -204,8 +223,7 @@ namespace Catalyst.CCSC.Backend {
                 LLVMValueRef large = builder.BuildICmp(LLVMIntPredicate.LLVMIntUGT, bytes, Index(context.Int64Type, int.MaxValue));
                 TrapIf(builder.BuildAnd(small, large), "heap.size");
             }
-            LLVMValueRef block = builder.BuildCall2(_acquire.GlobalValueType, _acquire, [ bytes ]);
-            TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, LLVMValueRef.CreateConstNull(Pointer)), "heap.allocation");
+            LLVMValueRef block = AcquireBlock(bytes);
             if (growing) {
                 Store(previous, block);
                 Store(count, storage.Limit);
@@ -229,23 +247,199 @@ namespace Catalyst.CCSC.Backend {
             return Element(storage.Layout, data, index);
         }
 
+        private LLVMValueRef _nodes, _work, _budget, _spare, _available;
+
+        private LLVMValueRef AcquireBlock(LLVMValueRef bytes) {
+            LLVMValueRef block = builder.BuildCall2(_acquire.GlobalValueType, _acquire, [ bytes ]);
+            TrapIf(Equal(block, LLVMValueRef.CreateConstNull(Pointer)), "heap.allocation");
+            return block;
+        }
+
+        private LLVMValueRef ReuseNode(LLVMValueRef bytes) {
+            LLVMValueRef spare = Load(Pointer, _spare);
+            LLVMBasicBlockRef reuse = Block("reuse.take"), acquire = Block("reuse.acquire"), ready = Block("reuse.ready");
+            builder.BuildCondBr(Equal(spare, LLVMValueRef.CreateConstNull(Pointer)), acquire, reuse);
+            builder.PositionAtEnd(reuse);
+            Store(Load(Pointer, spare), _spare);
+            Store(builder.BuildSub(Load(context.Int32Type, _available), Index(context.Int32Type, 1)), _available);
+            builder.BuildBr(ready);
+            builder.PositionAtEnd(acquire);
+            LLVMValueRef fresh = AcquireBlock(bytes);
+            LLVMBasicBlockRef acquired = builder.InsertBlock;
+            builder.BuildBr(ready);
+            builder.PositionAtEnd(ready);
+            LLVMValueRef result = builder.BuildPhi(Pointer);
+            result.AddIncoming([ spare, fresh ], [ reuse, acquired ], 2);
+            return result;
+        }
+
+        private void RetireNode(LLVMValueRef block, int limit) {
+            if (limit == 0) {
+                builder.BuildCall2(_release.GlobalValueType, _release, [ block ]);
+                return;
+            }
+            LLVMBasicBlockRef release = Block("reuse.full"), cache = Block("reuse.save"), done = Block("reuse.done");
+            LLVMValueRef count = Load(context.Int32Type, _available);
+            builder.BuildCondBr(Equal(count, Index(context.Int32Type, limit)), release, cache);
+            builder.PositionAtEnd(release);
+            builder.BuildCall2(_release.GlobalValueType, _release, [ block ]);
+            builder.BuildBr(done);
+            builder.PositionAtEnd(cache);
+            // Only dead storage is overwritten. A reference field guarantees
+            // at least one pointer-sized word even for a headerless node.
+            Store(Load(Pointer, _spare), block);
+            Store(block, _spare);
+            Store(builder.BuildAdd(count, Index(context.Int32Type, 1)), _available);
+            builder.BuildBr(done);
+            builder.PositionAtEnd(done);
+        }
+
+        private LLVMValueRef Equal(LLVMValueRef left, LLVMValueRef right) => builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, left, right);
+
+        private LLVMValueRef Offset(LLVMValueRef address, int bytes) => Element(context.Int8Type, address, Index(context.Int32Type, bytes));
+
+        private LLVMTypeRef CounterType(int bytes) => bytes == 1 ? context.Int8Type : bytes == 2 ? context.Int16Type : context.Int32Type;
+
+        private LLVMValueRef NodeCount(ObjectPlan.IndependentDomain domain, LLVMValueRef node) => Element(SiteLayout(domain.Site), node, Index(context.Int32Type, 1));
+
+        private LLVMValueRef AllocateNode(ObjectPlan.IndependentDomain domain) {
+            int prefix = domain.Policy == ObjectPlan.Retirement.Trace ? 16 : 0;
+            LLVMValueRef bytes = SiteLayout(domain.Site).SizeOf;
+            if (domain.Policy == ObjectPlan.Retirement.Counted) {
+                bytes = builder.BuildAdd(bytes, Index(context.Int64Type, domain.CounterBytes));
+            } else if (prefix != 0) {
+                bytes = builder.BuildAdd(bytes, Index(context.Int64Type, prefix));
+            }
+            LLVMValueRef block = domain.CacheLimit > 0 ? ReuseNode(bytes) : AcquireBlock(bytes);
+            if (domain.Policy == ObjectPlan.Retirement.Counted) {
+                Store(Index(CounterType(domain.CounterBytes), domain.MovesHead ? 1 : 0), NodeCount(domain, block));
+            } else if (domain.Policy == ObjectPlan.Retirement.Trace) {
+                Store(Load(Pointer, _nodes), block);
+                Store(block, _nodes);
+                Store(LLVMValueRef.CreateConstNull(Pointer), Offset(block, 8));
+                Store(builder.BuildSub(Load(context.Int64Type, _budget), Index(context.Int64Type, 1)), _budget);
+            }
+            return prefix == 0 ? block : Offset(block, prefix);
+        }
+
+        private void DropChain(ObjectPlan.IndependentDomain domain, LLVMValueRef first, bool single = false, bool exiting = false) {
+            LLVMBasicBlockRef start = builder.InsertBlock, test = Block("node.test"), release = Block("node.drop"), done = Block("node.end");
+            builder.BuildBr(test);
+            builder.PositionAtEnd(test);
+            LLVMValueRef node = builder.BuildPhi(Pointer);
+            node.AddIncoming([ first ], [ start ], 1);
+            builder.BuildCondBr(Equal(node, LLVMValueRef.CreateConstNull(Pointer)), done, release);
+            builder.PositionAtEnd(release);
+            if (domain.Policy == ObjectPlan.Retirement.Counted) {
+                LLVMValueRef address = NodeCount(domain, node);
+                LLVMTypeRef type = CounterType(domain.CounterBytes);
+                LLVMValueRef count = Load(type, address);
+                LLVMValueRef zero = Index(type, 0);
+                TrapIf(Equal(count, zero), "node.underflow");
+                LLVMValueRef remaining = builder.BuildSub(count, Index(type, 1));
+                Store(remaining, address);
+                LLVMBasicBlockRef last = Block("node.last");
+                builder.BuildCondBr(Equal(remaining, zero), last, done);
+                builder.PositionAtEnd(last);
+            }
+            LLVMValueRef next = single ? default : Load(Pointer, MemberAddress(SiteLayout(domain.Site), node, _fieldIndices[domain.Edges[0]]));
+            RetireNode(node, exiting ? 0 : domain.CacheLimit);
+            if (!single) {
+                node.AddIncoming([ next ], [ builder.InsertBlock ], 1);
+            }
+            builder.BuildBr(single ? done : test);
+            builder.PositionAtEnd(done);
+        }
+
+        // At loop entry no expression temporaries survive. The second link
+        // doubles as a mark and an intrusive worklist, terminated by the
+        // address of the work cell so a marked tail is never null.
+        private void CollectNodes(ObjectPlan.IndependentDomain domain) {
+            LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
+            LLVMValueRef one = Index(context.Int64Type, 1);
+            LLVMBasicBlockRef begin = Block("trace.begin"), done = Block("trace.done");
+            builder.BuildCondBr(Equal(Load(context.Int64Type, _budget), Index(context.Int64Type, 0)), begin, done);
+            builder.PositionAtEnd(begin);
+            Store(_work, _work);
+            foreach (ILocalSymbol root in domain.Roots) {
+                Mark(Load(Pointer, slots[root]));
+            }
+            LLVMBasicBlockRef test = Block("trace.test"), visit = Block("trace.visit"), sweep = Block("trace.sweep");
+            builder.BuildBr(test);
+            builder.PositionAtEnd(test);
+            LLVMValueRef current = Load(Pointer, _work);
+            builder.BuildCondBr(Equal(current, _work), sweep, visit);
+            builder.PositionAtEnd(visit);
+            Store(Load(Pointer, Offset(current, -8)), _work);
+            foreach (IFieldSymbol edge in domain.Edges) {
+                Mark(Load(Pointer, MemberAddress(SiteLayout(domain.Site), current, _fieldIndices[edge])));
+            }
+            builder.BuildBr(test);
+            builder.PositionAtEnd(sweep);
+            // Allow one more allocation than the live population. Each
+            // allocation consumes at least 16 bytes, so this fits in i64.
+            Store(one, _budget);
+            LLVMBasicBlockRef scan = Block("trace.scan"), inspect = Block("trace.inspect"), keep = Block("trace.keep"), drop = Block("trace.drop");
+            builder.BuildBr(scan);
+            builder.PositionAtEnd(scan);
+            LLVMValueRef link = builder.BuildPhi(Pointer);
+            link.AddIncoming([ _nodes ], [ sweep ], 1);
+            LLVMValueRef block = Load(Pointer, link);
+            builder.BuildCondBr(Equal(block, empty), done, inspect);
+            builder.PositionAtEnd(inspect);
+            LLVMValueRef mark = Offset(block, 8);
+            builder.BuildCondBr(Equal(Load(Pointer, mark), empty), drop, keep);
+            builder.PositionAtEnd(keep);
+            Store(empty, mark);
+            Store(builder.BuildAdd(Load(context.Int64Type, _budget), one), _budget);
+            builder.BuildBr(scan);
+            builder.PositionAtEnd(drop);
+            Store(Load(Pointer, block), link);
+            RetireNode(block, domain.CacheLimit);
+            builder.BuildBr(scan);
+            link.AddIncoming([ block, link ], [ keep, builder.InsertBlock ], 2);
+            builder.PositionAtEnd(done);
+
+            void Mark(LLVMValueRef value) {
+                LLVMBasicBlockRef check = Block("trace.check"), push = Block("trace.push"), next = Block("trace.next");
+                builder.BuildCondBr(Equal(value, empty), next, check);
+                builder.PositionAtEnd(check);
+                LLVMValueRef address = Offset(value, -8);
+                builder.BuildCondBr(Equal(Load(Pointer, address), empty), push, next);
+                builder.PositionAtEnd(push);
+                Store(Load(Pointer, _work), address);
+                Store(value, _work);
+                builder.BuildBr(next);
+                builder.PositionAtEnd(next);
+            }
+        }
+
         private void ReleaseRegions() {
             foreach ((LLVMValueRef head, ObjectPlan.Backing storage) in _ownedBlocks) {
-                bool growing = storage == ObjectPlan.Backing.Growing;
-                LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
-                LLVMBasicBlockRef test = Block("heap.test"), release = Block("heap.release"), done = Block("heap.done");
-                builder.BuildBr(test);
-                builder.PositionAtEnd(test);
-                LLVMValueRef block = Load(Pointer, head);
-                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, empty), done, release);
-                builder.PositionAtEnd(release);
-                if (growing) {
-                    Store(Load(Pointer, block), head);
-                }
-                builder.BuildCall2(_release.GlobalValueType, _release, [ block ]);
-                builder.BuildBr(growing ? test : done);
-                builder.PositionAtEnd(done);
+                ReleaseBlocks(head, storage);
             }
+            if (_plan.Independent is { Policy: not ObjectPlan.Retirement.Trace } domain) {
+                foreach (ILocalSymbol root in domain.Roots) {
+                    DropChain(domain, Load(Pointer, slots[root]), exiting: true);
+                }
+            }
+        }
+
+        private void ReleaseBlocks(LLVMValueRef head, ObjectPlan.Backing storage) {
+            bool growing = storage == ObjectPlan.Backing.Growing;
+            LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
+            LLVMBasicBlockRef test = Block("heap.test"), release = Block("heap.release"), done = Block("heap.done");
+            builder.BuildBr(test);
+            builder.PositionAtEnd(test);
+            LLVMValueRef block = Load(Pointer, head);
+            builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, empty), done, release);
+            builder.PositionAtEnd(release);
+            if (growing) {
+                Store(Load(Pointer, block), head);
+            }
+            builder.BuildCall2(_release.GlobalValueType, _release, [ block ]);
+            builder.BuildBr(growing ? test : done);
+            builder.PositionAtEnd(done);
         }
 
         private LLVMValueRef SelectStorage(RegionStorage region) {
@@ -404,6 +598,28 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private void StoreBinding(ISymbol? binding, LLVMValueRef value, LLVMValueRef target) {
+            if (_plan.Independent is { Policy: ObjectPlan.Retirement.Counted } domain &&
+                (binding is ILocalSymbol local && domain.Roots.Contains(local) || SymbolEqualityComparer.Default.Equals(binding, domain.Edges[0]))) {
+                LLVMValueRef previous = Load(Pointer, target);
+                LLVMBasicBlockRef change = Block("node.change"), done = Block("node.done");
+                builder.BuildCondBr(Equal(value, previous), done, change);
+                builder.PositionAtEnd(change);
+                if (!value.IsNull) {
+                    LLVMBasicBlockRef retain = Block("node.retain"), release = Block("node.release");
+                    builder.BuildCondBr(Equal(value, LLVMValueRef.CreateConstNull(Pointer)), release, retain);
+                    builder.PositionAtEnd(retain);
+                    LLVMValueRef address = NodeCount(domain, value);
+                    LLVMTypeRef type = CounterType(domain.CounterBytes);
+                    LLVMValueRef count = Load(type, address);
+                    TrapIf(Equal(count, LLVMValueRef.CreateConstInt(type, ulong.MaxValue)), "node.overflow");
+                    Store(builder.BuildAdd(count, Index(type, 1)), address);
+                    builder.BuildBr(release);
+                    builder.PositionAtEnd(release);
+                }
+                DropChain(domain, previous);
+                builder.BuildBr(done);
+                builder.PositionAtEnd(done);
+            }
             if (binding != null && _owningBindings.TryGetValue(binding, out List<RegionStorage>? regions) && regions.Any(r => r.Counts.Handle != 0)) {
                 LLVMValueRef old = Load(Pointer, target);
                 LLVMBasicBlockRef change = Block("owners.change"), done = Block("owners.done");
@@ -675,7 +891,12 @@ namespace Catalyst.CCSC.Backend {
                 IFieldSymbol field = ((IFieldReferenceOperation) assignment.Target).Field;
                 LLVMValueRef value = Expression(assignment.Value);
                 if (storage.Handle != 0) {
-                    StoreBinding(field, value, MemberAddress(layout, storage, _fieldIndices[field]));
+                    LLVMValueRef address = MemberAddress(layout, storage, _fieldIndices[field]);
+                    if (_plan.Independent is { MovesHead: true } domain && domain.Site == creation) {
+                        Store(value, address);
+                    } else {
+                        StoreBinding(field, value, address);
+                    }
                 } else if (scalars != null && scalars.TryGetValue(field, out LLVMValueRef slot)) {
                     StoreBinding(field, value, slot);
                 }

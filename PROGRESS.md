@@ -475,6 +475,73 @@ foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
 & /usr/bin/time -l "$d/C"
 ```
 
+## Independent heap lifetimes from `e2d6c12`
+
+CCSC can retire nodes within a running invocation. The [language reference](docs/lang/en-US/language-reference/index.md#independent-node-lifetimes) describes the supported subset, the [architecture notes](docs/lang/en-US/assumptions/index.md#independent-reclamation) explain the proof and the [compiler reference](docs/lang/en-US/compiler-reference/index.md#dynamic-storage-linkage) describes metadata and provider linkage.
+
+### Storage and ownership
+
+- Existing bounded reuse proofs run first. For a closed, single-site local graph with replacement, CCSC can choose unique ownership, counted immutable links or local tracing of mutable links. The compiler uses Roslyn operations, local roots and capture summaries. Direct pushes can move ownership into the successor field. Pop and last-owner release walk chains iteratively. Only counted nodes have a trailing counter. Counts are thread-confined and checked.
+- Tracing uses two links in each allocation, one for enumeration and one for marking and worklist traversal. It runs at construction loop entry under allocation pressure. Each sweep grants one allocation plus one per survivor. The traversal uses no recursive native calls or separately allocated worklist. Root discovery excludes unproven incoming references. Marking can be delayed after a sudden drop in the live set.
+- Repeated clears can enable a private same-site free list. CATMMLIB's lazy slots and reusable storage informed the choice. CCSC knows the layout and invocation, so this path needs no shared slab, size-class lookup or locks. The 512-byte limit on idle requests is a tuning choice using conservative layout bounds. The compiler acquires storage lazily, returns surplus blocks and drains the cache on normal exit. No Core source or dependency was added.
+- Direct factory forwarding propagates compatible ownership through recursive and mutually recursive calls. A repeated receiving site can own a fresh region per iteration when no reference can cross iterations. Break, continue, return and fallthrough retire the correct cells. Two previous rejection cases now have positive coverage. Carried aliases and indirect re-export without a proven destination remain negative cases.
+
+### Verification recorded during development
+
+The baseline passed 131 tests. The expanded Release suite passed 135 with zero failures and three Windows-only skips on macOS ARM64. [Independent.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Independent.cs) adds five results for 4,096 inputs at each of O0, O1, O2, O3, Os and Oz. The resulting 122,880 additional comparisons bring the .NET total to 1,081,464 alongside 24,480 existing independent graph-model checks. The new graph cases use .NET as their oracle. Four simultaneous native workers exercised private allocation and reclamation. Counter selection was checked across the byte-to-word boundary in IR.
+
+The guarded provider at O0 and O2 and an LLVM 23 AddressSanitizer run passed 4,096 lengths and 43 injected failures. The following peak outstanding requests were identical at 1,024 and 1,048,576 iterations. They include cache entries, payload and CCSC metadata. Allocator rounding, internal metadata and externally fragmented memory are excluded.
+
+| Workload | Acquisitions at 1,048,576 | Peak requested bytes | Per-node overhead on this target |
+| --- | ---: | ---: | --- |
+| Unique chain | 26 | 416 | None |
+| Shared tail | 16 | 272 | 1 byte |
+| Mutable cycles | 7 | 224 | 16 bytes |
+| Repeated forwarded region | 2,228,224 | 136 | 8 bytes per block |
+
+A separate instrumented IR copy recorded 950,246 unique slot reuses, 983,040 shared retains and 2,031,616 shared decrements. The cyclic workload ran 262,145 sweeps, visited 786,433 marked nodes and retired 1,048,572 nodes before final cleanup. These counts describe the seeded workloads only. All normal exits balanced provider requests and releases. Provider release does not guarantee immediate physical page return.
+
+Independent LLVM verification covered 17 modules at both pointer widths and 51 objects across i386 Linux, x64 Linux and x64 Windows. Native linking and execution remain unverified on Windows and Linux. The Windows entry probe still lowers to a bare return or an explicit call to ExitProcess with 37 in ECX. The loader and termination question remains open.
+
+### Performance and regressions
+
+The measurement setup matches the preceding heap section on Apple M4 Max, macOS ARM64, .NET SDK 11.0.101, LLVM 23 and Apple clang with the host C driver at O2 and libSystem. All 42 combinations of seven fixtures and six optimization levels matched the baseline byte for byte in portable IR and host objects. Fixtures were OwnershipBench, Stability, Reachability, HelloWorldWindows, Heap, HeapInput and HeapExtent. O2 reruns of primitive, scalar, borrow and factory took 0.694–0.698 ns per iteration against 0.692 previously. Stability changing took 7.959 vs 7.823 and Reachability topology took 9.243 vs 9.301. Exact and growing retained lists at 32,768 nodes took 1.671 and 1.864 ns per node vs 1.633 and 1.801. Timing differences on identical objects are inconclusive.
+
+For the three independent workloads the same input was compiled with both revisions. The driver reports median CPU ns per source iteration across seven batches of 1,048,576 iterations with seed 1847. Direct release was an intermediate implementation before free-list reuse. The C controls implement the unique case. NativeAOT uses a separate .NET 11 Release speed build and elapsed Stopwatch time. Checksums agreed. The controls use different drivers and allocation policies.
+
+| Implementation | Unique | Shared | Cycles |
+| --- | ---: | ---: | ---: |
+| Baseline collective | 1.213 | 1.545 | 1.463 |
+| Intermediate direct release | 16.408 | 20.555 | 22.673 |
+| Independent with reuse | 1.949 | 2.837 | 4.824 |
+| C malloc/free | 15.705 | — | — |
+| C with local CATMMLIB archive | 11.043 | — | — |
+| NativeAOT elapsed | 4.469 | 5.996 | 6.677 |
+
+The baseline retained construction history. Independent reuse reduced peak process RSS from 21,282,816 to 1,835,008 bytes at a cost in CPU time. The three-function O2 object grew from 1,416 to 2,264 bytes and from 224 to 415 ARM64 instructions. Both linked drivers occupied 33,832 bytes. The final object referenced only malloc and free. A single compiler run including IR output took 0.67 s and 146,014,208 peak RSS bytes vs 0.64 s and 145,915,904. These samples do not establish a compiler performance trend. Separate tail latency, external fragmentation and allocator internals were not measured.
+
+Use the Release, portable and provider commands above. For the common benchmark subset, run the following from the repository root with the same toolchain. Point `$compiler` at each built revision while keeping the current inputs. The subset omits later methods that require new transfer proofs.
+
+```powershell
+$programs = "Catalyst.CCSC/Catalyst.CCSC.Tests/Programs"
+$compiler = "artifacts/bin/Catalyst.CCSC/release/ccsc"
+$d = "artifacts/lifetimes"
+New-Item -ItemType Directory -Force $d | Out-Null
+$source = Get-Content -Raw "$programs/Independent.cs"
+$source = $source.Substring(0, $source.IndexOf("    private static int Read(")) + "}"
+$source = $source.Remove($source.IndexOf("internal sealed class Branch"), $source.IndexOf("public static class Independent") - $source.IndexOf("internal sealed class Branch"))
+Set-Content -Encoding utf8NoBOM "$d/local.cs" $source
+& /usr/bin/time -l $compiler "$d/local.cs" -O2 --emit-ir "$d/local.ll" -o "$d/local.o"
+& /usr/bin/cc -O2 -DINDEPENDENT "$programs/HeapBench.c" "$d/local.o" -o "$d/local"
+& /usr/bin/time -l "$d/local"
+& /usr/bin/cc -O2 -DINDEPENDENT -DREFERENCE_C "$programs/HeapBench.c" -o "$d/direct"
+& "$d/direct"
+```
+
+### Remaining boundaries
+
+Independent reclamation requires one proven local domain. Arbitrary mixed-provider graphs, dynamic owners escaping across iterations, mutable publication, unrestricted constructors and independent retirement across several communicating sites remain outside this proof. Eligible collective regions can retain disconnected nodes through scope exit. A perpetual invocation using that policy cannot assume bounded memory. Unsafe transfers remain diagnostics. Allocation and counter failures use the interim trap path. Permanent failure semantics and any mutable cross-thread ownership protocol still require owner decisions.
+
 ## Planned features
 
 - [ ] Add structures and general instance members in Phase 7.

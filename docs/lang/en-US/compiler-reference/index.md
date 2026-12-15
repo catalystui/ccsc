@@ -75,7 +75,9 @@ Native emission binds these functions after setting the target data layout. On m
 
 The compiler verifies portable IR, removes unreachable internal definitions and unused declarations in modules requesting heap support, then verifies the result. Exported definitions remain roots. An unused private graph builder cannot by itself require native allocation. A source program's own imports are separate from compiler-generated storage support.
 
-The current failure path uses `llvm.trap`. The compiler checks dynamic sizes using target layout, keeps per-block growth within the portable range and rejects an exact request larger than the signed 32-bit addressable extent on a 32-bit layout. Windows release status is checked. This interim behavior has no cleanup guarantee on abnormal termination. It is not an implementation of C# exceptions.
+Independent nodes use the same two provider declarations. Unique nodes need only their payload. Shared chains place a checked 8-, 16- or 32-bit non-atomic count just after the target layout. Mutable traced nodes instead reserve 16 bytes before the payload for two links at eight-byte offsets. The compiler supplies the exact fields to visit. There are no runtime layout tables. A free list, when selected, holds only same-site blocks within one invocation. Its head and count are private. No extra provider API is required.
+
+The current failure path uses `llvm.trap`. Counter overflow and underflow also trap. The compiler checks dynamic sizes using target layout, keeps per-block growth within the portable range and rejects an exact request larger than the signed 32-bit addressable extent on a 32-bit layout. Windows release status is checked. This interim behavior has no cleanup guarantee on abnormal termination. It is not an implementation of C# exceptions.
 
 ## Native Interoperability
 

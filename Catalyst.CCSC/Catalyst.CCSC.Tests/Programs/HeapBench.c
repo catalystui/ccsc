@@ -24,6 +24,40 @@ static void *acquire(size_t bytes) {
 #define release free
 #endif
 
+#ifdef INDEPENDENT
+typedef struct Link { int value; struct Link *next; } Link;
+
+static int node_unique(int n, unsigned seed) {
+    Link *head = NULL;
+    unsigned sum = 0;
+    while (n-- > 0) {
+        if (head && !(n & 7)) {
+            sum += head->value;
+            Link *old = head;
+            head = head->next;
+            release(old);
+            continue;
+        }
+        Link *item = acquire(sizeof(Link));
+        *item = (Link){n, head};
+        head = item;
+        if ((seed & 1) && (n & 31) == 1) {
+            while (head) {
+                Link *old = head;
+                head = head->next;
+                release(old);
+            }
+        }
+    }
+    if (head) sum += head->value;
+    while (head) {
+        Link *old = head;
+        head = head->next;
+        release(old);
+    }
+    return (int)sum;
+}
+#else
 typedef struct Node { int64_t value; struct Node *next, *back; } Node;
 typedef struct Block { struct Block *previous; Node items[]; } Block;
 
@@ -69,12 +103,41 @@ int heap_stream(int n) {
     }
     return (int)result;
 }
+#endif
+#elif defined(INDEPENDENT)
+extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned);
 #elif !defined(EXACT_ONLY)
 extern int heap_exact(int), heap_stream(int);
 #else
 extern int heap_exact(int);
 #endif
 
+#ifdef INDEPENDENT
+int main(void) {
+    int (*cases[])(int,unsigned) = {node_unique,
+#ifndef REFERENCE_C
+        node_shared, node_cycles
+#endif
+    };
+    const char *names[] = {"unique", "shared", "cycles"};
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        double times[7];
+        unsigned checksum = 0;
+        for (int trial = 0; trial < 7; trial++) {
+            clock_t start = clock();
+            checksum += (unsigned)cases[i](1048576, 1847);
+            times[trial] = 1e9 * (clock() - start) / CLOCKS_PER_SEC / 1048576;
+            for (int k = trial; k > 0 && times[k] < times[k - 1]; k--) {
+                double swap = times[k];
+                times[k] = times[k - 1];
+                times[k - 1] = swap;
+            }
+        }
+        printf("%s %.3f ns/iteration %u\n", names[i], times[3], checksum);
+    }
+    return 0;
+}
+#else
 int main(void) {
     int (*cases[])(int) = {heap_exact,
 #ifndef EXACT_ONLY
@@ -102,3 +165,4 @@ int main(void) {
     }
     return 0;
 }
+#endif

@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $prefix = Join-Path $OutputDirectory "Heap"
-& $Compiler "$PSScriptRoot/Programs/Heap.cs" --ir-only -o "$prefix.ll"
+& $Compiler "$PSScriptRoot/Programs/Heap.cs" "$PSScriptRoot/Programs/Independent.cs" --ir-only -o "$prefix.ll"
 $source = Get-Content -Raw "$prefix.ll"
 # Redirect the portable symbols in a private copy. Replace the trap declaration
 # as well, so optimizer assumptions about intrinsic memory effects cannot leak.

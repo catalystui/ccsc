@@ -155,8 +155,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { static readonly C First=Second; static readonly C Second=new C(); }", "immutable object", "CCSC1001")]
         [DataRow("class C { C next; static void Link(C a,C b){ a.next=b; } static void Bad(int n) { C h=null; while(n-->0) { C a=new C(); if(h!=null)Link(a,h); C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C h=null; while(n-->0) { C a=new C {next=h}; C b=new C {next=a}; h=b; } } }", "Cannot bound", "CCSC1002")]
-        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static C Bad(int n)=>Build(n); }", "single receiving lifetime", "CCSC1002")]
-        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static void Bad(int n){while(n-->0)Build(n);} }", "single receiving lifetime", "CCSC1002")]
+        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static int Bad(int n){C old=null; while(n-->0){C h=Build(n); if(old==h)return 1; old=h;} return 0;} }", "single receiving lifetime", "CCSC1002")]
+        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static C Bad(int n){C h=Build(n);return h;} }", "single receiving lifetime", "CCSC1002")]
         [DataRow("class C { System.WeakReference<C> weak; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
@@ -444,16 +444,32 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-Oz")]
         public async Task DynamicStorageAgainstDotNet(string optimization) {
             string source = ProgramFile("Heap.cs");
+            string independent = ProgramFile("Independent.cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "heap.obj" : "heap.o");
             string ir = PathInOutput("heap.ll");
-            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            Assert.AreEqual(0, await Program.Main([ source, independent, optimization, "--emit-ir", ir, "-o", obj ]));
             using LLVMContextRef context = LLVMContextRef.Create();
             using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            string unique = module.GetNamedFunction("node_unique").PrintToString();
+            string shared = module.GetNamedFunction("node_shared").PrintToString();
+            string cycles = module.GetNamedFunction("node_cycles").PrintToString();
+            Assert.Contains("node.drop", unique);
+            Assert.DoesNotContain("node.retain", unique);
+            Assert.DoesNotContain("trace.", unique);
+            Assert.Contains("node.overflow", shared);
+            Assert.Contains("node.underflow", shared);
+            Assert.DoesNotContain("trace.", shared);
+            Assert.Contains("trace.sweep", cycles);
+            Assert.Contains("trace.sweep", module.GetNamedFunction("node_branch").PrintToString());
+            Assert.Contains("reuse.take", shared);
+            Assert.DoesNotContain("node.retain", cycles);
             string exact = module.GetNamedFunction("heap_exact").PrintToString();
             string stream = module.GetNamedFunction("heap_stream").PrintToString();
             Assert.Contains("call ptr @ccsc.heap.acquire", exact);
             Assert.Contains("call void @ccsc.heap.release", exact);
             Assert.Contains("heap.size.error", exact);
+            Assert.DoesNotContain("reuse.", exact);
+            Assert.DoesNotContain("reuse.", stream);
             Assert.DoesNotContain("heap.used", exact);
             Assert.DoesNotContain("heap.limit", exact);
             string received = module.GetNamedFunction("heap_received").PrintToString();
@@ -473,12 +489,13 @@ namespace Catalyst.CCSC.Tests {
                 }
                 public static class HeapOracle {
                     public static int[] Run(int n, uint seed) => [
-                        Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n)
+                        Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n),
+                        Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed)
                     ];
                 }
                 """;
             CSharpCompilation compilation = CSharpCompilation.Create("HeapReference",
-                [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)), CSharpSyntaxTree.ParseText(oracle) ],
+                [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)), CSharpSyntaxTree.ParseText(File.ReadAllText(independent)), CSharpSyntaxTree.ParseText(oracle) ],
                 [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
@@ -497,10 +514,12 @@ namespace Catalyst.CCSC.Tests {
                 #define WORKER void *
                 #endif
                 extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
-                static unsigned sums[4];
+                extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
+                static unsigned sums[4], independent[4];
                 static WORKER work(void *arg) {
                     int k = (int)(uintptr_t)arg;
                     int n = 250000+k;
+                    independent[k] = (unsigned)node_unique(1000000,1)+(unsigned)node_shared(1000000,1847)+(unsigned)node_cycles(1000000,1847)+(unsigned)node_repeat(100000);
                     sums[k] = (unsigned)heap_exact(n) + (unsigned)heap_stream(n);
                     return 0;
                 }
@@ -509,7 +528,7 @@ namespace Catalyst.CCSC.Tests {
                     for (int i=0;i<4096;i++) {
                         seed = seed * 1664525u + 1013904223u;
                         int n = (int)((seed >> 8) % 524) - 8;
-                        printf("%d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n));
+                        printf("%d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed));
                     }
                 #ifdef _WIN32
                     HANDLE threads[4];
@@ -521,6 +540,7 @@ namespace Catalyst.CCSC.Tests {
                     for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,work,(void*)i)) return 1;
                     for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
                 #endif
+                    for (unsigned i=1;i<4;i++) if (independent[i] != independent[0]) return 4;
                     for (unsigned i=0;i<4;i++) if (sums[i] != (250000u+i)*(249999u+i)) return 3;
                     return 0;
                 }
@@ -621,6 +641,72 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("call ptr @ccsc.heap.acquire", text);
             Assert.DoesNotContain("heap.used", text);
             Assert.DoesNotContain("region.objects", text);
+        }
+
+        [TestMethod]
+        public async Task DynamicFactoriesForwardAndDiscardRepeatedResults() {
+            string source = PathInOutput("forward.cs");
+            string ir = PathInOutput("forward.ll");
+            File.WriteAllText(source, """
+                class C {
+                    C next;
+                    static C Build(int n) {
+                        C h = null;
+                        while (n-- > 0) h = new C { next = h };
+                        return h;
+                    }
+                    static C Forward(int n) => Build(n);
+                    [CCSC.NativeExport("discard")]
+                    static void Discard(int n) {
+                        while (n-- > 0) Forward(n);
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            string discard = module.GetNamedFunction("discard").PrintToString();
+            Assert.Contains("loop.release", discard);
+            Assert.Contains("@ccsc.heap.release", discard);
+            Assert.DoesNotContain("node.", discard);
+        }
+
+        [TestMethod]
+        [DataRow(1, "i8")]
+        [DataRow(253, "i8")]
+        [DataRow(254, "i16")]
+        public async Task IndependentCounterIncludesTransientOwner(int aliases, string width) {
+            string source = PathInOutput("counts.cs");
+            string ir = PathInOutput("counts.ll");
+            System.Text.StringBuilder bindings = new(), retain = new(), observe = new();
+            for (int i = 0; i < aliases; i++) {
+                bindings.Append($"Node a{i}=null;");
+                retain.Append($"if(n=={i}) a{i}=head;");
+                observe.Append($"if(a{i}!=null) sum+=a{i}.Value;");
+            }
+            File.WriteAllText(source, $$"""
+                class Node { public Node Next; public int Value; }
+                public class Demo {
+                    public static int Run(int n) {
+                        Node head=null;
+                        int sum=0;
+                        {{bindings}}
+                        while(n-->0) {
+                            head=new Node { Next=head, Value=n };
+                            {{retain}}
+                            if(head!=null && (n&1)==0) head=head.Next;
+                        }
+                        {{observe}}
+                        return sum;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
+            string text = File.ReadAllText(ir);
+            Assert.Contains("node.overflow", text);
+            Assert.Contains("sub " + width + " ", text);
+            Assert.DoesNotContain("trace.", text);
+            Assert.DoesNotContain("reuse.", text);
         }
 
         [TestMethod]

@@ -71,7 +71,7 @@ namespace Catalyst.CCSC.Backend {
                 };
                 if (local != null && !plan.ScalarAliases.ContainsKey(local) && !plan.ScalarChoices.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
                     slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
-                    if (_owningBindings.ContainsKey(local)) {
+                    if (_owningBindings.ContainsKey(local) || plan.Independent?.Roots.Contains(local) == true) {
                         Store(LLVMValueRef.CreateConstNull(Pointer), slots[local]);
                     }
                 }
@@ -309,7 +309,17 @@ namespace Catalyst.CCSC.Backend {
                     if (SourceCompiler.IsObject(assignment.Type) && binding is ILocalSymbol or IParameterSymbol && SymbolEqualityComparer.Default.Equals(binding, ObjectPlan.BindingSymbol(assignment.Value))) {
                         return assigned;
                     }
-                    StoreBinding(binding, assigned, target);
+                    if (_plan.Independent is { MovesHead: true } domain && (assignment.Value == domain.Site ||
+                        domain.Policy == ObjectPlan.Retirement.Unique && binding is ILocalSymbol root && domain.Roots.Contains(root))) {
+                        // Push moves the old head into the new link. Pop moves
+                        // the successor back, so only the detached node dies.
+                        if (assignment.Value != domain.Site) {
+                            DropChain(domain, Load(Pointer, target), assignment.Value is IFieldReferenceOperation);
+                        }
+                        Store(assigned, target);
+                    } else {
+                        StoreBinding(binding, assigned, target);
+                    }
                     return assigned;
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);

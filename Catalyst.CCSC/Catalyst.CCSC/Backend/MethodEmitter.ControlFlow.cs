@@ -50,13 +50,17 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMBasicBlockRef test = Block("loop.test");
             LLVMBasicBlockRef body = Block("loop.body");
-            LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : test;
+            _plan.RepeatedReceivers.TryGetValue(loop, out List<IInvocationOperation>? received);
+            LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : received != null ? Block("loop.release") : test;
             LLVMBasicBlockRef end = Block("loop.end");
             loopTargets.Add(loop.ContinueLabel, step);
             loopTargets.Add(loop.ExitLabel, end);
             
             builder.BuildBr(test);
             builder.PositionAtEnd(test);
+            if (_plan.Independent is { Policy: ObjectPlan.Retirement.Trace } domain && domain.Loop == loop) {
+                CollectNodes(domain);
+            }
             if (condition == null) {
                 builder.BuildBr(body);
             } else {
@@ -79,15 +83,32 @@ namespace Catalyst.CCSC.Backend {
             }
             Statement(loop.Body);
             FallThrough(step);
-            if (loop is IForLoopOperation forLoop) {
+            if (step != test) {
                 builder.PositionAtEnd(step);
-                foreach (IOperation increment in forLoop.AtLoopBottom) {
-                    Statement(increment);
+                ReleaseIteration();
+                if (loop is IForLoopOperation forLoop) {
+                    foreach (IOperation increment in forLoop.AtLoopBottom) {
+                        Statement(increment);
+                    }
                 }
                 FallThrough(test);
             }
             builder.PositionAtEnd(end);
+            ReleaseIteration();
             EndBindings(loop);
+
+            void ReleaseIteration() {
+                if (received == null) {
+                    return;
+                }
+                // Continue flows through step. Break jumps directly to end.
+                // Return uses the same owner cell in ReleaseRegions.
+                foreach (IInvocationOperation call in received) {
+                    LLVMValueRef owner = _objectStorage[call];
+                    ReleaseBlocks(owner, _plan.Received[call]);
+                    Store(LLVMValueRef.CreateConstNull(Pointer), owner);
+                }
+            }
             loopTargets.Remove(loop.ContinueLabel);
             loopTargets.Remove(loop.ExitLabel);
         }
