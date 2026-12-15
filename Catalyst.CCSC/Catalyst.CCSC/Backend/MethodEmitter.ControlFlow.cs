@@ -58,8 +58,10 @@ namespace Catalyst.CCSC.Backend {
             
             builder.BuildBr(test);
             builder.PositionAtEnd(test);
-            if (_plan.Independent is { Policy: ObjectPlan.Retirement.Trace } domain && domain.Loop == loop) {
-                CollectNodes(domain);
+            foreach (ObjectPlan.IndependentDomain domain in _plan.Domains) {
+                if (domain.Loop == loop && domain.Policy == ObjectPlan.Retirement.Trace) {
+                    CollectNodes(domain);
+                }
             }
             if (condition == null) {
                 builder.BuildBr(body);

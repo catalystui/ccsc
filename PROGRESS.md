@@ -542,6 +542,89 @@ Set-Content -Encoding utf8NoBOM "$d/local.cs" $source
 
 Independent reclamation requires one proven local domain. Arbitrary mixed-provider graphs, dynamic owners escaping across iterations, mutable publication, unrestricted constructors and independent retirement across several communicating sites remain outside this proof. Eligible collective regions can retain disconnected nodes through scope exit. A perpetual invocation using that policy cannot assume bounded memory. Unsafe transfers remain diagnostics. Allocation and counter failures use the interim trap path. Permanent failure semantics and any mutable cross-thread ownership protocol still require owner decisions.
 
+## Integrated ownership and reclamation from `bcf93b0`
+
+### Scope and audit
+
+The [planner](Catalyst.CCSC/Catalyst.CCSC/Frontend/SourceCompiler.cs) maps allocation sites and owning bindings to independent domains. The [emitter](Catalyst.CCSC/Catalyst.CCSC/Backend/MethodEmitter.Memory.cs) selects private state per domain and specializes release by policy. This keeps the existing portable acquire/release contract and avoids runtime provider dispatch. The [architecture notes](docs/lang/en-US/assumptions/index.md#independent-reclamation) describe the proofs, storage responsibilities and Phase 7 dependencies.
+
+- Disjoint chains can share idle slots. Distinct layouts in a method can use independent unique, counted, traced and collective policies. Branching immutable nodes have checked 64-bit ownership counts. Their dead count words link pending nodes during iterative release. Duplicate edges each contribute one owner.
+- Mutable graphs can span several layouts and construction sites. A shared sweep drains typed worklists. Stable incoming frame fields and supported summarized helper writes participate in root discovery. Earlier invocation-owned results can back outgoing borrows.
+- A fresh factory result can replace a single loop-carried owner. The old graph stays alive through argument evaluation and construction. An extra owner cell prevents destination overwrite. A second carried alias still prevents this proof.
+- The integration audit addressed three hazards. A second allocation before a safe point could wrap the remaining trace budget, so it now saturates at zero. A declaration inside an outer loop could lose its previous chain upon re-entry, so scope exits retire it. Frame packing now excludes observed incoming holders and borrowed frame sites. Simpler domains retain the original emission order.
+- The initial multi-layout lowering issued 2,097,152 native requests for 1,048,576 iterations. Sharing maximum-stride blocks among compatible layouts reduced that to 30 requests, increasing peak outstanding requests from 1,080 to 1,200 bytes. Eliminating redundant drops of initially null fields reduced the integration O2 object from 10,072 to 9,696 bytes.
+
+### Acceptance evidence
+
+The baseline Release run passed 135 tests. A clean source archive of the final implementation built without warnings or errors and passed 137 tests with zero failures and three Windows-only skips. The new [integration workloads](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Integration.cs) added nine results per input for 4,096 seeded inputs at O0, O1, O2, O3, Os and Oz on macOS ARM64. The cumulative total was 1,302,648 matching .NET comparisons. The existing 24,480 independent graph-model checks remain separate. Four native workers exercised simultaneous invocations. A million-node graph with two edges per predecessor was retired on both replacement and exit at O0. The negative suite rejects a second surviving alias during factory replacement.
+
+The guarded provider ran at O0 and O2. A separate LLVM 23 AddressSanitizer build instrumented the IR and provider. All passed 151 allocation failures and injected counter underflow and overflow. An independent model of the hub/spoke graph checked the number of visited, preserved and discarded nodes at each sweep over 64 seeds of 4,096 iterations. The model tracks the current chain and the prefix retained through an interior reference. Every normal exit balanced native requests and releases. Test instrumentation stays in a private copy of IR.
+
+LLVM verification covered 18 modules under both 32-bit and 64-bit pointer layouts. Cross-generation produced 54 objects for i386 Linux, x86-64 Linux and x86-64 Windows. Only macOS ARM64 was linked and executed natively. The Windows empty start still emits a return. The explicit exit probe has an ExitProcess relocation, status 37 in ECX, a 40-byte stack adjustment and unwind information. Native Windows termination remains unresolved. No PE loader, final imports or Linux native result is inferred from these objects.
+
+### Measurements
+
+Apple M4 Max, macOS 27.2.1 ARM64, .NET SDK 11.0.101 Release apphost, LLVM 23.1.6 and Apple clang 21.0.0. Native drivers used `/usr/bin/cc -O2` and libSystem. O2 medians are CPU nanoseconds per outer input iteration for seven batches of 1,048,576 with seed 1847. Loops and nested cases can construct multiple objects per iteration. The NativeAOT comparison uses the same C# methods in a separate .NET 11 Release speed build with a stub export attribute and elapsed Stopwatch time. Checksums matched. Peak bytes are the maximum sum of outstanding provider requests, including cached slots and compiler metadata. The same peaks held at 4,096 and 1,048,576 iterations. They exclude allocator-private rounding and fragmentation.
+
+| Workload | CCSC ns | NativeAOT ns | Native requests at 1,048,576 | Peak bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two construction sites | 2.256 | 3.961 | 16 | 256 |
+| Branching shared DAG | 5.279 | 6.178 | 32 | 1,024 |
+| Mixed-layout cycles | 7.425 | 10.452 | 30 | 1,200 |
+| Three simultaneous policies | 8.946 | 12.892 | 23 | 664 |
+| Incoming frame root | 3.244 | 3.933 | 15 | 600 |
+| Replace factory result | 36.933 | 15.734 | 2,752,512 | 336 |
+| Independent loops | 9.392 | 11.166 | 262,183 | 1,496 |
+| Nested pairs of chains | 19.405 | 52.902 | 16 | 256 |
+| Borrow earlier region | 1.844 | 5.352 | 17 | 296 |
+
+The two-site C control uses the same workload and private idle list. It measured 1.708 ns with malloc/free and 1.909 ns with the local CATMMLIB archive. Factory replacement has high acquisition frequency and was slower than NativeAOT in this sample. The workloads and timing sources do not support a universal ranking.
+
+The DAG executed 4,653,056 retains and as many decrements. The three-policy case executed 3,276,800 of each. Unique chains executed neither. The two-layout case had 131,074 sweeps, 1,835,016 visits and 2,097,136 retirements before exit. Mean CPU time sampled every 1,024th sweep was about 391 ns in the instrumented O2 run including hooks, timing and provider work. This does not establish tail latency. The native allocator can retain pages after provider release.
+
+Intermediate cache trials used identical original seven workloads and varied the private budget between 0, 256, 512, 1,024 and 2,048 bytes. The branching case took 16.96, 13.48, 10.82, 5.03 and 4.93 ns per iteration respectively. The mixed-layout case took 30.18, 20.58, 11.81, 7.56 and 7.35. The object grew from 6,912 bytes without reuse to 8,616 at every nonzero budget. The compiler therefore retains 512 bytes for ordinary eligible groups and allows 1,024 for branching counted and multi-layout domains. These are conservative per-domain idle budgets. They do not limit live capacity. Wide layout differences disable shared reuse.
+
+| Level | Integration object bytes | Static ARM64 instructions | Linked driver bytes |
+| --- | ---: | ---: | ---: |
+| O0 | 19,240 | 4,127 | 50,832 |
+| O1 | 9,816 | 2,146 | 34,128 |
+| O2 | 9,696 | 2,109 | 34,160 |
+| O3 | 10,128 | 2,208 | 34,160 |
+| Os | 9,088 | 1,945 | 34,224 |
+| Oz | 9,440 | 1,829 | 34,752 |
+
+The O2 compiler run including IR output took 0.55 seconds and peaked at 161,710,080 RSS bytes. The native driver peaked at 1,982,464 bytes. The NativeAOT driver occupied 1,450,792 bytes and peaked at 18,956,288 RSS bytes. The O2 Mach-O object had only a text section. Relocations and the link map show malloc, free and LLVM's optimized calloc through libSystem. Portable IR still uses the two provider hooks. No global allocator state, initialization, synchronization or runtime layout tables were added.
+
+Portable IR and native object bytes matched `bcf93b0` for all 48 combinations of six optimization levels with OwnershipBench, Stability, Reachability, HelloWorldWindows, Heap, HeapInput, HeapExtent and Independent. An intermediate change in trace block order affected O0 code and was corrected. Representative O2 CPU ns per iteration before and after were 0.500 and 0.520 for primitive, 0.481 and 0.467 for scalar, 5.206 and 5.152 for changing graphs, 6.492 and 6.368 for topology and 3.319 and 3.336 for independent cycles. The retained 32,768-node exact and growing lists took 1.068 and 1.221 ns per node before, 1.099 and 1.207 after. Timing variation on identical objects does not establish a regression or improvement.
+
+### Reproduction and decision
+
+Use the existing Release, portable verification and guarded-provider commands above. On macOS with LLVM 23 on PATH, add the following for the integration benchmark. The C control also accepts `-DCATMM` with the compatible Core archive and headers described above.
+
+```powershell
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+$programs = "Catalyst.CCSC/Catalyst.CCSC.Tests/Programs"
+$compiler = "artifacts/bin/Catalyst.CCSC/release/ccsc"
+$d = "artifacts/integration"
+New-Item -ItemType Directory -Force $d | Out-Null
+foreach ($level in "O0", "O1", "O2", "O3", "Os", "Oz") {
+    $out = "$d/integration-$level"
+    & /usr/bin/time -l $compiler "$programs/Integration.cs" "-$level" --emit-ir "$out.ll" -o "$out.o"
+    & /usr/bin/cc -O2 -DINTEGRATION "$programs/HeapBench.c" "$out.o" "-Wl,-map,$out.map" -o $out
+    & /usr/bin/time -l $out
+    llvm-objdump -d -h -r "$out.o" > "$out.inspection"
+    & /usr/bin/nm -u "$out.o"
+    & /usr/bin/otool -L $out
+}
+& /usr/bin/cc -O2 -DINTEGRATION -DREFERENCE_C "$programs/HeapBench.c" -o "$d/reference"
+& "$d/reference"
+```
+
+The evidence supports starting Phase 7 design within the documented subset. Multiple domains still need a closed proof for each participating node type. Arbitrary communicating providers, unrestricted loop-carried owners, unknown helper effects, general constructor capture and mixed-layout counted DAGs remain conservative boundaries. A collective region may retain history until exit. Factory results still transfer complete regions. Physical memory availability, external fragmentation and arbitrary nonterminating workloads are outside the measured guarantees.
+
+The [Phase 7 review](docs/lang/en-US/assumptions/index.md#implications-for-phase-7-and-later-language-work) covers embedded references, copies, address stability, accessors, arrays, generic layouts, dispatch and captured state. Composite native signatures, permanent exhaustion or recovery semantics, unwinding and mutable cross-thread publication remain owner decisions. No such semantics or Phase 7 features were added.
+
 ## Planned features
 
 - [ ] Add structures and general instance members in Phase 7.

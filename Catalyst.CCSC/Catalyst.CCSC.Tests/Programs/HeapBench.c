@@ -24,7 +24,37 @@ static void *acquire(size_t bytes) {
 #define release free
 #endif
 
-#ifdef INDEPENDENT
+#if defined(INTEGRATION)
+typedef struct Link { struct Link *next; int value; } Link;
+
+static int many_sites(int n, unsigned seed) {
+    Link *head = NULL, *spare = NULL;
+    unsigned sum = 0;
+    while (n-- > 0) {
+        seed = seed * 1664525u + 1013904223u;
+        Link *item = spare;
+        if (item) spare = item->next;
+        else item = acquire(sizeof(Link));
+        *item = (Link){head, seed & 8 ? -n : n};
+        head = item;
+        sum += head->value;
+        if (!(n & 15)) {
+            while (head) {
+                Link *old = head;
+                head = head->next;
+                old->next = spare;
+                spare = old;
+            }
+        }
+    }
+    while (spare) {
+        Link *old = spare;
+        spare = old->next;
+        release(old);
+    }
+    return (int)sum;
+}
+#elif defined(INDEPENDENT)
 typedef struct Link { int value; struct Link *next; } Link;
 
 static int node_unique(int n, unsigned seed) {
@@ -112,14 +142,26 @@ extern int heap_exact(int), heap_stream(int);
 extern int heap_exact(int);
 #endif
 
-#ifdef INDEPENDENT
+#if defined(INTEGRATION) || defined(INDEPENDENT)
+#if defined(INTEGRATION) && !defined(REFERENCE_C)
+extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
+#endif
 int main(void) {
+#ifdef INTEGRATION
+    int (*cases[])(int,unsigned) = {many_sites,
+#ifndef REFERENCE_C
+        many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region
+#endif
+    };
+    const char *names[] = {"sites", "edges", "layouts", "domains", "frame", "replace", "loops", "nested", "borrow"};
+#else
     int (*cases[])(int,unsigned) = {node_unique,
 #ifndef REFERENCE_C
         node_shared, node_cycles
 #endif
     };
     const char *names[] = {"unique", "shared", "cycles"};
+#endif
     for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
         double times[7];
         unsigned checksum = 0;

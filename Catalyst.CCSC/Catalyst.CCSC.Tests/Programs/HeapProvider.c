@@ -5,11 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <time.h>
 
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
 extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
 
 extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int);
+
+extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
 
 typedef struct {
     unsigned char *data;
@@ -17,13 +20,81 @@ typedef struct {
 } Block;
 
 static Block live[256];
-static int acquired, released, fail_at;
+static int acquired, released, fail_at, counter_fault;
 static size_t requested, peak;
 static jmp_buf failure;
+static unsigned events[7], visited, kept, dropped, expected[4096][2];
+static int model, sweeping;
+static clock_t sample, elapsed;
+static unsigned samples;
+
+void test_event(int kind) {
+    events[kind]++;
+    if (kind == 0) {
+        sweeping = 1;
+        if (!(events[0] & 1023)) sample = clock();
+    } else if (kind == 1) visited++;
+    else if (kind == 2) kept++;
+    else if (kind == 3) dropped++;
+    else if (kind == 4 && sweeping) {
+        if (!(events[0] & 1023)) {
+            elapsed += clock() - sample;
+            samples++;
+        }
+        if (model) {
+            assert(events[0] <= 4096);
+            assert(visited == kept && kept == expected[events[0]-1][0]);
+            assert(dropped == expected[events[0]-1][1]);
+        }
+        visited = kept = dropped = sweeping = 0;
+    }
+}
+
+/* A hub and its spoke always survive together. An interior root can
+   preserve a prefix of one older chain across a head reset. */
+static void check_graph(unsigned seed) {
+    unsigned state = seed, current = 0, selected = 0, older = 0;
+    unsigned budget = 1, allocated = 0, count = 0;
+    for (int n = 4095; n >= -1; n--) {
+        if (!budget) {
+            unsigned live = 2 * (current + older);
+            expected[count][0] = live;
+            expected[count++][1] = allocated - live;
+            budget = live + 1;
+            allocated = live;
+        }
+        if (n < 0) break;
+        budget = budget > 2 ? budget - 2 : 0;
+        allocated += 2;
+        current++;
+        state = state * 1664525u + 1013904223u;
+        if (state & 32) {
+            selected = current;
+            older = 0;
+        }
+        if (!(n & 7)) {
+            if (selected) older = selected;
+            selected = current = 0;
+        }
+    }
+    memset(events, 0, sizeof(events));
+    model = 1;
+    (void)many_layouts(4096, seed);
+    assert(events[0] == count);
+    model = 0;
+}
 
 void *test_acquire(uint64_t bytes) {
     assert(bytes && bytes <= SIZE_MAX - 32);
     if (++acquired == fail_at) return NULL;
+    /* The instrumented 64-bit layout has a trailing byte count on Link
+       and an eight-byte pending link/count on Fork. Corrupt the first
+       node only after initialization, before its next ownership change. */
+    if (acquired == 2 && counter_fault) {
+        assert(live[0].data && live[0].bytes == (counter_fault == 1 ? 17 : 32));
+        if (counter_fault == 1) live[0].data[16] = 0;
+        else memset(live[0].data + 24, 0xff, 8);
+    }
     unsigned char *base = malloc((size_t)bytes + 32);
     assert(base && ((uintptr_t)base & 7) == 0);
     memset(base, 0xa5, (size_t)bytes + 32);
@@ -56,7 +127,7 @@ void test_release(void *address) {
 }
 
 void test_failure(void) {
-    assert(fail_at && acquired == fail_at);
+    assert(counter_fault ? acquired == 2 : fail_at && acquired == fail_at);
     longjmp(failure, 1);
 }
 
@@ -111,14 +182,50 @@ int main(void) {
         assert(peak == 7 * 16 + 3 * 8);
         check(17 * (n / 8));
     }
+    for (unsigned seed = 0; seed < 64; seed++) {
+        check_graph(seed);
+        check(acquired);
+    }
+    int (*integrated[])(int,unsigned) = {many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
+    for (size_t i = 0; i < sizeof(integrated)/sizeof(*integrated); i++) {
+        size_t envelope = 0;
+        for (int n = 4096; n <= 1048576; n *= 256) {
+            memset(events, 0, sizeof(events));
+            elapsed = samples = 0;
+            (void)integrated[i](n, 1847);
+            if (n == 1048576) {
+                printf("sweeps %u visits %u drops %u retains %u decrements %u", events[0], events[1], events[3], events[5], events[6]);
+                if (samples) printf(" sampled %.1f ns/sweep", 1e9 * elapsed / CLOCKS_PER_SEC / samples);
+                puts("");
+            }
+            printf("integrated %zu %d: %d calls, %zu peak bytes\n", i, n, acquired, peak);
+            assert(acquired && peak);
+            if (!envelope) envelope = peak;
+            assert(peak <= envelope);
+            check(acquired);
+        }
+    }
     /* Exceed the idle cache budget. Nodes in use must never be recycled. */
     (void)node_unique(256, 0);
     assert(peak > 512);
     check(acquired);
     /* Intercept only the test copy's terminal trap. The production path never
        returns. The harness owns and disposes the abandoned allocations. */
-    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_cycles};
-    for (int scenario = 0; scenario < 4; scenario++) {
+    for (counter_fault = 1; counter_fault <= 2; counter_fault++) {
+        if (setjmp(failure) == 0) {
+            if (counter_fault == 1) (void)node_shared(2, 0);
+            else (void)many_edges(2, 0);
+            abort();
+        }
+        for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+            if (live[i].data) test_release(live[i].data);
+        }
+        check(2);
+    }
+    counter_fault = 0;
+    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_cycles, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
+    int failures = 0;
+    for (size_t scenario = 0; scenario <= sizeof(cases)/sizeof(*cases); scenario++) {
         for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++) {
             if (setjmp(failure) == 0) {
                 if (!scenario) (void) heap_both(1024);
@@ -130,8 +237,9 @@ int main(void) {
             }
             assert(!requested && released == acquired - 1);
             acquired = released = 0;
+            failures++;
         }
     }
-    puts("Verified 4096 lengths and 43 allocation failures");
+    printf("Verified 4096 lengths, two counter faults and %d allocation failures\n", failures);
     return 0;
 }
