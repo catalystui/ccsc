@@ -120,6 +120,7 @@ No additional context.
 
 - Phases 1–6: portable IR, variables/statements, primitive operations, control flow, procedures/functions, memory/pointers.
 - Phase 6.5: optimization levels and CRT-free Windows x64 executable linking.
+- Phase 6.75: compiler-directed execution and structured native workers. Preserve mandatory joins, stable reachable frame storage, atomic ordering and demand-driven target binding. See the language and compiler references for limits and the approved interim trap. Shared retirement, queued dispatch and async remain outside the implemented subset.
 - Phase 7: structures, fields, instance members, layout, value semantics.
 - Phase 8: construction, properties, indexers, operators, user-defined conversions.
 - Phase 9: classes, reference semantics, explicit allocation and destruction.

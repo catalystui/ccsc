@@ -66,6 +66,35 @@ These measurements represent initial local experiments, not guaranteed executabl
 
 The locally tested Mandelbrot renderer used the explicitly linked static support library `libcmt.lib` to resolve stack probing; it did not rely on managed execution. Its source is not currently included in the repository.
 
+## Joined workers
+
+The caller initializes the work, hands it to one worker and reads the result after completion. The receiver remains in the caller's frame.
+
+```csharp
+using System.Threading;
+
+internal sealed class Work {
+    internal int Count;
+    internal int Result;
+
+    internal void Transfer() {
+        Result = Count * 2;
+    }
+}
+
+public static class Example {
+    public static int Twice(int n) {
+        Work work = new Work { Count = n };
+        Thread worker = new(work.Transfer);
+        worker.Start();
+        worker.Join();
+        return work.Result;
+    }
+}
+```
+
+The [threading fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Threads.cs) also demonstrates recursive traversal, nested workers, independent results and shared atomic increments. See the [language restrictions](../language-reference/index.md#joined-workers) and [measurement commands](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#phase-675).
+
 ## Repository Examples and Tests
 
 The repository includes source programs demonstrating supported language features.

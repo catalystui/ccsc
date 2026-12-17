@@ -37,6 +37,124 @@ namespace Catalyst.CCSC.Tests {
         }
         
         [TestMethod]
+        public async Task WorkerStorageIsDemandDriven() {
+            string source = PathInOutput("Storage.cs"), ir = PathInOutput("storage.ll");
+            string program = """
+                             #nullable enable
+                             using System.Threading;
+                             internal class Node {
+                                 internal Node? Next;
+                                 internal int Value;
+                             }
+                             public static class Storage {
+                                 private static int count;
+                                 private static void Build() {
+                                     int n = Volatile.Read(ref count);
+                                     Node? head = null;
+                                     while (n > 0) {
+                                         head = new Node { Next = head, Value = n-- };
+                                     }
+                                     int total = 0;
+                                     while (head != null) {
+                                         total += head.Value;
+                                         head = head.Next;
+                                     }
+                                     Volatile.Write(ref count, total);
+                                 }
+                                 private static void Run() {
+                                     Thread worker = new(Build);
+                                     worker.Start();
+                                     worker.Join();
+                                 }
+                                 public static int Direct(int value) => value + 1;
+                             }
+                             """;
+            File.WriteAllText(source, program);
+            Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
+            string direct = File.ReadAllText(ir);
+            Assert.DoesNotContain("ccsc.thread", direct);
+            Assert.DoesNotContain("ccsc.heap", direct);
+            Assert.DoesNotContain("ccsc.atomic", direct);
+            File.WriteAllText(source, program.Replace("=> value + 1;", "{ Volatile.Write(ref count, value); Run(); return Volatile.Read(ref count); }"));
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "storage.obj" : "storage.o");
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "--emit-ir", ir, "-o", obj ]));
+            string worker = File.ReadAllText(ir);
+            Assert.Contains("ccsc.thread", worker);
+            Assert.Contains("ccsc.heap", worker);
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, "extern int Direct(int); int main(void) { return Direct(0) || Direct(4096) != 8390656; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("x86_64-pc-windows-msvc", "CreateThread", "WaitForSingleObject")]
+        [DataRow("aarch64-unknown-linux-gnu", "pthread_create", "pthread_join")]
+        [DataRow("arm64-apple-darwin", "pthread_create", "pthread_join")]
+        public async Task WorkerBindingUsesTargetAbi(string triple, string start, string join) {
+            string ir = PathInOutput("portable.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Threads.cs"), "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            module.DataLayout = "e-p:32:32-i64:32";
+            Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+            module.DataLayout = "e-p:64:64-i64:64";
+            module.Target = triple;
+            Type emitter = typeof(Program).Assembly.GetType("Catalyst.CCSC.Backend.ObjectEmitter")!;
+            emitter.GetMethod("BindThreads", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [ module, triple, 8u ]);
+            Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out error), error);
+            string text = module.PrintToString();
+            Assert.Contains("@" + start + "(", text);
+            Assert.Contains("@" + join + "(", text);
+            Assert.Contains("call void @llvm.trap", text);
+            if (start == "CreateThread") {
+                Assert.Contains("call i32 @CloseHandle", text);
+                Assert.Contains("define internal i32 @ccsc.thread.entry", text);
+            } else {
+                Assert.Contains("define internal ptr @ccsc.thread.entry", text);
+                Assert.Contains(triple.Contains("linux") ? "@pthread_join(i64" : "@pthread_join(ptr", text);
+            }
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task JoinedWorkersExecute(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "threads.obj" : "threads.o");
+            string ir = PathInOutput("threads.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Threads.cs"), optimization, "--emit-ir", ir, "-o", obj ]));
+            string text = File.ReadAllText(ir);
+            foreach (string part in new[] { "ccsc.thread.start", "ccsc.thread.join", "atomicrmw add", "cmpxchg", "fence seq_cst", "acquire", "release" }) {
+                Assert.Contains(part, text);
+            }
+            foreach (string part in new[] { "pthread_", "CreateThread", "ccsc.heap", "target triple", "target datalayout" }) {
+                Assert.DoesNotContain(part, text);
+            }
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, """
+                                      #include <stdint.h>
+                                      extern int Repeat(int), Transfer(int), Graph(int), Shared(int), Pair(int), Private(int);
+                                      extern int64_t Atomic(int64_t);
+                                      int main(void) {
+                                          if (Repeat(0) || Repeat(40) != 80 || Private(4) != 5) return 1;
+                                          if (Atomic(4294967296LL) != 4294967306LL) return 2;
+                                          unsigned seed = 17;
+                                          for (int i = 0; i < 40; ++i) {
+                                              seed = seed * 1664525u + 1013904223u;
+                                              int n = (int)(seed % 4097);
+                                              if (Pair(n) != 4*n+2 || Shared(n) != 3*n || Transfer(n) != 2*n || Graph(n) != 2*n) return 3;
+                                          }
+                                          return 0;
+                                      }
+                                      """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O2")]
         [DataRow("-Oz")]
@@ -133,6 +251,16 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        [DataRow("using System.Threading; class C { int x; void W(){x++;} static void F(){ C c=new C(); Thread a=new(c.W), b=new(c.W); a.Start(); b.Start(); b.Join(); a.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Start(); } }", "join", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Join(); t.Start(); } }", "Start", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){ Thread t=new(W); t.Start(); if(b)return; t.Join(); } }", "without Join", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Start(); t.Join(5); } }", "cannot escape", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; void W(){x++;} static void F(){ C c=new C(); C a=c; Thread t=new(c.W); t.Start(); a.x++; t.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; void W(){M();} void M(){x++;} static void F(){ C c=new C(); Thread t=new(c.W); t.Start(); Volatile.Read(ref c.x); t.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { C next; void W(){next=null;} static void F(){ C c=new C(); Thread t=new(c.W); t.Start(); t.Join(); } }", "replacement", "CCSC1002")]
+        [DataRow("using System.Threading; class C { static void F(int* p){Interlocked.Increment(ref *p);} }", "alignment", "CCSC1002")]
+        [DataRow("using System.Threading; class C { static void F(){int i=0; Thread t=new(()=>i++); t.Start(); t.Join();} }", "closure capture", "CCSC1001")]
         [DataRow("class C { static C F() { C Inner(C p) => p; return new C(); } static C G() => F(); }", "closure capture", "CCSC1001")]
         [DataRow("class C { int value; static int Bad() { C a = null; return a!.value; } }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C a = null; for (int i=0;i<4;i++) { i=n; a=new C {next=a}; } } }", "Cannot bound", "CCSC1002")]

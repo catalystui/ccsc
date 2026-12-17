@@ -5,6 +5,8 @@ using LLVMSharp.Interop;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
+using static LLVMSharp.Interop.LLVMAtomicOrdering;
+using static LLVMSharp.Interop.LLVMAtomicRMWBinOp;
 using static LLVMSharp.Interop.LLVMIntPredicate;
 using static LLVMSharp.Interop.LLVMRealPredicate;
 
@@ -14,6 +16,71 @@ namespace Catalyst.CCSC.Backend {
     
     internal sealed partial class MethodEmitter {
         
+        internal bool UsesAtomics { get; private set; }
+
+        private unsafe LLVMValueRef Atomic(IInvocationOperation call) {
+            UsesAtomics = true;
+            IMethodSymbol method = call.TargetMethod;
+            const LLVMAtomicOrdering order = LLVMAtomicOrderingSequentiallyConsistent;
+            bool access = SourceCompiler.IsThreadingType(method.ContainingType, "Volatile", _compilation);
+            if (!access && method.Name == "MemoryBarrier" && method.Parameters.Length == 0) {
+                sbyte name = 0;
+                return LLVM.BuildFence(builder, order, 0, &name);
+            }
+            if (method.IsGenericMethod || method.Parameters.Length == 0 || !SourceCompiler.AtomicWord(method.Parameters[0].Type) ||
+                (access ? method.Name is not ("Read" or "Write") :
+                    method.Name is not ("Add" or "Increment" or "Decrement" or "Exchange" or "CompareExchange" or "And" or "Or" or "Read"))) {
+                throw CompilationError.At(call.Syntax, $"Unsupported atomic overload '{method}'.");
+            }
+            LLVMTypeRef type = TypeOf(method.Parameters[0].Type, call.Syntax);
+            uint alignment = type == context.Int64Type ? 8u : 4u;
+            LLVMValueRef[] args = new LLVMValueRef[method.Parameters.Length];
+            foreach (IArgumentOperation argument in call.Arguments) {
+                int index = argument.Parameter!.Ordinal;
+                IOperation value = argument.Value;
+                if (index != 0) {
+                    args[index] = Expression(value);
+                } else if (value is IFieldReferenceOperation { Field.IsStatic: true } field && field.Field.DeclaringSyntaxReferences.Length != 0) {
+                    if (!_staticObjects.TryGetValue(field.Field, out LLVMValueRef cell)) {
+                        cell = module.AddGlobal(type, "ccsc.atomic." + field.Field.Name);
+                        cell.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                        cell.Initializer = LLVMValueRef.CreateConstNull(type);
+                        cell.Alignment = alignment;
+                        _staticObjects.Add(field.Field, cell);
+                    }
+                    args[0] = cell;
+                } else if (value is IFieldReferenceOperation { Field.IsStatic: false } member && alignment == 4) {
+                    args[0] = FieldAddress(member);
+                } else if (value is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None }) {
+                    args[0] = Address(value);
+                    args[0].Alignment = alignment;
+                } else {
+                    throw CompilationError.At(value.Syntax, "Atomic storage requires proven natural alignment and lifetime.", "CCSC1002");
+                }
+            }
+            if (method.Name is "Read" or "Write") {
+                bool read = method.Name == "Read";
+                LLVMValueRef instruction = read ? builder.BuildLoad2(type, args[0]) : builder.BuildStore(args[1], args[0]);
+                instruction.Alignment = alignment;
+                instruction.Ordering = !access ? order : read ? LLVMAtomicOrderingAcquire : LLVMAtomicOrderingRelease;
+                instruction.Volatile = true;
+                return instruction;
+            }
+            if (method.Name == "CompareExchange") {
+                LLVMValueRef pair = LLVM.BuildAtomicCmpXchg(builder, args[0], args[2], args[1], order, order, 0);
+                return builder.BuildExtractValue(pair, 0);
+            }
+            LLVMAtomicRMWBinOp op = method.Name switch {
+                "Exchange" => LLVMAtomicRMWBinOpXchg,
+                "And" => LLVMAtomicRMWBinOpAnd,
+                "Or" => LLVMAtomicRMWBinOpOr,
+                _ => LLVMAtomicRMWBinOpAdd
+            };
+            LLVMValueRef operand = args.Length == 1 ? LLVMValueRef.CreateConstInt(type, method.Name == "Decrement" ? ulong.MaxValue : 1) : args[1];
+            LLVMValueRef old = LLVM.BuildAtomicRMW(builder, op, args[0], operand, order, 0);
+            return op == LLVMAtomicRMWBinOpAdd ? builder.BuildAdd(old, operand) : old;
+        }
+
         private LLVMValueRef ConvertValue(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, SyntaxNode syntax) {
             if (from is IPointerTypeSymbol) {
                 return to is IPointerTypeSymbol ? value : builder.BuildPtrToInt(value, TypeOf(to, syntax));

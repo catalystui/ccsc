@@ -54,6 +54,7 @@ namespace Catalyst.CCSC.Backend {
             returnsReference = symbol.RefKind != RefKind.None;
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
+            _handles.Clear();
             _compilation = body.SemanticModel!.Compilation;
             PrepareObjects(plan, symbol);
             foreach (IParameterSymbol parameter in symbol.Parameters) {
@@ -69,7 +70,7 @@ namespace Catalyst.CCSC.Backend {
                     ILocalReferenceOperation { IsDeclaration: true } declared => declared.Local,
                     _ => null
                 };
-                if (local != null && !plan.ScalarAliases.ContainsKey(local) && !plan.ScalarChoices.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
+                if (local != null && !plan.Elided.Contains(local) && !plan.ScalarAliases.ContainsKey(local) && !plan.ScalarChoices.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
                     slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
                     if (_owningBindings.ContainsKey(local) || plan.NodeBindings.ContainsKey(local)) {
                         Store(LLVMValueRef.CreateConstNull(Pointer), slots[local]);
@@ -107,7 +108,7 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
-                                if (_plan.InitiallyEmpty.Contains(variable.Symbol)) {
+                                if (_plan.Elided.Contains(variable.Symbol) || _plan.InitiallyEmpty.Contains(variable.Symbol)) {
                                     continue;
                                 }
                                 if (_plan.ScalarChoices.TryGetValue(variable.Symbol, out HashSet<IFieldSymbol>? selected)) {
@@ -175,6 +176,9 @@ namespace Catalyst.CCSC.Backend {
                 case IBranchOperation branch when branch.BranchKind is BranchKind.Break or BranchKind.Continue:
                     EndBindings(branch);
                     builder.BuildBr(loopTargets[branch.Target]);
+                    break;
+                case ILockOperation gate when _plan.PrivateLocks.Contains(gate):
+                    Statement(gate.Body);
                     break;
                 case IEmptyOperation:
                     break;

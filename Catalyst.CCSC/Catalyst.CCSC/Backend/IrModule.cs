@@ -77,12 +77,12 @@ namespace Catalyst.CCSC.Backend {
                     }
                 }
                 Verify();
-                // An unreachable internal factory must not pull a provider
+                // An unreachable internal method must not pull a provider
                 // into a primitive-only module, including at O0.
-                if (ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0) {
+                if (emitter.UsesAtomics || ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0 || ir.Module.GetNamedFunction("ccsc.thread.start").Handle != 0) {
                     using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
                     if (!ir.Module.TryRunPasses("globaldce,strip-dead-prototypes", default, options, out string passError)) {
-                        throw new CompilationError($"error CCSC2004: Cannot determine reachable storage support: {passError}");
+                        throw new CompilationError($"error CCSC2004: Cannot determine reachable compiler support: {passError}");
                     }
                     Verify();
                 }

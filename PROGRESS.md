@@ -625,6 +625,68 @@ The evidence supports starting Phase 7 design within the documented subset. Mult
 
 The [Phase 7 review](docs/lang/en-US/assumptions/index.md#implications-for-phase-7-and-later-language-work) covers embedded references, copies, address stability, accessors, arrays, generic layouts, dispatch and captured state. Composite native signatures, permanent exhaustion or recovery semantics, unwinding and mutable cross-thread publication remain owner decisions. No such semantics or Phase 7 features were added.
 
+## Phase 6.75
+
+### Implemented scope
+
+The baseline was `b52d9a6` on main. The compiler now recognizes a [bounded threading subset](docs/lang/en-US/language-reference/index.md#joined-workers). A synchronous fixed delegate becomes a direct call. A native worker borrows a stable frame graph until one unconditional join. Its entry is specialized per source method. The planner checks effects transitively, including recursion, simultaneous workers and nested starts. Fresh private locks need no monitor. Shared integer cells use LLVM atomic operations. Ordinary sequential storage retains its existing representation.
+
+The [execution model](docs/lang/en-US/assumptions/index.md#execution-publication-and-retirement) distinguishes work, thread identity, dispatch and completion. The [provider contract](docs/lang/en-US/compiler-reference/index.md#native-workers) describes target binding and the approved interim trap. No public dispatcher has been defined. Queue ordering, deferred posting, cancellation, affinity, shared monitors, timed waits, detached work and arbitrary concurrent reclamation remain unsupported. Replacing explicit starts with direct execution would change identity and ordering. Pooling would also obscure the thread lifetime. Neither optimization is applied.
+
+### Verification
+
+- Release on macOS ARM64 with .NET 11 and LLVM 23 passed 137 tests at baseline and 157 after implementation, with zero failures and three Windows-only skips in each run. The final build had no warnings. NativeAOT publication reported Roslyn trimming and Apple debug information warnings. The published compiler produced identical O2 threading IR and object bytes.
+- The suite runs [Threads.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Threads.cs) at O0, O1, O2, O3, Os and Oz. It checks nested calls, direct delegates, private locks, independent workers, borrowed graph traversal, atomic contention and results over seeded inputs. A separate case checks that an unreachable worker drops both providers and that an active worker can own and retire a dynamic chain. Negative cases cover alias races, overlap through calls, shared link replacement, early exits, alignment, captures and lifecycle misuse.
+- LLVM independently assembled and verified 19 programs with 32- and 64-bit layouts and emitted i386 Linux, x64 Linux and x64 Windows objects from portable IR. Native providers were separately verified for Windows x64, GNU Linux AArch64 and Darwin ARM64. An O2 inspection of bound IR and cross-generated objects found only the expected thread imports. Only Darwin ARM64 executed. A 32-bit portable layout does not authorize a 32-bit worker ABI.
+- Main0, HelloWorld, HelloWorldWindows, Objects, OwnershipBench, Independent and Integration produced byte-identical portable IR and native objects at all six levels, 84 files in total. Heap verification passed 4,096 lengths, two counter faults and 151 injected allocation failures. The O2 integrated replacement control measured 54.83 then 56.20 ns per iteration on identical code. This single pair cannot establish a regression.
+- Separate LLVM 23 AddressSanitizer and ThreadSanitizer runs on instrumented Darwin worker IR and the C driver completed without a report. Overriding pthread creation with EAGAIN or join with EINVAL terminated the process with SIGTRAP in both cases. Windows close failure was checked in IR only. Stress runs do not prove race freedom.
+
+### Measurements
+
+Apple Silicon ARM64, Release compiler, O2 host objects, Apple Clang O2 control and dead stripping. [ThreadBench.c](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/ThreadBench.c) checks each result and warms up with 32 calls. Median microseconds per complete call across three runs follow. The shared case includes two starts and joins, with the caller and each worker performing 10,000 increments. Startup includes OS scheduling. These figures cannot isolate the cost of a join or predict throughput on other hosts.
+
+| Work | Iterations per run | CCSC | C pthreads | .NET 11 | NativeAOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Double one integer | 2,000 | 15.19 | 14.65 | 34.71 | 17.13 |
+| Two workers, zero increments | 1,000 | 22.41 | 22.60 | 65.85 | 28.96 |
+| 30,000 increments | 200 | 217.62 | 217.72 | 198.15 | 214.45 |
+
+The managed controls used the same Transfer and Shared methods and iteration counts with Stopwatch. The local Catalyst Core release library took 16.60 µs for the integer handoff using create, start, wait and free with one process handle outside the loop. These were separate local controls. No library is linked into CCSC. The initial generic ARM64 retry loop took 306.46 µs for the contended case. Enabling LSE on macOS ARM64 produced `ldaddal` and brought that case close to the native C control. Other ARM64 targets retain their generic instruction baseline.
+
+The O2 fixture object was 3,056 bytes including symbols and relocation information. The linked benchmark was 33,808 bytes against 33,776 for C. At Oz the corresponding executables were 33,952 and 33,872 bytes. Both O2 executables had a 16 KiB text segment. The CCSC object imported only pthread_create and pthread_join at all six levels. The linked O2 benchmark used libSystem. Disassembly showed 48 bytes of caller frame for Transfer and 64 for Shared. Neither path requests heap storage, a queue or a retained invocation pool. Native thread stacks and OS resource allocations are separate. Peak process RSS was about 1.9 MB for both native drivers, 61 MB for .NET and 20 MB for NativeAOT. One fresh O2 compiler process took 0.62 seconds and 147 MB peak RSS. These observations exclude a separate breakdown of native stack high-water marks and OS allocation counts.
+
+### Reproduction
+
+Run in PowerShell from the repository root with the LLVM 23 tools on PATH. The benchmark commands below use the macOS linker. Compare the seven sequential fixtures by saving each revision's `--emit-ir` and object outputs separately and comparing file hashes at each level.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$d = 'artifacts/phase675/replay'
+$c = 'artifacts/bin/Catalyst.CCSC/release/ccsc'
+New-Item -ItemType Directory -Force -Path $d | Out-Null
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $p -c Release --no-build
+pwsh -NoProfile -File "$p/VerifyPortable.ps1" -OutputDirectory "$d/portable"
+pwsh -NoProfile -File "$p/VerifyHeap.ps1" -OutputDirectory "$d/heap"
+foreach ($level in 'O0','O1','O2','O3','Os','Oz') {
+    foreach ($name in 'Main0','HelloWorld','HelloWorldWindows','Objects','OwnershipBench','Independent','Integration','Threads') {
+        & $c "$p/Programs/$name.cs" "-$level" --emit-ir "$d/$name-$level.ll" -o "$d/$name-$level.o"
+    }
+    nm -u "$d/Threads-$level.o"
+    cc -O2 -pthread '-Wl,-dead_strip' "$p/Programs/ThreadBench.c" "$d/Threads-$level.o" -o "$d/$level"
+    cc "-$level" -pthread '-Wl,-dead_strip' -DREFERENCE_C "$p/Programs/ThreadBench.c" -o "$d/C$level"
+}
+1..3 | ForEach-Object {
+    /usr/bin/time -l "$d/O2"
+    /usr/bin/time -l "$d/CO2"
+}
+llvm-objdump -dr "$d/Threads-O2.o"
+otool -L "$d/O2"
+Get-ChildItem -Path "$d/O2","$d/CO2","$d/Oz","$d/COz" | Select-Object Name,Length
+```
+
+The bounded worker model is available for Phase 7 design review. Structure copies with embedded references, interior borrows, native composite ABI, general publication, recovery and scheduler contracts still need owner decisions. No structure or async language work is included. Future suspension needs explicit liveness and completion proofs even when continuation storage can be reused.
+
 ## Planned features
 
 - [ ] Add structures and general instance members in Phase 7.

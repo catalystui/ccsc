@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 using Catalyst.CCSC.Frontend;
 
 using LLVMSharp.Interop;
@@ -24,7 +26,10 @@ namespace Catalyst.CCSC.Backend {
                 "O3" => LLVMCodeGenOptLevel.LLVMCodeGenLevelAggressive,
                 _ => LLVMCodeGenOptLevel.LLVMCodeGenLevelDefault
             };
-            LLVMTargetMachineRef machine = target.CreateTargetMachine(triple, "generic", "",
+            // Apple Silicon Macs support LSE. Keep the generic baseline for
+            // other AArch64 targets where these instructions are optional.
+            string features = !x64 && System.OperatingSystem.IsMacOS() && (triple.StartsWith("arm64") || triple.StartsWith("aarch64")) ? "+lse" : "";
+            LLVMTargetMachineRef machine = target.CreateTargetMachine(triple, "generic", features,
                 codeGen, LLVMRelocMode.LLVMRelocPIC, LLVMCodeModel.LLVMCodeModelDefault);
             if (machine.Handle == 0) {
                 throw new CompilationError($"error CCSC2001: Cannot create target machine for {triple}.");
@@ -35,6 +40,7 @@ namespace Catalyst.CCSC.Backend {
                 try {
                     module.DataLayout = layout.StringRepresentation;
                     BindStorage(module, triple.Contains("windows"), layout.PointerSize);
+                    BindThreads(module, triple, layout.PointerSize);
                 } finally {
                     LLVM.DisposeTargetData(layout);
                 }
@@ -132,6 +138,86 @@ namespace Catalyst.CCSC.Backend {
             LLVMValueRef Call(LLVMValueRef target, LLVMValueRef argument) {
                 LLVMValueRef[] arguments = windows ? [ builder.BuildCall2(heap.GlobalValueType, heap, []), zero, argument ] : [ argument ];
                 return builder.BuildCall2(target.GlobalValueType, target, arguments);
+            }
+        }
+
+        internal static void BindThreads(LLVMModuleRef module, string triple, uint width) {
+            LLVMValueRef start = module.GetNamedFunction("ccsc.thread.start");
+            if (start.Handle == 0) {
+                return;
+            }
+            bool windows = triple.Contains("windows");
+            bool linux = triple.Contains("linux-gnu");
+            if (width != 8 || !(windows || linux || triple.Contains("darwin") || triple.Contains("macos")) ||
+                !(triple.StartsWith("x86_64") || triple.StartsWith("arm64") || triple.StartsWith("aarch64"))) {
+                throw new CompilationError("error CCSC2001: Unsupported native thread ABI.");
+            }
+            LLVMContextRef context = module.Context;
+            LLVMTypeRef pointer = context.CreatePointerType(0), word = context.Int32Type;
+            LLVMTypeRef identity = linux ? context.Int64Type : pointer;
+            LLVMValueRef nil = LLVMValueRef.CreateConstNull(pointer), zero = LLVMValueRef.CreateConstNull(word);
+            using LLVMBuilderRef builder = context.CreateBuilder();
+            Dictionary<LLVMValueRef, LLVMValueRef> adapters = [];
+            // The portable hook carries a direct source function, never a
+            // dynamically typed delegate. Adapt its signature once per entry.
+            for (LLVMUseRef use = start.FirstUse; use.Handle != 0; use = use.NextUse) {
+                LLVMValueRef call = use.User, target = call.GetOperand(0);
+                if (!adapters.TryGetValue(target, out LLVMValueRef adapter)) {
+                    adapter = module.AddFunction("ccsc.thread.entry", LLVMTypeRef.CreateFunction(windows ? word : pointer, [ pointer ]));
+                    adapter.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                    adapters.Add(target, adapter);
+                    builder.PositionAtEnd(context.AppendBasicBlock(adapter, "entry"));
+                    builder.BuildCall2(target.GlobalValueType, target, target.ParamsCount == 0 ? [] : [ adapter.GetParam(0) ]);
+                    builder.BuildRet(windows ? zero : nil);
+                }
+                call.SetOperand(0, adapter);
+            }
+            LLVMValueRef join = module.GetNamedFunction("ccsc.thread.join");
+            start.Linkage = join.Linkage = LLVMLinkage.LLVMInternalLinkage;
+            builder.PositionAtEnd(context.AppendBasicBlock(start, "entry"));
+            LLVMValueRef callback = start.GetParam(0), data = start.GetParam(1);
+            if (windows) {
+                LLVMValueRef handle = Native("CreateThread", pointer, nil, LLVMValueRef.CreateConstNull(context.Int64Type), callback, data, zero, nil);
+                Require(start, builder.BuildICmp(LLVMIntPredicate.LLVMIntNE, handle, nil));
+                builder.BuildRet(handle);
+                builder.PositionAtEnd(context.AppendBasicBlock(join, "entry"));
+                LLVMValueRef wait = Native("WaitForSingleObject", word, join.GetParam(0), LLVMValueRef.CreateConstInt(word, uint.MaxValue));
+                Require(join, builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, wait, zero));
+                LLVMValueRef close = Native("CloseHandle", word, join.GetParam(0));
+                Require(join, builder.BuildICmp(LLVMIntPredicate.LLVMIntNE, close, zero));
+            } else {
+                LLVMValueRef slot = builder.BuildAlloca(identity);
+                LLVMValueRef status = Native("pthread_create", word, slot, nil, callback, data);
+                Require(start, builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, status, zero));
+                LLVMValueRef handle = builder.BuildLoad2(identity, slot);
+                builder.BuildRet(linux ? builder.BuildIntToPtr(handle, pointer) : handle);
+                builder.PositionAtEnd(context.AppendBasicBlock(join, "entry"));
+                LLVMValueRef result = Native("pthread_join", word, linux ? builder.BuildPtrToInt(join.GetParam(0), identity) : join.GetParam(0), nil);
+                Require(join, builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, result, zero));
+            }
+            builder.BuildRetVoid();
+            if (!module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
+                throw new CompilationError($"error CCSC2002: Invalid thread provider: {error}");
+            }
+
+            LLVMValueRef Native(string name, LLVMTypeRef result, params LLVMValueRef[] arguments) {
+                LLVMTypeRef signature = LLVMTypeRef.CreateFunction(result, System.Array.ConvertAll(arguments, a => a.TypeOf));
+                LLVMValueRef target = module.GetNamedFunction(name);
+                if (target.Handle == 0) {
+                    target = module.AddFunction(name, signature);
+                } else if (!target.IsDeclaration || target.GlobalValueType != signature) {
+                    throw new CompilationError($"error CCSC2001: Native threading symbol '{name}' conflicts with a source declaration.");
+                }
+                return builder.BuildCall2(signature, target, arguments);
+            }
+
+            void Require(LLVMValueRef owner, LLVMValueRef valid) {
+                LLVMBasicBlockRef done = context.AppendBasicBlock(owner, "ok"), fail = context.AppendBasicBlock(owner, "failure");
+                builder.BuildCondBr(valid, done, fail);
+                builder.PositionAtEnd(fail);
+                Native("llvm.trap", context.VoidType);
+                builder.BuildUnreachable();
+                builder.PositionAtEnd(done);
             }
         }
 

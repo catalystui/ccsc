@@ -159,6 +159,23 @@ A repeated clear can enable a private cache. Its budget limits idle storage only
 
 **Experimental failure behavior.** A native allocation failure, an unrepresentable dynamic extent or a reported provider release failure terminates execution through a trap. Construction never silently produces null. This is an interim implementation boundary. It defines no recoverable exception, unwinding or finalization behavior. See the [compiler reference](../compiler-reference/index.md#dynamic-storage-linkage).
 
+## Joined workers
+
+Use a local `System.Threading.Thread` with a parameterless source method returning `void`. Supply a static method group, a fixed local `ThreadStart` bound to a static method, or an instance method on a fresh, stable local object. Calling a fixed delegate directly runs on the caller. Each explicit `Start()` creates a native worker. See the [worked example](../examples/index.md#joined-workers).
+
+Declare, start and join each thread in the same block, with one unconditional parameterless `Join()` after the start. Loops may repeat the entire block. Workers can themselves start and join other workers. Returning or branching across the interval, timeout overloads, detached workers, closures, parameterized entries and escaping handles are unsupported. Equality and inequality between `Thread.CurrentThread` and itself or the creator's fresh worker can be resolved statically. Other uses of thread identity are unsupported.
+
+Initialization before start is visible to the worker. Its completed writes are visible after join. A worker may exclusively update receiver fields, read a stable graph alongside other readers or share integer cells through explicit atomic operations. The caller retains storage through completion. A possible concurrent ordinary write, mixing ordinary and atomic access to the same field during overlap, or replacing a borrowed graph link receives a diagnostic. This analysis can reject safe programs when field aliases cannot be separated.
+
+| Operation | Supported behavior |
+| --- | --- |
+| `Interlocked` | Integer overloads of `Increment`, `Decrement`, `Add`, `And`, `Or`, `Exchange`, `CompareExchange` and `Read` use sequential consistency. Arithmetic returns the updated value with wrapping. Bitwise operations, exchange and compare-exchange return the previous value. |
+| `Interlocked.MemoryBarrier()` | Sequentially consistent fence. |
+| `Volatile.Read` and `Volatile.Write` | Acquire load and release store. These operations do not make a compound operation indivisible. |
+| `lock` | A fresh source object used exclusively as a private lock needs no monitor. Shared locks and general monitor operations are unsupported. |
+
+Atomic storage can be a naturally aligned `int`, `uint`, `long` or `ulong` local, by-value parameter or zero-initialized mutable static field declared without an initializer. These static fields require atomic access. Instance cells support `int` and `uint`. Raw pointers and arbitrary reference arguments cannot supply this alignment and lifetime proof. Roslyn determines the available overloads. See [native linkage and failure behavior](../compiler-reference/index.md#native-workers).
+
 ## Primitive Types
 
 | Type | Representation |

@@ -585,6 +585,261 @@ namespace Catalyst.CCSC.Frontend {
             _ => null
         };
 
+        internal sealed record Worker(IMethodReferenceOperation Entry, IInvocationOperation Start, IInvocationOperation Join);
+        internal readonly List<Worker> Workers = [];
+        internal readonly Dictionary<IInvocationOperation, Worker> ThreadCalls = [];
+        internal readonly HashSet<ILocalSymbol> Elided = new(SymbolEqualityComparer.Default);
+        internal readonly Dictionary<IInvocationOperation, IMethodSymbol> DirectCalls = [];
+        internal readonly HashSet<ILockOperation> PrivateLocks = [];
+
+        // Effects are keyed by field identity. Different aliases of the same graph
+        // may reach the same field. Plain reads can overlap only other reads.
+        private sealed class Effects {
+            internal readonly HashSet<IFieldSymbol> Reads = new(SymbolEqualityComparer.Default);
+            internal readonly HashSet<IFieldSymbol> Writes = new(SymbolEqualityComparer.Default);
+            internal readonly HashSet<IFieldSymbol> Atomic = new(SymbolEqualityComparer.Default);
+
+            internal bool Conflicts(Effects other) {
+                return Writes.Overlaps(other.Writes) || Writes.Overlaps(other.Reads) || Reads.Overlaps(other.Writes) ||
+                       Atomic.Overlaps(other.Reads) || Atomic.Overlaps(other.Writes) || other.Atomic.Overlaps(Reads) || other.Atomic.Overlaps(Writes);
+            }
+        }
+
+        private static void PlanExecution(SourceMethod method, Flow flow, ObjectPlan plan) {
+            if (method.Body == null) {
+                return;
+            }
+            Compilation compilation = method.Body.SemanticModel!.Compilation;
+            foreach (ILockOperation gate in flow.Operations.OfType<ILockOperation>()) {
+                if (gate.LockedValue is not ILocalReferenceOperation local || !SourceCompiler.IsObject(local.Type) ||
+                    flow.Value(local).Sites.Count != 1 || flow.Value(local).Sites.First() is not IObjectCreationOperation { Parent: IVariableInitializerOperation { Parent: IVariableDeclaratorOperation owner } } ||
+                    !SymbolEqualityComparer.Default.Equals(owner.Symbol, local.Local) ||
+                    flow.Operations.OfType<ILocalReferenceOperation>().Any(use => SymbolEqualityComparer.Default.Equals(use.Local, local.Local) && use.Parent is not ILockOperation)) {
+                    throw CompilationError.At(gate.Syntax, "Unsupported statement: only a fresh private lock identity used exclusively by lock statements is supported.");
+                }
+                plan.PrivateLocks.Add(gate);
+            }
+            HashSet<ILocalReferenceOperation> identities = [];
+            foreach (IBinaryOperation binary in flow.Operations.OfType<IBinaryOperation>()) {
+                if (binary.OperatorMethod != null || binary.OperatorKind is not (BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals)) {
+                    continue;
+                }
+                IOperation left = Operand(binary.LeftOperand), right = Operand(binary.RightOperand);
+                if (Current(left) && Current(right)) {
+                    plan.IdentityResults[binary] = binary.OperatorKind == BinaryOperatorKind.Equals;
+                } else if ((Current(left) ? right : Current(right) ? left : null) is ILocalReferenceOperation local &&
+                           SourceCompiler.IsThreadingType(local.Type, "Thread", compilation)) {
+                    // Only freshly constructed workers are admitted below. The
+                    // creating thread is distinct even before Start or after Join.
+                    identities.Add(local);
+                    plan.IdentityResults[binary] = binary.OperatorKind == BinaryOperatorKind.NotEquals;
+                }
+            }
+
+            static IOperation Operand(IOperation op) => op is IConversionOperation { IsImplicit: true, Conversion.IsReference: true } cast ? cast.Operand : op;
+
+            bool Current(IOperation op) => op is IPropertyReferenceOperation { Property: { Name: "CurrentThread", IsStatic: true } } property &&
+                SourceCompiler.IsThreadingType(property.Property.ContainingType, "Thread", compilation);
+
+            Dictionary<ILocalSymbol, IMethodReferenceOperation> delegates = new(SymbolEqualityComparer.Default);
+            foreach (IVariableDeclaratorOperation variable in flow.Operations.OfType<IVariableDeclaratorOperation>()) {
+                if (SourceCompiler.IsThreadingType(variable.Symbol.Type, "ThreadStart", compilation) &&
+                    variable.GetVariableInitializer()?.Value is IDelegateCreationOperation { Target: IMethodReferenceOperation { Instance: null } direct } &&
+                    direct.Method is { IsStatic: true, IsExtern: false, Parameters.Length: 0, ReturnsVoid: true, MethodKind: MethodKind.Ordinary } &&
+                    direct.Method.DeclaringSyntaxReferences.Length != 0) {
+                    delegates.Add(variable.Symbol, direct);
+                    foreach (ILocalReferenceOperation use in flow.Operations.OfType<ILocalReferenceOperation>()) {
+                        if (!SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol) ||
+                            use.Parent is IArgumentOperation { Parent: IObjectCreationOperation construction } &&
+                            SourceCompiler.IsThreadingType(construction.Type, "Thread", compilation)) {
+                            continue;
+                        }
+                        if (use.Parent is not IInvocationOperation { TargetMethod.MethodKind: MethodKind.DelegateInvoke } invoke || invoke.Instance != use) {
+                            throw CompilationError.At(use.Syntax, "A fixed ThreadStart may only be called directly or supplied to a worker.", "CCSC1004");
+                        }
+                        plan.DirectCalls.Add(invoke, direct.Method);
+                    }
+                    plan.Elided.Add(variable.Symbol);
+                    continue;
+                }
+                if (!SourceCompiler.IsThreadingType(variable.Symbol.Type, "Thread", compilation)) {
+                    continue;
+                }
+                IOperation? initializer = variable.GetVariableInitializer()?.Value;
+                if (initializer is IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IObjectCreationOperation constructed } &&
+                    SymbolEqualityComparer.Default.Equals(constructed.Type, variable.Symbol.Type)) {
+                    initializer = constructed;
+                }
+                IMethodReferenceOperation? entry = initializer is IObjectCreationOperation { Initializer: null, Arguments: [ { } argument ] } &&
+                    SourceCompiler.IsThreadingType(argument.Parameter?.Type, "ThreadStart", compilation) ? argument.Value switch {
+                        IDelegateCreationOperation { Target: IMethodReferenceOperation target } => target,
+                        ILocalReferenceOperation local => delegates.GetValueOrDefault(local.Local),
+                        _ => null
+                    } : null;
+                if (variable.Symbol.RefKind != RefKind.None || entry == null ||
+                    entry.Method is not { ReturnsVoid: true, Parameters.Length: 0, MethodKind: MethodKind.Ordinary, IsExtern: false } ||
+                    entry.Method.DeclaringSyntaxReferences.Length == 0 || variable.Parent?.Parent?.Parent is not IBlockOperation block) {
+                    throw CompilationError.At(variable.Syntax, "Thread requires a local declaration and a source ThreadStart method group.", "CCSC1004");
+                }
+                if (entry.Instance != null) {
+                    Origins origin = flow.Value(entry.Instance);
+                    if (entry.Instance is not ILocalReferenceOperation receiver || origin.Unknown || origin.Null || origin.Interior || origin.Static ||
+                        origin.Reads.Count != 0 || origin.Arguments.Count != 0 || origin.Sites.Count != 1 ||
+                        origin.Sites.First() is not IObjectCreationOperation { Parent: IVariableInitializerOperation { Parent: IVariableDeclaratorOperation root } } site ||
+                        !SymbolEqualityComparer.Default.Equals(root.Symbol, receiver.Local) ||
+                        flow.Operations.OfType<ISimpleAssignmentOperation>().Any(write => SymbolEqualityComparer.Default.Equals(BindingSymbol(write.Target), receiver.Local)) ||
+                        !plan.FrameSites.Contains(site) || plan.Regions.Count != 0 || plan.Domains.Count != 0 || plan.Received.Count != 0) {
+                        throw CompilationError.At(entry.Syntax, "A worker receiver requires a stable, non-null frame root with no independently retiring storage.", "CCSC1002");
+                    }
+                }
+                IInvocationOperation? start = null, join = null;
+                foreach (ILocalReferenceOperation use in flow.Operations.OfType<ILocalReferenceOperation>()) {
+                    if (!SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
+                        continue;
+                    }
+                    if (identities.Contains(use)) {
+                        continue;
+                    }
+                    if (use.Parent is not IInvocationOperation { Arguments.Length: 0, Parent: IExpressionStatementOperation statement } call ||
+                        call.Instance != use || statement.Parent != block || !SourceCompiler.IsThreadingType(call.TargetMethod.ContainingType, "Thread", compilation)) {
+                        throw CompilationError.At(use.Syntax, "A thread cannot escape. Start and Join must be direct statements in its declaration block.", "CCSC1004");
+                    }
+                    if (call.TargetMethod.Name == "Start" && start == null) {
+                        start = call;
+                    } else if (call.TargetMethod.Name == "Join" && start != null && join == null) {
+                        join = call;
+                    } else {
+                        throw CompilationError.At(call.Syntax, "Expected one Start followed by an unconditional Join.", "CCSC1004");
+                    }
+                }
+                if (start == null || join == null) {
+                    throw CompilationError.At(variable.Syntax, "A worker must start and join before leaving its block.", "CCSC1004");
+                }
+                Worker worker = new(entry, start, join);
+                plan.Workers.Add(worker);
+                plan.Elided.Add(variable.Symbol);
+                plan.ThreadCalls.Add(start, worker);
+                plan.ThreadCalls.Add(join, worker);
+            }
+        }
+
+        private static void CheckExecution(Dictionary<IMethodSymbol, ObjectPlan> plans, Dictionary<IMethodSymbol, Flow> flows) {
+            if (!plans.Values.Any(plan => plan.Workers.Count != 0)) {
+                return;
+            }
+            Dictionary<IMethodSymbol, Effects> summaries = new(SymbolEqualityComparer.Default);
+            Dictionary<IInvocationOperation, IMethodSymbol> entries = [];
+            foreach (ObjectPlan plan in plans.Values) {
+                foreach (Worker worker in plan.Workers) {
+                    entries.Add(worker.Start, worker.Entry.Method);
+                }
+                foreach ((IInvocationOperation call, IMethodSymbol method) in plan.DirectCalls) {
+                    entries.Add(call, method);
+                }
+            }
+            foreach (ObjectPlan plan in plans.Values) {
+                foreach (Worker worker in plan.Workers) {
+                    IBlockOperation block = (IBlockOperation) worker.Start.Parent!.Parent!;
+                    int first = block.Operations.IndexOf(worker.Start.Parent!) + 1;
+                    int end = block.Operations.IndexOf(worker.Join.Parent!);
+                    IOperation[] concurrent = block.Operations[first..end].SelectMany(op => op.DescendantsAndSelf()).ToArray();
+                    foreach (IOperation op in concurrent) {
+                        if (op is IReturnOperation or IBranchOperation) {
+                            throw CompilationError.At(op.Syntax, "Control may leave a running worker without Join.", "CCSC1004");
+                        }
+                    }
+                    if (!summaries.TryGetValue(worker.Entry.Method, out Effects? child)) {
+                        child = Collect([], worker.Entry.Method);
+                        summaries.Add(worker.Entry.Method, child);
+                    }
+                    // Two distinct fresh frame roots can execute the same
+                    // leaf method without sharing any receiver fields.
+                    bool Independent(IOperation operation) {
+                        return operation is IInvocationOperation start && plan.ThreadCalls.TryGetValue(start, out Worker? other) &&
+                            other.Start == start && worker.Entry.Instance is ILocalReferenceOperation a && other.Entry.Instance is ILocalReferenceOperation b &&
+                            !SymbolEqualityComparer.Default.Equals(a.Local, b.Local) && ReceiverOnly(worker) && ReceiverOnly(other);
+                    }
+
+                    if (child.Conflicts(Collect(concurrent.Where(op => !Independent(op)), null))) {
+                        throw CompilationError.At(worker.Start.Syntax, "Possible unsynchronized access to a worker field before Join.", "CCSC1004");
+                    }
+                }
+            }
+
+            bool ReceiverOnly(Worker worker) {
+                foreach (IOperation op in flows[worker.Entry.Method].Operations) {
+                    if (op is IInvocationOperation or IObjectCreationOperation ||
+                        op is IFieldReferenceOperation { Instance: not IInstanceReferenceOperation }) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            // Union effects over the reachable call graph, including recursive
+            // components, without recursively expanding method bodies.
+            Effects Collect(IEnumerable<IOperation> operations, IMethodSymbol? entry) {
+                Effects result = new();
+                HashSet<IMethodSymbol> seen = new(SymbolEqualityComparer.Default);
+                Queue<IMethodSymbol> work = new();
+                if (entry != null) {
+                    work.Enqueue(entry);
+                }
+                Visit(operations);
+                while (work.TryDequeue(out IMethodSymbol? next)) {
+                    if (seen.Add(next)) {
+                        Visit(flows[next].Operations);
+                    }
+                }
+                return result;
+
+                void Visit(IEnumerable<IOperation> body) {
+                    foreach (IOperation op in body) {
+                        if (op is IAddressOfOperation or IArgumentOperation { Parameter.RefKind: not RefKind.None, Parent: not IInvocationOperation } ||
+                            op.Type is IPointerTypeSymbol || op is ILocalReferenceOperation { Local.RefKind: not RefKind.None } ||
+                            op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation, Parent: not IObjectOrCollectionInitializerOperation } write && SourceCompiler.IsObject(write.Type)) {
+                            throw CompilationError.At(op.Syntax, "Cannot prove concurrent interior access or graph replacement safe.", "CCSC1002");
+                        }
+                        // Initializer targets belong to a fresh object. Its RHS
+                        // still contributes all reads, calls and other effects.
+                        if (op is IFieldReferenceOperation field && !field.Field.IsStatic &&
+                            field.Instance is not IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver }) {
+                            if (field.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None }) {
+                                result.Atomic.Add(field.Field);
+                            } else if (field.Parent is IAssignmentOperation assignment && assignment.Target == field || field.Parent is IIncrementOrDecrementOperation) {
+                                result.Writes.Add(field.Field);
+                            } else {
+                                result.Reads.Add(field.Field);
+                            }
+                        }
+                        if (op is IObjectCreationOperation { Constructor: { } ctor } && plans.ContainsKey(ctor)) {
+                            work.Enqueue(ctor);
+                        }
+                        if (op is not IInvocationOperation call) {
+                            continue;
+                        }
+                        Compilation compilation = call.SemanticModel!.Compilation;
+                        IMethodSymbol target = call.TargetMethod;
+                        if (SourceCompiler.IsThreadingType(target.ContainingType, "Interlocked", compilation) ||
+                            SourceCompiler.IsThreadingType(target.ContainingType, "Volatile", compilation)) {
+                            continue;
+                        }
+                        if (entries.TryGetValue(call, out IMethodSymbol? entryPoint)) {
+                            work.Enqueue(entryPoint);
+                            continue;
+                        }
+                        if (SourceCompiler.IsThreadingType(target.ContainingType, "Thread", compilation) && target.Name == "Join") {
+                            continue;
+                        }
+                        if (!plans.ContainsKey(target) || target.IsExtern || target.RefKind != RefKind.None || target.Parameters.Any(p => p.RefKind != RefKind.None)) {
+                            throw CompilationError.At(call.Syntax, "Unknown native, reference or publication effects during concurrent execution.", "CCSC1004");
+                        }
+                        work.Enqueue(target);
+                    }
+                }
+            }
+        }
+
         internal static Dictionary<IMethodSymbol, ObjectPlan> Analyze(List<SourceMethod> methods) {
             Dictionary<IMethodSymbol, Origins> summaries = new(SymbolEqualityComparer.Default);
             foreach (SourceMethod method in methods) {
@@ -700,6 +955,10 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
+            for (int i = 0; i < methods.Count; i++) {
+                PlanExecution(methods[i], flows[i], plans[methods[i].Symbol]);
+            }
+            CheckExecution(plans, bySymbol);
             foreach (Action pack in packFrames) {
                 pack();
             }
@@ -2559,6 +2818,12 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 } else {
                     foreach (IOperation use in op.DescendantsAndSelf()) {
+                        if (use is IInvocationOperation call && plan.ThreadCalls.TryGetValue(call, out Worker? worker) &&
+                            worker.Join == call && worker.Entry.Instance != null) {
+                            foreach (IOperation root in flow.Value(worker.Entry.Instance).Sites) {
+                                last[root] = position;
+                            }
+                        }
                         if (SourceCompiler.IsObject(use.Type)) {
                             first[use] = position;
                             foreach (IOperation site in flow.Value(use).Sites) {
@@ -2925,6 +3190,15 @@ namespace Catalyst.CCSC.Frontend {
 
     internal static class SourceCompiler {
         
+        internal static bool IsThreadingType(ITypeSymbol? type, string name, Compilation compilation) {
+            return type != null && type.DeclaringSyntaxReferences.Length == 0 &&
+                   SymbolEqualityComparer.Default.Equals(type, compilation.GetTypeByMetadataName("System.Threading." + name));
+        }
+
+        internal static bool AtomicWord(ITypeSymbol type) {
+            return type.SpecialType is SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64;
+        }
+
         private const string NativeAttributes = """
                                                 namespace CCSC {
                                                     [System.AttributeUsage(System.AttributeTargets.Method)]
@@ -2943,8 +3217,12 @@ namespace Catalyst.CCSC.Frontend {
             SyntaxTree attributes = CSharpSyntaxTree.ParseText(NativeAttributes, cancellationToken: token);
             using Stream metadata = typeof(SourceCompiler).Assembly.GetManifestResourceStream("ccsc.System.Runtime.dll")
                                     ?? throw new CompilationError("error CCSC0001: Missing embedded C# reference metadata.");
+            using Stream threading = typeof(SourceCompiler).Assembly.GetManifestResourceStream("ccsc.System.Threading.dll")
+                                     ?? throw new CompilationError("error CCSC0001: Missing threading metadata.");
+            using Stream threads = typeof(SourceCompiler).Assembly.GetManifestResourceStream("ccsc.System.Threading.Thread.dll")
+                                   ?? throw new CompilationError("error CCSC0001: Missing thread metadata.");
             CSharpCompilation compilation = CSharpCompilation.Create("ccsc_input", [ .. trees, attributes ],
-                [ MetadataReference.CreateFromStream(metadata) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true,
+                [ MetadataReference.CreateFromStream(metadata), MetadataReference.CreateFromStream(threading), MetadataReference.CreateFromStream(threads) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true,
                     // Unsafe contexts downgrade ref-escape errors to CS9080–CS9097 warnings.
                     specificDiagnosticOptions: Enumerable.Range(9080, 18).ToDictionary(id => $"CS{id}", _ => ReportDiagnostic.Error)));
             bool failed = false;
@@ -2993,6 +3271,10 @@ namespace Catalyst.CCSC.Frontend {
                             IFieldSymbol symbol = (IFieldSymbol) model.GetDeclaredSymbol(variable, token)!;
                             if (symbol.GetAttributes().Length != 0 || symbol.IsVolatile || symbol.IsConst || symbol.IsFixedSizeBuffer) {
                                 throw CompilationError.At(variable, "Unsupported field modifiers or attributes.");
+                            }
+                            if (symbol.IsStatic && !symbol.IsReadOnly && AtomicWord(symbol.Type) && variable.Initializer == null) {
+                                // No type initializer. Only atomic intrinsics can address this storage.
+                                continue;
                             }
                             if (!symbol.IsStatic && ((IsObjectScalar(symbol.Type) || IsObject(symbol.Type)) && variable.Initializer == null ||
                                 symbol.IsReadOnly && IsObjectScalar(symbol.Type) && variable.Initializer != null &&

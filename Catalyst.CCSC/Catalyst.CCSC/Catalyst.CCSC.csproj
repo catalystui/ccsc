@@ -16,8 +16,8 @@
     <!-- The published compiler needs metadata even on hosts without a .NET SDK. -->
     <Target Name="EmbedFrontendReference" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveTargetingPackAssets">
         <ItemGroup>
-            <EmbeddedResource Include="@(Reference)" Condition="'%(Reference.Filename)%(Reference.Extension)' == 'System.Runtime.dll'">
-                <LogicalName>ccsc.System.Runtime.dll</LogicalName>
+            <EmbeddedResource Include="@(Reference)" Condition="'%(Reference.Filename)%(Reference.Extension)' == 'System.Runtime.dll' or '%(Reference.Filename)%(Reference.Extension)' == 'System.Threading.dll' or '%(Reference.Filename)%(Reference.Extension)' == 'System.Threading.Thread.dll'">
+                <LogicalName>ccsc.%(Reference.Filename)%(Reference.Extension)</LogicalName>
             </EmbeddedResource>
         </ItemGroup>
     </Target>

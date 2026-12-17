@@ -1156,8 +1156,39 @@ namespace Catalyst.CCSC.Backend {
             return entry.BuildAlloca(type, "argument.tmp");
         }
         
+        private readonly Dictionary<ObjectPlan.Worker, LLVMValueRef> _handles = [];
+
+        private LLVMValueRef RunWorker(ObjectPlan.Worker worker, IInvocationOperation call) {
+            bool starting = worker.Start == call;
+            string name = starting ? "ccsc.thread.start" : "ccsc.thread.join";
+            LLVMValueRef provider = module.GetNamedFunction(name);
+            if (provider.Handle == 0) {
+                provider = module.AddFunction(name, starting ? LLVMTypeRef.CreateFunction(Pointer, [ Pointer, Pointer ]) :
+                    LLVMTypeRef.CreateFunction(context.VoidType, [ Pointer ]));
+            }
+            if (!starting) {
+                return builder.BuildCall2(provider.GlobalValueType, provider, [ _handles[worker] ]);
+            }
+            // The receiver binding is stable from construction through Join.
+            LLVMValueRef state = worker.Entry.Instance == null ? LLVMValueRef.CreateConstNull(Pointer) : Expression(worker.Entry.Instance);
+            LLVMValueRef handle = builder.BuildCall2(provider.GlobalValueType, provider, [ functions[worker.Entry.Method], state ]);
+            _handles.Add(worker, handle);
+            return handle;
+        }
+
         private LLVMValueRef Call(IInvocationOperation invocation) {
+            if (_plan.DirectCalls.TryGetValue(invocation, out IMethodSymbol? direct)) {
+                LLVMValueRef target = functions[direct];
+                return builder.BuildCall2(target.GlobalValueType, target, []);
+            }
+            if (_plan.ThreadCalls.TryGetValue(invocation, out ObjectPlan.Worker? worker)) {
+                return RunWorker(worker, invocation);
+            }
             IMethodSymbol callee = invocation.TargetMethod;
+            if (SourceCompiler.IsThreadingType(callee.ContainingType, "Interlocked", _compilation) ||
+                SourceCompiler.IsThreadingType(callee.ContainingType, "Volatile", _compilation)) {
+                return Atomic(invocation);
+            }
             if (_plan.ScalarCalls.TryGetValue(invocation, out IBlockOperation? body)) {
                 IOperation? operand = callee.IsStatic ? invocation.Arguments.Single(a => SourceCompiler.IsObject(a.Parameter!.Type)).Value : invocation.Instance;
                 if (operand is ILocalReferenceOperation local && _scalarFields.TryGetValue(local.Local, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {

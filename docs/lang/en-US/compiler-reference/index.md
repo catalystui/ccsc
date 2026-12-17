@@ -81,6 +81,20 @@ On repeated clears, a free list may serve several sites. For eligible mixed layo
 
 The current failure path uses `llvm.trap`. Counter overflow and underflow also trap. The compiler checks dynamic sizes using target layout, keeps per-block growth within the portable range and rejects an exact request larger than the signed 32-bit addressable extent on a 32-bit layout. Windows release status is checked. This interim behavior has no cleanup guarantee on abnormal termination. It is not an implementation of C# exceptions.
 
+## Native workers
+
+The compiler embeds the SDK reference metadata for `System.Threading` and `System.Threading.Thread` alongside `System.Runtime`. Generated programs use no CLR threading assembly. Portable IR can declare `ptr @ccsc.thread.start(ptr, ptr)` and `void @ccsc.thread.join(ptr)`. The arguments are a direct source function and either null for a static entry or its borrowed receiver. The opaque result belongs to exactly one join. These internal hooks require target binding before native linkage. Unreachable providers are removed even at O0.
+
+| 64-bit native target | Binding |
+| --- | --- |
+| Windows x64 or ARM64 | `CreateThread`, `WaitForSingleObject` with an infinite wait, then `CloseHandle`. Link `kernel32.lib` explicitly for Windows executable mode. The adapter returns a zero DWORD. |
+| Darwin x86-64 or ARM64 | `pthread_create` and `pthread_join` with a pointer handle and a callback returning null. macOS ARM64 enables Large System Extensions for atomic instructions. |
+| GNU Linux x86-64 or AArch64 | POSIX calls with an unsigned long thread identifier. Link with `-pthread`. |
+
+Native binding uses the target triple and pointer width. Other worker targets are diagnosed. Atomic operations alone require no worker provider. Inspect undefined symbols for target-specific LLVM helpers before linking. Only macOS ARM64 was executed in the phase verification.
+
+**Interim failure contract.** Creation failure, unsuccessful wait or join, and Windows handle-close failure execute a non-returning trap. A failed wait cannot release a borrow and continue. There is no exception propagation, recovery or unwinding guarantee.
+
 ## Native Interoperability
 
 The compiler-provided `CCSC.NativeImport` and `CCSC.NativeExport` attributes establish explicit native linker names.
@@ -151,6 +165,7 @@ Errors are written to standard error and return a nonzero exit code.
 | `CCSC1001` | Unsupported language construct or type |
 | `CCSC1002` | CCSC could not prove an object access, escape, capacity, or storage reuse safe |
 | `CCSC1003` | A retained chain has no proven finite capacity under the current storage policy |
+| `CCSC1004` | Unsupported worker lifecycle, callable use or potentially conflicting concurrent access |
 | `CCSC2xxx` | Backend or native linking failures |
 
 `CCSC1002` distinguishes lifetime, nullness, capacity and portable index or layout failures in its message. `CCSC1003` calls out a possible accumulating chain. Neither establishes that an allocator is the only solution. A tighter lifetime proof, caller-owned buffer or explicit bound can change the result.
