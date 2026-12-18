@@ -73,7 +73,7 @@ namespace Catalyst.CCSC.Backend {
                     SourceMethod method = methods[i];
                     token.ThrowIfCancellationRequested();
                     if (method.Body != null) {
-                        emitter.EmitBody(method.Symbol, method.Body, plans[method.Symbol]);
+                        emitter.EmitBody(method.Symbol, method.Body, plans[method.Symbol], method.Initializers);
                     }
                 }
                 Verify();
@@ -109,12 +109,12 @@ namespace Catalyst.CCSC.Backend {
         }
         
         private static string TypeName(ITypeSymbol type) {
-            if (SourceCompiler.IsObject(type)) {
+            if (SourceCompiler.IsObject(type) || SourceCompiler.IsStruct(type)) {
                 Stack<string> parts = new();
                 for (ISymbol? scope = type; scope is INamedTypeSymbol or INamespaceSymbol { IsGlobalNamespace: false }; scope = scope.ContainingSymbol) {
                     parts.Push(scope.MetadataName.Length + "_" + scope.MetadataName);
                 }
-                return "Class_" + string.Concat(parts);
+                return (SourceCompiler.IsStruct(type) ? "Struct_" : "Class_") + string.Concat(parts);
             }
             return type is IPointerTypeSymbol pointer ? "Ptr_" + TypeName(pointer.PointedAtType) : type.SpecialType.ToString();
         }

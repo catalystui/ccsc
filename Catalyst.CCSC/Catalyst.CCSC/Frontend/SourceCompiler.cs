@@ -21,7 +21,9 @@ namespace Catalyst.CCSC.Frontend {
         
     }
     
-    internal sealed record SourceMethod(IMethodSymbol Symbol, IBlockOperation? Body, string? NativeName);
+    internal sealed record SourceMethod(IMethodSymbol Symbol, IBlockOperation? Body, string? NativeName) {
+        internal readonly List<IFieldInitializerOperation> Initializers = [];
+    }
     
     // A fixed site can use frame storage only if successive evaluations cannot both remain live.
     // Internal object parameters borrow for the call. A fresh result belongs to the caller.
@@ -57,13 +59,14 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<ISymbol> Owners = new(SymbolEqualityComparer.Default);
             internal readonly HashSet<(IOperation, IFieldSymbol)> Members = [];
             internal readonly List<RootStep> Paths = [];
+            internal readonly List<(ILocalSymbol Local, IFieldSymbol[] Path)> Embedded = [];
             internal readonly HashSet<(IOperation, IFieldSymbol)> ObservedEdges = [];
             internal Reclamation Release;
             internal ILocalSymbol? ScalarHolder;
             internal ILoopOperation? ResetLoop;
             internal bool Sequential => Release is Reclamation.ScopeExit or Reclamation.SlidingWindow;
             internal bool ObserveRoots => Release == Reclamation.ObservedRoots;
-            internal int RootCount => checked(Members.Count + Paths.Count + Owners.Count(s => s is not IFieldSymbol));
+            internal int RootCount => checked(Members.Count + Paths.Count + Embedded.Count + Owners.Count(s => s is not IFieldSymbol));
             internal bool Counted => Release == Reclamation.LastOwner && (RootCount > 1 || Members.Count != 0 && ScalarHolder == null);
         }
 
@@ -134,7 +137,7 @@ namespace Catalyst.CCSC.Frontend {
             internal readonly HashSet<ReadPath> Reads = [];
             internal readonly HashSet<(IFieldSymbol Field, int Argument, ReadPath? Path)> BorrowedFields = [];
             internal readonly HashSet<IFieldSymbol> GraphFields = new(SymbolEqualityComparer.Default);
-            internal bool Static, Null, Interior, Unknown, HasResultMembers;
+            internal bool Static, Null, Interior, Unknown, HasResultMembers, EmbeddedStorage;
             internal bool SeparateRoots => Interior || Sites.Count > 1 && Sites.Any(site => !IsDirectReturn(site));
             internal bool Merge(Origins other) {
                 int before = Arguments.Count + Sites.Count + Reads.Count;
@@ -153,7 +156,7 @@ namespace Catalyst.CCSC.Frontend {
         private sealed record Capture(IOperation Call, IOperation Receiver, IFieldSymbol Field, IOperation? Source, ReadPath? Path = null);
 
         private sealed class Flow(SourceMethod method, Dictionary<IMethodSymbol, Origins> summaries) {
-            internal readonly List<IOperation> Operations = method.Body?.Descendants().ToList() ?? [];
+            internal readonly List<IOperation> Operations = [ .. method.Initializers.SelectMany(i => i.Descendants()), .. method.Body?.Descendants() ?? [] ];
             private readonly Dictionary<ISymbol, Origins> _bindings = new(SymbolEqualityComparer.Default);
             private readonly Dictionary<IOperation, Dictionary<IFieldSymbol, Origins>> _members = [];
             internal readonly Origins Result = summaries[method.Symbol];
@@ -167,8 +170,68 @@ namespace Catalyst.CCSC.Frontend {
             private readonly List<(Origins Read, IOperation Source)> _reaching = [];
             private readonly List<(Origins Read, ISymbol Binding)> _fallbacks = [];
 
+            // A closed set of value locals can be inspected at each construction.
+            // Restrict this proof to leaf objects. A reference in another heap
+            // node, a caller slot or an interior alias would be an invisible root.
+            internal bool ObserveValues(IOperation site, Region region) {
+                if (!method.Symbol.IsStatic || site is not IObjectCreationOperation || !SourceCompiler.IsObject(site.Type) ||
+                    method.Symbol.Parameters.Any(p => SourceCompiler.HasReferences(p.Type) || SourceCompiler.IsObject(p.Type)) ||
+                    Operations.Any(op => op is IAddressOfOperation or IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } or
+                        IArgumentOperation { Parameter.RefKind: not RefKind.None } or ILocalReferenceOperation { IsDeclaration: true } ||
+                        SourceCompiler.IsObject(op.Type) && !SymbolEqualityComparer.Default.Equals(op.Type, site.Type)) ||
+                    site.Type!.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && (SourceCompiler.IsObject(f.Type) || SourceCompiler.HasReferences(f.Type)))) {
+                    return false;
+                }
+                foreach (IVariableDeclaratorOperation variable in Operations.OfType<IVariableDeclaratorOperation>()) {
+                    Visit(variable.Symbol, variable.Symbol.Type, []);
+                }
+                if (region.Lifetime.Embedded.Count == 0) {
+                    return false;
+                }
+                region.Lifetime.Release = Reclamation.ObservedRoots;
+                region.Capacity = checked(region.Lifetime.RootCount + 1);
+                return true;
+
+                void Visit(ILocalSymbol local, ITypeSymbol type, IFieldSymbol[] path) {
+                    if (SymbolEqualityComparer.Default.Equals(type, site.Type)) {
+                        region.Lifetime.Embedded.Add((local, path));
+                    } else if (SourceCompiler.HasReferences(type)) {
+                        foreach (IFieldSymbol field in type.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)) {
+                            Visit(local, field.Type, [ .. path, field ]);
+                        }
+                    }
+                }
+            }
+
+            // Struct fields are inline until the first reference boundary.
+            // A local copy of a reference does not make its target local.
+            internal bool LocalHolder(IOperation target) {
+                while (target is IFieldReferenceOperation field && !field.Field.IsStatic) {
+                    target = Receiver(field)!;
+                    if (SourceCompiler.IsObject(target.Type)) {
+                        Origins origin = Value(target);
+                        return !origin.Unknown && !origin.Interior && !origin.Static && origin.Arguments.Count == 0 && origin.Sites.Count != 0;
+                    }
+                }
+                if (target is ILocalReferenceOperation { Local.RefKind: RefKind.Ref } alias &&
+                    !Operations.OfType<ISimpleAssignmentOperation>().Any(a => a.IsRef && SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Target), alias.Local))) {
+                    IVariableDeclaratorOperation? declaration = Operations.OfType<IVariableDeclaratorOperation>().FirstOrDefault(v => SymbolEqualityComparer.Default.Equals(v.Symbol, alias.Local));
+                    return declaration?.GetVariableInitializer()?.Value is ILocalReferenceOperation { Local.RefKind: RefKind.None };
+                }
+                return target is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IObjectCreationOperation or
+                    IParameterReferenceOperation { Parameter.RefKind: RefKind.None } ||
+                    target is IInstanceReferenceOperation && IsStructConstructor;
+            }
+
+            internal bool IsStructConstructor => method.Symbol.MethodKind == MethodKind.Constructor && SourceCompiler.IsStruct(method.Symbol.ContainingType);
+            internal bool ClassConstructor => method.Symbol.MethodKind == MethodKind.Constructor && SourceCompiler.IsObject(method.Symbol.ContainingType);
+            internal bool HasHolders;
+
             internal void PrepareBindings() {
-                if (!Operations.Any(op => SourceCompiler.IsObject(op.Type))) {
+                HasHolders = Operations.Any(op => SourceCompiler.HasReferences(op.Type) ||
+                    op is IFieldReferenceOperation field && SourceCompiler.IsStruct(field.Type) && SourceCompiler.IsObject(field.Instance?.Type)) ||
+                    SourceCompiler.HasReferences(method.Symbol.ReturnType) || SourceCompiler.HasReferences(method.Symbol.ContainingType);
+                if (!Operations.Any(op => SourceCompiler.IsObject(op.Type) || SourceCompiler.HasReferences(op.Type))) {
                     return;
                 }
                 Graph = method.Body?.Parent switch {
@@ -274,11 +337,30 @@ namespace Catalyst.CCSC.Frontend {
                 }
             }
 
-            // Follow only edges reachable from a possible fresh result. At a call boundary
-            // every internal field aliases the same allocation unit as its factory call.
+            internal bool NeedsStorage(IOperation site) {
+                if (site is IObjectCreationOperation creation) {
+                    return SourceCompiler.IsObject(site.Type) || SourceCompiler.IsStruct(site.Type) &&
+                        creation.Constructor != null && summaries.TryGetValue(creation.Constructor, out Origins? ctor) && ctor.EmbeddedStorage;
+                }
+                return site is IInvocationOperation call && summaries.TryGetValue(call.TargetMethod, out Origins? result) &&
+                    (result.Sites.Count != 0 || result.EmbeddedStorage);
+            }
+
+            // At a call boundary every internal field aliases the same
+            // allocation unit as its factory call.
             private bool PropagateGraph() {
                 int before = Owned.Count + Result.GraphFields.Count;
                 Owned.UnionWith(Result.Sites);
+                // Copies can preserve a reference after its original binding dies.
+                // Keep the full reachable allocation unit in caller storage when
+                // a value or a containing object can carry it out of this call.
+                if (HasHolders && (SourceCompiler.HasReferences(method.Symbol.ReturnType) || SourceCompiler.IsObject(method.Symbol.ReturnType) ||
+                    method.Symbol.MethodKind == MethodKind.Constructor && SourceCompiler.IsStruct(method.Symbol.ContainingType))) {
+                    foreach (IOperation site in Operations.Where(NeedsStorage)) {
+                        Owned.Add(site);
+                    }
+                    Result.EmbeddedStorage = Owned.Count != 0;
+                }
                 bool changed = false;
                 foreach (IOperation op in Operations) {
                     if (op is IInvocationOperation call && summaries.TryGetValue(call.TargetMethod, out Origins? callee)) {
@@ -514,15 +596,19 @@ namespace Catalyst.CCSC.Frontend {
                         return Value(a.Value);
                     case IParenthesizedOperation p:
                         return Value(p.Operand);
-                    case IConversionOperation c when c.Conversion.IsIdentity || c.IsImplicit && c.Conversion.IsReference:
+                    case IConversionOperation c when c.Conversion.IsIdentity || c.IsImplicit && (c.Conversion.IsReference || c.Operand is IObjectCreationOperation && SymbolEqualityComparer.Default.Equals(c.Operand.Type, c.Type)):
                         return Value(c.Operand);
+                    case IInvocationOperation call when SourceCompiler.IsStruct(call.Type):
+                        return new() { Sites = { call } };
+                    case IDefaultValueOperation when SourceCompiler.IsStruct(op.Type):
+                        return new() { Null = true };
                     case IInvocationOperation call when summaries.TryGetValue(call.TargetMethod, out Origins? result):
                         Origins Actual(int ordinal) => Value(ordinal < 0 ? call.Instance : call.Arguments.First(a => a.Parameter!.Ordinal == ordinal).Value);
                         Origins actual = new() { Static = result.Static, Null = result.Null, Interior = result.Interior, Unknown = result.Unknown };
                         foreach (ReadPath path in result.Reads) {
                             actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path, call));
                         }
-                        if (result.Sites.Count != 0) {
+                        if (result.Sites.Count != 0 || result.EmbeddedStorage) {
                             actual.Sites.Add(call);
                         }
                         foreach (int index in result.Arguments) {
@@ -557,11 +643,11 @@ namespace Catalyst.CCSC.Frontend {
                     changed |= WriteMember(edge.Receiver, edge.Field, Source(edge));
                 }
                 foreach (IOperation op in Operations) {
-                    if (op is IVariableDeclaratorOperation v && SourceCompiler.IsObject(v.Symbol.Type) && v.GetVariableInitializer() is { } init) {
+                    if (op is IVariableDeclaratorOperation v && (SourceCompiler.IsObject(v.Symbol.Type) || SourceCompiler.HasReferences(v.Symbol.Type)) && v.GetVariableInitializer() is { } init) {
                         changed |= Binding(v.Symbol).Merge(Value(init.Value));
-                    } else if (op is ISimpleAssignmentOperation a && SourceCompiler.IsObject(a.Type) && BindingSymbol(a.Target) is { } target) {
+                    } else if (op is ISimpleAssignmentOperation a && (SourceCompiler.IsObject(a.Type) || SourceCompiler.HasReferences(a.Type)) && BindingSymbol(a.Target) is { } target) {
                         changed |= Binding(target).Merge(Value(a.Value));
-                    } else if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation member } store && SourceCompiler.IsObject(member.Type)) {
+                    } else if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation member } store && (SourceCompiler.IsObject(member.Type) || SourceCompiler.HasReferences(member.Type))) {
                         changed |= WriteMember(Receiver(member), member.Field, Value(store.Value));
                     } else if (op is IReturnOperation ret && SourceCompiler.IsObject(method.Symbol.ReturnType)) {
                         changed |= Result.Merge(Value(ret.ReturnedValue));
@@ -570,7 +656,49 @@ namespace Catalyst.CCSC.Frontend {
                 return PropagateGraph() | changed;
             }
 
+            // A complete value copy preserves a definitely initialized field.
+            // Follow only immutable local bindings. Any field write, receiver
+            // call or ref exposure invalidates this narrow non-null proof.
+            private bool InitializedField(IFieldReferenceOperation read) {
+                IOperation? value = read.Instance;
+                HashSet<ILocalSymbol> visited = new(SymbolEqualityComparer.Default);
+                while (value is ILocalReferenceOperation local && local.Local.RefKind == RefKind.None && visited.Add(local.Local)) {
+                    IOperation? source = null;
+                    foreach (IOperation op in Operations) {
+                        if (op is IVariableDeclaratorOperation declaration && SymbolEqualityComparer.Default.Equals(declaration.Symbol, local.Local)) {
+                            source = declaration.GetVariableInitializer()?.Value;
+                        }
+                        if (op is not ILocalReferenceOperation use || !SymbolEqualityComparer.Default.Equals(use.Local, local.Local)) {
+                            continue;
+                        }
+                        if (use.Parent is IVariableInitializerOperation or IReturnOperation or IArgumentOperation { Parameter.RefKind: RefKind.None }) {
+                            continue;
+                        }
+                        if (use.Parent is not IFieldReferenceOperation field ||
+                            field.Parent is IAssignmentOperation assignment && assignment.Target == field ||
+                            field.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None } or IAddressOfOperation or IVariableInitializerOperation { Parent: IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } }) {
+                            return false;
+                        }
+                    }
+                    value = source;
+                }
+                if (value is not IObjectCreationOperation { Initializer: { } initializer }) {
+                    return false;
+                }
+                foreach (ISimpleAssignmentOperation write in initializer.Initializers.OfType<ISimpleAssignmentOperation>()) {
+                    if (write.Target is IFieldReferenceOperation target && SymbolEqualityComparer.Default.Equals(target.Field, read.Field)) {
+                        Origins input = Value(write.Value);
+                        return !input.Unknown && !input.Null && !input.Interior && input.Arguments.Count == 0 &&
+                            (input.Static || input.Sites.Count != 0 && input.Sites.All(site => site is IObjectCreationOperation));
+                    }
+                }
+                return false;
+            }
+
             internal bool MayBeNull(IOperation op) {
+                if (op is IFieldReferenceOperation field && SourceCompiler.IsStruct(field.Instance?.Type) && InitializedField(field)) {
+                    return false;
+                }
                 Origins v = Value(op);
                 return v.Null || v.Interior || v.Arguments.Any(i => i >= 0 && method.Symbol.Parameters[i].NullableAnnotation == NullableAnnotation.Annotated);
             }
@@ -683,7 +811,7 @@ namespace Catalyst.CCSC.Frontend {
                 }
                 if (entry.Instance != null) {
                     Origins origin = flow.Value(entry.Instance);
-                    if (entry.Instance is not ILocalReferenceOperation receiver || origin.Unknown || origin.Null || origin.Interior || origin.Static ||
+                    if (entry.Instance is not ILocalReferenceOperation receiver || !SourceCompiler.IsObject(receiver.Type) || origin.Unknown || origin.Null || origin.Interior || origin.Static ||
                         origin.Reads.Count != 0 || origin.Arguments.Count != 0 || origin.Sites.Count != 1 ||
                         origin.Sites.First() is not IObjectCreationOperation { Parent: IVariableInitializerOperation { Parent: IVariableDeclaratorOperation root } } site ||
                         !SymbolEqualityComparer.Default.Equals(root.Symbol, receiver.Local) ||
@@ -795,6 +923,9 @@ namespace Catalyst.CCSC.Frontend {
 
                 void Visit(IEnumerable<IOperation> body) {
                     foreach (IOperation op in body) {
+                        if (op is IFieldReferenceOperation aggregate && SourceCompiler.IsStruct(aggregate.Type) && SourceCompiler.IsObject(aggregate.Instance?.Type)) {
+                            throw CompilationError.At(op.Syntax, "Cannot prove concurrent access to a structure inside a shared object.", "CCSC1004");
+                        }
                         if (op is IAddressOfOperation or IArgumentOperation { Parameter.RefKind: not RefKind.None, Parent: not IInvocationOperation } ||
                             op.Type is IPointerTypeSymbol || op is ILocalReferenceOperation { Local.RefKind: not RefKind.None } ||
                             op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation, Parent: not IObjectOrCollectionInitializerOperation } write && SourceCompiler.IsObject(write.Type)) {
@@ -927,6 +1058,9 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         if (EnclosingLoop(call) is { } loop) {
                             Flow receiver = bySymbol[method.Symbol];
+                            if (receiver.HasHolders) {
+                                throw CompilationError.At(call.Syntax, "Cannot retire a repeated factory result while embedded references may survive.", "CCSC1002");
+                            }
                             if (CanReplace(call, loop, receiver, plan)) {
                                 plan.Regions.Remove(call);
                                 plan.FrameSites.Remove(call);
@@ -1059,7 +1193,7 @@ namespace Catalyst.CCSC.Frontend {
                     if (field.IsStatic) {
                         continue;
                     }
-                    int fieldRank = field.Type.SpecialType switch {
+                    int fieldRank = SourceCompiler.IsStruct(field.Type) ? ObjectRank(field.Type) : field.Type.SpecialType switch {
                         SpecialType.System_Boolean or SpecialType.System_Byte or SpecialType.System_SByte => 1,
                         SpecialType.System_Char or SpecialType.System_Int16 or SpecialType.System_UInt16 => 2,
                         SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Single => 3,
@@ -1072,7 +1206,11 @@ namespace Catalyst.CCSC.Frontend {
                 return rank;
             }
 
-            long SiteUnits(IOperation site) => site is IInvocationOperation call ? SizeResult(call.TargetMethod) : Units(site.Type!);
+            long SiteUnits(IOperation site) => site switch {
+                IInvocationOperation call => SizeResult(call.TargetMethod),
+                IObjectCreationOperation creation when SourceCompiler.IsStruct(site.Type) => SizeResult(creation.Constructor!),
+                _ => Units(site.Type!)
+            };
 
             long SizeResult(IMethodSymbol symbol) {
                 ObjectPlan plan = plans[symbol];
@@ -1104,7 +1242,7 @@ namespace Catalyst.CCSC.Frontend {
             HashSet<IInvocationOperation> forwardable = [];
             foreach ((IMethodSymbol symbol, ObjectPlan plan) in plans) {
                 foreach (IInvocationOperation call in plan.ResultMembers.OfType<IInvocationOperation>()) {
-                    if (CanForward(call, flows[symbol])) {
+                    if (!flows[symbol].HasHolders && CanForward(call, flows[symbol])) {
                         forwardable.Add(call);
                         if (!edges.TryGetValue(plan, out HashSet<ObjectPlan>? targets)) {
                             edges.Add(plan, targets = []);
@@ -1290,7 +1428,9 @@ namespace Catalyst.CCSC.Frontend {
                     locations.Any(id => Successors(id).Any(next => components[next] == components[id])));
 
             PlanResults(method, flow, plan, summaries, Repeats);
-            FindScalars(flow, plan, scalarBodies);
+            if (!flow.HasHolders) {
+                FindScalars(flow, plan, scalarBodies);
+            }
             List<(IOperation Site, ILoopOperation Loop)> repeated = ValidateAndCollectSites(flow, plan, summaries, cfg, captures);
             repeated.RemoveAll(entry => !Repeats(entry.Site));
             if (repeated.Count != 0) {
@@ -1331,6 +1471,11 @@ namespace Catalyst.CCSC.Frontend {
 
             // Returned references may be observed after this method exits. Only
             // mutually exclusive constructions can share their destination.
+            if (flow.HasHolders) {
+                // A copied holder or an interior alias can outlive its last
+                // syntactic use. Reserve distinct slots through scope exit.
+                return plan;
+            }
             ReuseSlots(plan.ResultMembers, plan, summaries, Exclusive, callerOwned: true);
             packFrames.Add(() => ReuseFrameSlots(method.Body, flow, plan, summaries, Exclusive));
             return plan;
@@ -1339,13 +1484,13 @@ namespace Catalyst.CCSC.Frontend {
         private static void PlanResults(SourceMethod method, Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, Func<IOperation, bool> repeats) {
             List<IOperation> operations = flow.Operations;
             Origins result = flow.Result;
-            plan.ReturnsBorrow = SourceCompiler.IsObject(method.Symbol.ReturnType) && result.Sites.Count == 0;
-            plan.Mixed = result.Sites.Count != 0 && (result.Arguments.Count != 0 || result.Static || result.Null);
+            plan.ReturnsBorrow = SourceCompiler.IsObject(method.Symbol.ReturnType) && result.Sites.Count == 0 && !result.EmbeddedStorage;
+            plan.Mixed = result.EmbeddedStorage || result.Sites.Count != 0 && (result.Arguments.Count != 0 || result.Static || result.Null);
             plan.CallerSites.UnionWith(flow.Owned);
             bool separateRoots = result.SeparateRoots;
             foreach (IOperation site in operations.Where(flow.Owned.Contains)) {
                 bool root = result.Sites.Contains(site);
-                if (!root || separateRoots || site is IInvocationOperation call && summaries[call.TargetMethod].HasResultMembers) {
+                if (result.EmbeddedStorage || !root || separateRoots || site is IInvocationOperation call && summaries[call.TargetMethod].HasResultMembers) {
                     if (repeats(site)) {
                         throw CompilationError.At(site.Syntax, "Cannot bound a repeated caller-owned graph member.", "CCSC1002");
                     }
@@ -1557,17 +1702,35 @@ namespace Catalyst.CCSC.Frontend {
 
         private static List<(IOperation Site, ILoopOperation Loop)> ValidateAndCollectSites(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, ControlFlowGraph? cfg, Dictionary<CaptureId, List<IOperation>> captures) {
             List<IOperation> operations = flow.Operations;
+            bool mayAllocate = flow.HasHolders && operations.Any(flow.NeedsStorage);
             HashSet<SyntaxNode>? proven = null;
             List<(IOperation Site, ILoopOperation Loop)> repeated = [];
             foreach (IOperation operation in operations) {
                 IOperation? receiver = operation switch {
                     IFieldReferenceOperation field => field.Instance,
-                    IInvocationOperation call => call.Instance,
+                    IInvocationOperation invocation => invocation.Instance,
                     IArgumentOperation { Parameter: { } p } arg when SourceCompiler.IsObject(p.Type) && p.NullableAnnotation != NullableAnnotation.Annotated => arg.Value,
                     _ => null
                 };
                 if (receiver != null && SourceCompiler.IsObject(receiver.Type) && flow.MayBeNull(receiver) && !(proven ??= NonNullUses(cfg, captures)).Contains(receiver.Syntax)) {
                     throw CompilationError.At(receiver.Syntax, "Cannot prove this object reference is non-null. Guard a local copy before using it.", "CCSC1002");
+                }
+                if (mayAllocate && operation is IInvocationOperation call &&
+                    (call.Instance != null && SourceCompiler.HasReferences(call.Instance.Type) && !call.TargetMethod.IsReadOnly && !flow.LocalHolder(call.Instance) ||
+                     call.Arguments.Any(a => a.Parameter?.RefKind is RefKind.Ref or RefKind.Out && SourceCompiler.HasReferences(a.Value.Type) && !flow.LocalHolder(a.Value)))) {
+                    throw CompilationError.At(call.Syntax, "Cannot prove a borrowed structure will not retain a local reference through this call.", "CCSC1002");
+                }
+                if (operation is ISimpleAssignmentOperation { IsRef: false } assignment && (SourceCompiler.HasReferences(assignment.Type) ||
+                    assignment.Target is IFieldReferenceOperation part && SourceCompiler.IsStruct(part.Instance?.Type) && SourceCompiler.IsObject(part.Type))) {
+                    if (assignment.Target is IFieldReferenceOperation destination && SourceCompiler.IsObject(destination.Instance?.Type) &&
+                        !flow.LocalHolder(destination) && !(flow.ClassConstructor && destination.Instance is IInstanceReferenceOperation) &&
+                        assignment.Value is not IDefaultValueOperation) {
+                        throw CompilationError.At(assignment.Syntax, "Cannot publish a structure through a borrowed class receiver.", "CCSC1002");
+                    }
+                    if (!flow.LocalHolder(assignment.Target) && mayAllocate && assignment.Value is not IDefaultValueOperation) {
+                        throw CompilationError.At(assignment.Syntax, "Cannot establish the lifetime of a fresh reference written through a borrowed structure.", "CCSC1002");
+                    }
+                    continue;
                 }
                 if (operation is ISimpleAssignmentOperation { Target: IFieldReferenceOperation member } store && SourceCompiler.IsObject(member.Type)) {
                     IOperation? owner = Receiver(member);
@@ -1585,6 +1748,15 @@ namespace Catalyst.CCSC.Frontend {
                 if (op is IVariableDeclaratorOperation variable && SourceCompiler.IsObject(variable.Symbol.Type) && variable.Symbol.RefKind != RefKind.None) {
                     throw CompilationError.At(op.Syntax, "By-reference object bindings are unsupported.");
                 }
+                if (SourceCompiler.IsStruct(op.Type) && flow.NeedsStorage(op)) {
+                    if (!plan.CallerSites.Contains(op)) {
+                        plan.FrameSites.Add(op);
+                    }
+                    if (EnclosingLoop(op) is { } loop) {
+                        repeated.Add((op, loop));
+                    }
+                    continue;
+                }
                 if (!SourceCompiler.IsObject(op.Type)) {
                     continue;
                 }
@@ -1597,7 +1769,7 @@ namespace Catalyst.CCSC.Frontend {
                             continue;
                         }
                         break;
-                    case IInvocationOperation borrow when summaries.TryGetValue(borrow.TargetMethod, out Origins? summary) && summary.Sites.Count == 0:
+                    case IInvocationOperation borrow when summaries.TryGetValue(borrow.TargetMethod, out Origins? summary) && summary.Sites.Count == 0 && !summary.EmbeddedStorage:
                         continue;
                     case IInvocationOperation:
                         break;
@@ -1605,6 +1777,8 @@ namespace Catalyst.CCSC.Frontend {
                     case IFieldReferenceOperation { Field.IsStatic: false }:
                     case { ConstantValue: { HasValue: true, Value: null } }:
                     case IConversionOperation { Conversion.IsIdentity: true }:
+                    case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IObjectCreationOperation constructed } conversion
+                        when SymbolEqualityComparer.Default.Equals(constructed.Type, conversion.Type):
                     case IParenthesizedOperation or IConditionalOperation { IsRef: false } or ISimpleAssignmentOperation { IsRef: false }:
                     case IObjectOrCollectionInitializerOperation:
                         continue;
@@ -1720,7 +1894,8 @@ namespace Catalyst.CCSC.Frontend {
                 bool InternalWrite(Region region) =>
                     region.GroupLoop != null && receiver.Sites.IsSubsetOf(region.Sites) ||
                     region.Lifetime.ObserveRoots && receiver.Sites.Count != 0 && receiver.Sites.All(site =>
-                        region.Lifetime.Members.Contains((site, edge.Field)) || region.Lifetime.ObservedEdges.Contains((site, edge.Field)));
+                        region.Lifetime.Members.Contains((site, edge.Field)) || region.Lifetime.ObservedEdges.Contains((site, edge.Field)) ||
+                        region.Lifetime.Embedded.Count != 0 && SourceCompiler.IsStruct(site.Type));
 
                 if (receiver.Arguments.Count != 0 || receiver.Interior || receiver.Static ||
                     receiver.Sites.Overlaps(plan.CallerSites) && !source.Sites.IsSubsetOf(plan.CallerSites) ||
@@ -1744,7 +1919,37 @@ namespace Catalyst.CCSC.Frontend {
         }
 
         // Eight bytes bound each padded primitive or pointer on the supported layouts.
-        private static long Units(ITypeSymbol type) => Math.Max(1, ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Count(f => !f.IsStatic));
+        // Count nested fields without expanding repeated layouts exponentially.
+        internal static long Units(ITypeSymbol type) {
+            Dictionary<ITypeSymbol, long>? sizes = null;
+            return Count(type);
+
+            long Count(ITypeSymbol current) {
+                if (sizes != null && sizes.TryGetValue(current, out long cached)) {
+                    return cached;
+                }
+                long units = 0;
+                foreach (IFieldSymbol field in current.GetMembers().OfType<IFieldSymbol>()) {
+                    if (field.IsStatic) {
+                        continue;
+                    }
+                    if (SourceCompiler.IsStruct(field.Type)) {
+                        sizes ??= new(SymbolEqualityComparer.Default);
+                        units += Count(field.Type);
+                    } else {
+                        units++;
+                    }
+                    if (sizes != null && units > int.MaxValue / 8) {
+                        throw CompilationError.At(field.DeclaringSyntaxReferences[0].GetSyntax(), "Nested structure exceeds the portable storage bound.", "CCSC1002");
+                    }
+                }
+                long result = Math.Max(1, units);
+                if (sizes != null) {
+                    sizes[current] = result;
+                }
+                return result;
+            }
+        }
 
         // A closed local domain admits direct node release. An immutable
         // successor always points to an older node. Mutable edges instead
@@ -1880,6 +2085,36 @@ namespace Catalyst.CCSC.Frontend {
 
         private static void PlanRegions(Flow flow, ObjectPlan plan, Dictionary<IMethodSymbol, Origins> summaries, List<(IOperation Site, ILoopOperation Loop)> repeated, Func<IOperation, ISymbol, bool> carried, Func<IOperation, IOperation, bool> canCarry) {
             List<IOperation> operations = flow.Operations;
+            Dictionary<ISymbol, Dictionary<SyntaxNode, (long Min, long Max)>> guards = new(SymbolEqualityComparer.Default);
+            Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
+            Dictionary<ILocalSymbol, IOperation> initializers = new(SymbolEqualityComparer.Default);
+            if (flow.HasHolders) {
+                // Interior aliases and copied values need stable generations.
+                // Use the same scope-owned region as a retained object chain.
+                foreach ((IOperation site, ILoopOperation loop) in repeated) {
+                    if (plan.CallerSites.Contains(site)) {
+                        throw CompilationError.At(site.Syntax, "Cannot bound repeated embedded caller storage.", "CCSC1002");
+                    }
+                    Region region = new();
+                    region.Lifetime.Release = Reclamation.ScopeExit;
+                    plan.FrameSites.Remove(site);
+                    plan.Regions.Add(site, region);
+                    if (flow.ObserveValues(site, region)) {
+                        continue;
+                    }
+                    long capacity = 1;
+                    for (ILoopOperation? outer = loop; outer != null; outer = EnclosingLoop(outer)) {
+                        int bound = TripBound(outer, site, IntegerRange);
+                        if (bound < 0 || capacity * bound > int.MaxValue / 8 / Units(site.Type!)) {
+                            region.Storage = Backing.Growing;
+                            break;
+                        }
+                        capacity *= Math.Max(1, bound);
+                    }
+                    region.Capacity = (int) capacity;
+                }
+                return;
+            }
             HashSet<(IOperation Holder, IOperation Child)> crossing = [];
             foreach ((IOperation site, ILoopOperation loop) in repeated) {
                 Region region = new();
@@ -1959,9 +2194,6 @@ namespace Catalyst.CCSC.Frontend {
             if (plan.CallerSites.Any(site => plan.Regions.TryGetValue(site, out Region? region) && region.Capacity != 0)) {
                 throw CompilationError.At(plan.CallerSites.First().Syntax, "Cannot safely reuse the caller destination.", "CCSC1002");
             }
-            Dictionary<ISymbol, Dictionary<SyntaxNode, (long Min, long Max)>> guards = new(SymbolEqualityComparer.Default);
-            Dictionary<ILocalSymbol, (long Min, long Max)?> ranges = new(SymbolEqualityComparer.Default);
-            Dictionary<ILocalSymbol, IOperation> initializers = new(SymbolEqualityComparer.Default);
             if (crossing.Count != 0) {
                 foreach (IVariableDeclaratorOperation declaration in operations.OfType<IVariableDeclaratorOperation>()) {
                     if (declaration.Symbol is { RefKind: RefKind.None, Type.SpecialType: SpecialType.System_Int32 } && declaration.GetVariableInitializer() is { } init) {
@@ -3253,7 +3485,7 @@ namespace Catalyst.CCSC.Frontend {
             }
             return methods;
             
-            void Visit(MemberDeclarationSyntax member, SemanticModel model) {
+            void Visit(MemberDeclarationSyntax member, SemanticModel model, bool inStructure = false) {
                 token.ThrowIfCancellationRequested();
                 switch (member) {
                     case BaseNamespaceDeclarationSyntax ns:
@@ -3262,21 +3494,73 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         break;
                     case ClassDeclarationSyntax { TypeParameterList: null, BaseList: null, ParameterList: null, AttributeLists.Count: 0 } type:
+                        if (inStructure) {
+                            throw CompilationError.At(type, "Nested types in structures are unsupported.");
+                        }
                         foreach (MemberDeclarationSyntax child in type.Members) {
                             Visit(child, model);
                         }
                         break;
+                    case StructDeclarationSyntax type:
+                        if (inStructure) {
+                            throw CompilationError.At(type, "Nested types in structures are unsupported.");
+                        }
+                        if (type.TypeParameterList != null) {
+                            throw CompilationError.At(type, "Generic structures are unsupported.");
+                        }
+                        if (type.BaseList != null) {
+                            throw CompilationError.At(type, "Structure inheritance and interface implementations are unsupported.");
+                        }
+                        if (type.ParameterList != null) {
+                            throw CompilationError.At(type, "Structure primary constructors are unsupported.");
+                        }
+                        if (type.AttributeLists.Count != 0) {
+                            throw CompilationError.At(type, "Structure attributes and layout attributes are unsupported.");
+                        }
+                        if (type.Modifiers.Any(m => m.IsKind(SyntaxKind.ReadOnlyKeyword))) {
+                            throw CompilationError.At(type, "Readonly structures are unsupported.");
+                        }
+                        if (type.Modifiers.Any(m => m.IsKind(SyntaxKind.RefKeyword))) {
+                            throw CompilationError.At(type, "Reference structures are unsupported.");
+                        }
+                        if (type.Modifiers.Any(m => m.IsKind(SyntaxKind.StaticKeyword))) {
+                            throw CompilationError.At(type, "Static structures are unsupported.");
+                        }
+                        if (type.Modifiers.Any(m => m.IsKind(SyntaxKind.PartialKeyword) || m.IsKind(SyntaxKind.FileKeyword))) {
+                            throw CompilationError.At(type, "Partial and file-local structures are unsupported.");
+                        }
+                        if (type.Modifiers.Any(m => m.Kind() is not (SyntaxKind.PublicKeyword or SyntaxKind.InternalKeyword or SyntaxKind.PrivateKeyword or
+                            SyntaxKind.ProtectedKeyword or SyntaxKind.UnsafeKeyword))) {
+                            throw CompilationError.At(type, "Only ordinary value structures are supported.");
+                        }
+                        foreach (MemberDeclarationSyntax child in type.Members) {
+                            Visit(child, model, true);
+                        }
+                        ObjectPlan.Units(model.GetDeclaredSymbol(type, token)!);
+                        break;
+                    case RecordDeclarationSyntax record when record.ClassOrStructKeyword.IsKind(SyntaxKind.StructKeyword):
+                        throw CompilationError.At(record, "Record structures are unsupported.");
                     case FieldDeclarationSyntax field:
                         foreach (VariableDeclaratorSyntax variable in field.Declaration.Variables) {
                             IFieldSymbol symbol = (IFieldSymbol) model.GetDeclaredSymbol(variable, token)!;
-                            if (symbol.GetAttributes().Length != 0 || symbol.IsVolatile || symbol.IsConst || symbol.IsFixedSizeBuffer) {
+                            if (symbol.GetAttributes().Length != 0 || symbol.IsVolatile || symbol.IsConst || symbol.IsFixedSizeBuffer ||
+                                field.Modifiers.Any(m => m.IsKind(SyntaxKind.RefKeyword) || m.IsKind(SyntaxKind.FixedKeyword))) {
                                 throw CompilationError.At(variable, "Unsupported field modifiers or attributes.");
+                            }
+                            if (inStructure && !symbol.IsStatic) {
+                                if (symbol.RefKind != RefKind.None || !(IsObjectScalar(symbol.Type) || IsObject(symbol.Type) || IsStruct(symbol.Type))) {
+                                    throw CompilationError.At(variable, "Structure fields require scalar values, source-class references or nested structures.");
+                                }
+                                continue;
                             }
                             if (symbol.IsStatic && !symbol.IsReadOnly && AtomicWord(symbol.Type) && variable.Initializer == null) {
                                 // No type initializer. Only atomic intrinsics can address this storage.
                                 continue;
                             }
-                            if (!symbol.IsStatic && ((IsObjectScalar(symbol.Type) || IsObject(symbol.Type)) && variable.Initializer == null ||
+                            if (!symbol.IsStatic && IsStruct(symbol.Type) && variable.Initializer != null) {
+                                throw CompilationError.At(variable, "Structure-valued fields cannot have initializers.");
+                            }
+                            if (!symbol.IsStatic && ((IsObjectScalar(symbol.Type) || IsObject(symbol.Type) || IsStruct(symbol.Type)) && variable.Initializer == null ||
                                 symbol.IsReadOnly && IsObjectScalar(symbol.Type) && variable.Initializer != null &&
                                 model.GetOperation(variable.Initializer, token) is IFieldInitializerOperation { Value.ConstantValue.HasValue: true })) {
                                 continue;
@@ -3288,12 +3572,29 @@ namespace Catalyst.CCSC.Frontend {
                             throw CompilationError.At(variable, "Expected a primitive instance field, source-class reference, readonly primitive constant initializer or static readonly reference to an immutable object.");
                         }
                         break;
-                    case ConstructorDeclarationSyntax { Initializer: null } ctor when !ctor.Modifiers.Any(SyntaxKind.StaticKeyword):
+                    case ConstructorDeclarationSyntax ctor when !ctor.Modifiers.Any(SyntaxKind.StaticKeyword):
+                        if (ctor.Initializer != null) {
+                            throw CompilationError.At(ctor, inStructure ? "Structure constructor initializers are unsupported." : "Constructor initializers are unsupported.");
+                        }
                         methods.Add(BindMethod(ctor, model, token));
                         break;
                     case MethodDeclarationSyntax method:
                         methods.Add(BindMethod(method, model, token));
                         break;
+                    case PropertyDeclarationSyntax property:
+                        throw CompilationError.At(property, inStructure ? "Structure properties are unsupported." : $"Unsupported declaration '{property.Kind()}'.");
+                    case IndexerDeclarationSyntax indexer:
+                        throw CompilationError.At(indexer, inStructure ? "Structure indexers are unsupported." : $"Unsupported declaration '{indexer.Kind()}'.");
+                    case EventDeclarationSyntax @event:
+                        throw CompilationError.At(@event, inStructure ? "Structure events are unsupported." : $"Unsupported declaration '{@event.Kind()}'.");
+                    case EventFieldDeclarationSyntax eventField:
+                        throw CompilationError.At(eventField, inStructure ? "Structure events are unsupported." : $"Unsupported declaration '{eventField.Kind()}'.");
+                    case OperatorDeclarationSyntax @operator:
+                        throw CompilationError.At(@operator, inStructure ? "Structure operators are unsupported." : $"Unsupported declaration '{@operator.Kind()}'.");
+                    case ConversionOperatorDeclarationSyntax conversion:
+                        throw CompilationError.At(conversion, inStructure ? "Structure conversion operators are unsupported." : $"Unsupported declaration '{conversion.Kind()}'.");
+                    case DestructorDeclarationSyntax destructor:
+                        throw CompilationError.At(destructor, inStructure ? "Structure destructors are unsupported." : $"Unsupported declaration '{destructor.Kind()}'.");
                     default:
                         throw CompilationError.At(member, $"Unsupported declaration '{member.Kind()}'.");
                 }
@@ -3326,8 +3627,8 @@ namespace Catalyst.CCSC.Frontend {
                     earlier.Type is INamedTypeSymbol type && IsObject(type) &&
                     SymbolEqualityComparer.Default.Equals(earlier.ContainingType, field.ContainingType) &&
                     earlier.DeclaringSyntaxReferences is [ { } source ] && source.SyntaxTree == declaration.SyntaxTree &&
-                    source.Span.End <= declaration.SpanStart && source.GetSyntax().FirstAncestorOrSelf<ClassDeclarationSyntax>()?.Span ==
-                        declaration.FirstAncestorOrSelf<ClassDeclarationSyntax>()?.Span) {
+                    source.Span.End <= declaration.SpanStart && source.GetSyntax().FirstAncestorOrSelf<TypeDeclarationSyntax>()?.Span ==
+                        declaration.FirstAncestorOrSelf<TypeDeclarationSyntax>()?.Span) {
                     return new(type, earlier);
                 }
                 return null;
@@ -3385,6 +3686,11 @@ namespace Catalyst.CCSC.Frontend {
                    named.DeclaringSyntaxReferences.Length != 0;
         }
 
+        internal static bool IsStruct(ITypeSymbol? type) {
+            return type is INamedTypeSymbol { TypeKind: TypeKind.Struct, SpecialType: SpecialType.None, IsGenericType: false } named &&
+                   named.DeclaringSyntaxReferences.Length != 0;
+        }
+
         internal static bool IsObjectScalar(ITypeSymbol type) {
             return type.SpecialType is SpecialType.System_Boolean or SpecialType.System_Char or SpecialType.System_Byte or SpecialType.System_SByte or
                 SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or SpecialType.System_UInt32 or
@@ -3397,9 +3703,10 @@ namespace Catalyst.CCSC.Frontend {
             // A zero-width modifier establishes the Roslyn context without shifting source spans or trivia.
             IEnumerable<UsingDirectiveSyntax> aliases = root.DescendantNodes().OfType<UsingDirectiveSyntax>().Where(u => u.Alias != null && u.UnsafeKeyword.RawKind == 0);
             root = root.ReplaceNodes(aliases, (_, u) => u.WithUnsafeKeyword(SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)));
-            IEnumerable<ClassDeclarationSyntax> classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>()
-                .Where(c => !c.Ancestors().OfType<ClassDeclarationSyntax>().Any() && !c.Modifiers.Any(SyntaxKind.UnsafeKeyword));
-            return tree.WithRootAndOptions(root.ReplaceNodes(classes, (_, c) =>
+            IEnumerable<TypeDeclarationSyntax> types = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
+                .Where(c => c is ClassDeclarationSyntax or StructDeclarationSyntax && !c.Ancestors().Any(a => a is ClassDeclarationSyntax or StructDeclarationSyntax) &&
+                    !c.Modifiers.Any(SyntaxKind.UnsafeKeyword));
+            return tree.WithRootAndOptions(root.ReplaceNodes(types, (_, c) =>
                 c.WithModifiers(c.Modifiers.Insert(0, SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)))), tree.Options);
         }
         
@@ -3412,6 +3719,10 @@ namespace Catalyst.CCSC.Frontend {
                                                             p.Modifiers.Any(m => m.Kind() is not (SyntaxKind.RefKeyword or SyntaxKind.InKeyword or
                                                                 SyntaxKind.OutKeyword or SyntaxKind.ReadOnlyKeyword or SyntaxKind.ScopedKeyword)))) {
                 throw CompilationError.At(method, "Expected a non-generic, non-virtual method or constructor with supported parameters.");
+            }
+            ValidateStructureType(symbol.ReturnType, method);
+            foreach (IParameterSymbol parameter in symbol.Parameters) {
+                ValidateStructureType(parameter.Type, method);
             }
             string? nativeName = null;
             bool import = false;
@@ -3430,6 +3741,9 @@ namespace Catalyst.CCSC.Frontend {
             if (!symbol.IsStatic && nativeName != null) {
                 throw CompilationError.At(method, "Instance members have a private receiver and cannot have native linkage.");
             }
+            if (nativeName != null && (ContainsStruct(symbol.ReturnType) || symbol.Parameters.Any(p => ContainsStruct(p.Type)))) {
+                throw CompilationError.At(method, "Structures have a private layout and cannot appear in native signatures.");
+            }
             if (symbol.IsExtern != import) {
                 throw CompilationError.At(method, "NativeImport requires a static extern method, and every extern method needs NativeImport.");
             }
@@ -3440,7 +3754,138 @@ namespace Catalyst.CCSC.Frontend {
                 (body.BlockBody ?? body.ExpressionBody) is not IBlockOperation block) {
                 throw CompilationError.At(method, "Expected a method body.");
             }
-            return new(symbol, block, nativeName);
+            ValidateStructureOperations(block);
+            // Roslyn permits returning an interior of a managed class. CCSC
+            // can back that class with this activation's frame or region.
+            if ((symbol.RefKind != RefKind.None || symbol.ReturnType is IPointerTypeSymbol) &&
+                block.Descendants().OfType<IFieldReferenceOperation>().Any(f => IsObject(f.Instance?.Type) && IsStruct(f.Type))) {
+                throw CompilationError.At(method, "Cannot return an interior address of a structure stored in a class.", "CCSC1002");
+            }
+            if (block.Descendants().OfType<IAddressOfOperation>().Any(a =>
+                a.Reference.DescendantsAndSelf().Any(part => IsStruct(part.Type))) &&
+                (symbol.ReturnType is IPointerTypeSymbol || symbol.RefKind != RefKind.None ||
+                 symbol.Parameters.Any(p => p.Type is IPointerTypeSymbol && p.RefKind != RefKind.None))) {
+                throw CompilationError.At(method, "Cannot prove that a structure interior address remains within its activation.", "CCSC1002");
+            }
+            SourceMethod result = new(symbol, block, nativeName);
+            if (symbol.MethodKind == MethodKind.Constructor && IsStruct(symbol.ContainingType)) {
+                foreach (IFieldSymbol field in symbol.ContainingType.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)) {
+                    VariableDeclaratorSyntax variable = (VariableDeclaratorSyntax) field.DeclaringSyntaxReferences[0].GetSyntax(token);
+                    if (variable.Initializer != null && model.GetOperation(variable.Initializer, token) is IFieldInitializerOperation init) {
+                        ValidateStructureOperations(init);
+                        result.Initializers.Add(init);
+                    }
+                }
+            }
+            return result;
+        }
+
+        internal static bool ContainsStruct(ITypeSymbol? type) {
+            if (type == null) {
+                return false;
+            }
+            if (IsStruct(type)) {
+                return true;
+            }
+            return type switch {
+                IPointerTypeSymbol pointer => ContainsStruct(pointer.PointedAtType),
+                IArrayTypeSymbol array => ContainsStruct(array.ElementType),
+                INamedTypeSymbol named => named.TypeArguments.Any(ContainsStruct),
+                _ => false
+            };
+        }
+
+        private static void ValidateStructureType(ITypeSymbol? type, SyntaxNode node) {
+            if (type == null) {
+                return;
+            }
+            switch (type) {
+                case IArrayTypeSymbol array when ContainsStruct(array.ElementType):
+                    throw CompilationError.At(node, "Arrays of structures are unsupported.");
+                case INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable when ContainsStruct(nullable.TypeArguments[0]):
+                    throw CompilationError.At(node, "Nullable structures are unsupported.");
+                case INamedTypeSymbol { IsGenericType: true } named when named.TypeArguments.Any(ContainsStruct):
+                    throw CompilationError.At(node, "Generic types involving structures are unsupported.");
+                case IPointerTypeSymbol pointer when HasReferences(pointer.PointedAtType):
+                    throw CompilationError.At(node, "Raw pointers cannot expose embedded object references.", "CCSC1002");
+                case IPointerTypeSymbol pointer:
+                    ValidateStructureType(pointer.PointedAtType, node);
+                    break;
+            }
+        }
+
+        internal static bool HasReferences(ITypeSymbol? type) {
+            if (!IsStruct(type)) {
+                return false;
+            }
+            HashSet<ITypeSymbol> visited = new(SymbolEqualityComparer.Default);
+            return Visit(type!);
+
+            bool Visit(ITypeSymbol current) {
+                return visited.Add(current) && current.GetMembers().OfType<IFieldSymbol>().Any(f =>
+                    !f.IsStatic && (IsObject(f.Type) || IsStruct(f.Type) && Visit(f.Type)));
+            }
+        }
+
+        private static bool PatternMentionsStruct(IOperation pattern) {
+            return pattern.DescendantsAndSelf().Any(op => op switch {
+                ITypePatternOperation typePattern => ContainsStruct(typePattern.MatchedType),
+                IDeclarationPatternOperation declaration => ContainsStruct(declaration.MatchedType),
+                IRecursivePatternOperation recursive => ContainsStruct(recursive.MatchedType),
+                _ => false
+            });
+        }
+
+        private static void ValidateStructureOperations(IOperation block) {
+            foreach (IOperation op in block.DescendantsAndSelf()) {
+                ValidateStructureType(op.Type, op.Syntax);
+                switch (op) {
+                    case IAddressOfOperation address when address.Reference.DescendantsAndSelf().OfType<IFieldReferenceOperation>().Any(f =>
+                        IsObject(f.Instance?.Type) && IsStruct(f.Type) || IsObject(f.Type) && IsStruct(f.Instance?.Type)):
+                        throw CompilationError.At(op.Syntax, "Cannot expose a raw address into object storage.", "CCSC1002");
+                    case ITypeOfOperation typeOf when ContainsStruct(typeOf.TypeOperand):
+                        throw CompilationError.At(op.Syntax, "Runtime type information for structures is unsupported.");
+                    case ISizeOfOperation sizeOf when IsStruct(sizeOf.TypeOperand):
+                        throw CompilationError.At(op.Syntax, "Structure layout is private; sizeof is unsupported for structures.");
+                    case IIsTypeOperation test when ContainsStruct(test.ValueOperand.Type) || ContainsStruct(test.TypeOperand):
+                        throw CompilationError.At(op.Syntax, "Runtime type tests involving structures are unsupported.");
+                    case IIsPatternOperation pattern when ContainsStruct(pattern.Value.Type) || PatternMentionsStruct(pattern.Pattern):
+                        throw CompilationError.At(op.Syntax, "Pattern matching on structures is unsupported.");
+                    case ISwitchExpressionOperation switchExpression when switchExpression.DescendantsAndSelf().Any(child => child is IPatternOperation pattern && PatternMentionsStruct(pattern)) ||
+                        ContainsStruct(switchExpression.Value.Type):
+                        throw CompilationError.At(op.Syntax, "Pattern matching on structures is unsupported.");
+                    case ISwitchOperation switchStatement when switchStatement.DescendantsAndSelf().Any(child => child is IPatternOperation pattern && PatternMentionsStruct(pattern)) ||
+                        ContainsStruct(switchStatement.Value.Type):
+                        throw CompilationError.At(op.Syntax, "Pattern matching on structures is unsupported.");
+                    case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IObjectCreationOperation or IDefaultValueOperation } conversion when IsStruct(conversion.Type):
+                        break;
+                    case IConversionOperation conversion when conversion.OperatorMethod != null && (ContainsStruct(conversion.Operand.Type) || ContainsStruct(conversion.Type)):
+                        throw CompilationError.At(op.Syntax, "User-defined conversions involving structures are unsupported.");
+                    case IConversionOperation conversion when conversion.Operand.Type is IPointerTypeSymbol && conversion.Type is IPointerTypeSymbol:
+                        break;
+                    case IConversionOperation conversion when conversion.Operand.ConstantValue is { HasValue: true, Value: null } && conversion.Type is IPointerTypeSymbol:
+                        break;
+                    case IConversionOperation conversion when (ContainsStruct(conversion.Operand.Type) || ContainsStruct(conversion.Type)) &&
+                        !SymbolEqualityComparer.Default.Equals(conversion.Operand.Type, conversion.Type):
+                        throw CompilationError.At(op.Syntax, "Conversions involving structures are limited to identity conversions.");
+                    case IInvocationOperation call when call.Instance != null && ContainsStruct(call.Instance.Type) && !IsStruct(call.TargetMethod.ContainingType):
+                        throw CompilationError.At(op.Syntax, "Structure instance calls must target source structure methods.");
+                    case IPropertyReferenceOperation property when ContainsStruct(property.Instance?.Type) || ContainsStruct(property.Property.ContainingType):
+                        throw CompilationError.At(op.Syntax, "Properties and indexers on structures are unsupported.");
+                    case IEventReferenceOperation @event when ContainsStruct(@event.Instance?.Type) || ContainsStruct(@event.Event.ContainingType):
+                        throw CompilationError.At(op.Syntax, "Events on structures are unsupported.");
+                    case IObjectCreationOperation creation when IsStruct(creation.Type):
+                        if (creation.Initializer != null && creation.Initializer.Initializers.Any(i =>
+                            i is not ISimpleAssignmentOperation { Target: IFieldReferenceOperation { Field.IsStatic: false, Instance: IInstanceReferenceOperation } })) {
+                            throw CompilationError.At(op.Syntax, "Only direct field assignments are supported in structure initializers.");
+                        }
+                        break;
+                }
+                if (op.Syntax is StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax &&
+                    op.Type is IPointerTypeSymbol pointer && IsStruct(pointer.PointedAtType)) {
+                    throw CompilationError.At(op.Syntax, "stackalloc of structures is unsupported.");
+                }
+            }
         }
         
     }

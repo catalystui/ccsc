@@ -618,6 +618,14 @@ namespace Catalyst.CCSC.Backend {
         // Enumerate live references independently of the provider's mapping
         // from an address to a generation, slot or ownership counter.
         private IEnumerable<LLVMValueRef> ReadRoots(ObjectPlan.Region plan) {
+            foreach ((ILocalSymbol local, IFieldSymbol[] path) in plan.Lifetime.Embedded) {
+                LLVMValueRef address = slots[local];
+                foreach (IFieldSymbol field in path) {
+                    LLVMTypeRef layout = Layout(field.ContainingType, field.DeclaringSyntaxReferences[0].GetSyntax());
+                    address = MemberAddress(layout, address, _fieldIndices[field]);
+                }
+                yield return Load(Pointer, address);
+            }
             foreach (ObjectPlan.RootStep path in plan.Lifetime.Paths) {
                 yield return ReadRootPath(path);
             }
@@ -798,7 +806,8 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private bool NeedsResultStorage(IMethodSymbol method) {
-            return SourceCompiler.IsObject(method.ReturnType) && plans.TryGetValue(method, out ObjectPlan? plan) && !plan.ReturnsBorrow;
+            return plans.TryGetValue(method, out ObjectPlan? plan) &&
+                (SourceCompiler.IsObject(method.ReturnType) && !plan.ReturnsBorrow || plan.ResultMembers.Count != 0);
         }
 
         private LLVMTypeRef Layout(ITypeSymbol type, SyntaxNode node) {
@@ -821,11 +830,15 @@ namespace Catalyst.CCSC.Backend {
             if (site is IInvocationOperation call) {
                 return ResultLayout(call.TargetMethod, plans[call.TargetMethod], site.Syntax);
             }
+            if (site is IObjectCreationOperation creation && SourceCompiler.IsStruct(site.Type)) {
+                IMethodSymbol ctor = creation.Constructor!;
+                return ResultLayout(ctor, plans[ctor], site.Syntax);
+            }
             return Layout(site.Type!, site.Syntax);
         }
 
         private LLVMTypeRef ResultLayout(IMethodSymbol symbol, ObjectPlan plan, SyntaxNode syntax) {
-            LLVMTypeRef root = Layout(symbol.ReturnType, syntax);
+            LLVMTypeRef root = plan.UsesRootSlot || plan.ResultMembers.Count == 0 ? Layout(symbol.ReturnType, syntax) : default;
             if (plan.ResultMembers.Count == 0) {
                 return root;
             }
@@ -962,8 +975,13 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private LLVMValueRef FieldAddress(IFieldReferenceOperation field) {
-            if (field.Instance == null || !SourceCompiler.IsObject(field.Instance.Type)) {
-                throw CompilationError.At(field.Syntax, "Expected an instance field of a source class.");
+            if (field.Instance == null || !(SourceCompiler.IsObject(field.Instance.Type) || SourceCompiler.IsStruct(field.Instance.Type))) {
+                throw CompilationError.At(field.Syntax, "Expected an instance field of a source class or structure.");
+            }
+            if (SourceCompiler.IsStruct(field.Instance.Type)) {
+                LLVMValueRef address = StructAddress(field.Instance);
+                LLVMTypeRef layout = Layout(field.Instance.Type!, field.Syntax);
+                return MemberAddress(layout, address, _fieldIndices[field.Field]);
             }
             if (field.Instance is IInstanceReferenceOperation or IParameterReferenceOperation && _scalarReceiver != null) {
                 return _scalarReceiver[field.Field];
@@ -972,8 +990,38 @@ namespace Catalyst.CCSC.Backend {
                 return fields[field.Field];
             }
             LLVMValueRef instance = Expression(field.Instance);
-            LLVMTypeRef layout = Layout(field.Instance.Type!, field.Syntax);
-            return MemberAddress(layout, instance, _fieldIndices[field.Field]);
+            LLVMTypeRef classLayout = Layout(field.Instance.Type!, field.Syntax);
+            return MemberAddress(classLayout, instance, _fieldIndices[field.Field]);
+        }
+
+        private bool ReadOnlyReceiver(IOperation op) => op switch {
+            ILocalReferenceOperation local => local.Local.RefKind == RefKind.RefReadOnly,
+            IParameterReferenceOperation parameter => parameter.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
+            IInstanceReferenceOperation => _method.IsReadOnly,
+            IFieldReferenceOperation field => field.Field.IsReadOnly && !(_method.MethodKind == MethodKind.Constructor &&
+                field.Instance is IInstanceReferenceOperation && SymbolEqualityComparer.Default.Equals(field.Field.ContainingType, _method.ContainingType)) ||
+                SourceCompiler.IsStruct(field.Instance?.Type) && ReadOnlyReceiver(field.Instance!),
+            IInvocationOperation call => call.TargetMethod.ReturnsByRefReadonly,
+            IConditionalOperation { IsRef: true } choice => ReadOnlyReceiver(choice.WhenTrue) || ReadOnlyReceiver(choice.WhenFalse!),
+            IParenthesizedOperation parentheses => ReadOnlyReceiver(parentheses.Operand),
+            _ => false
+        };
+
+        private LLVMValueRef StructAddress(IOperation instance, bool defensiveCopy = false) {
+            if (!defensiveCopy && HasAddress(instance)) {
+                return Address(instance);
+            }
+            LLVMTypeRef layout = TypeOf(instance.Type!, instance.Syntax);
+            LLVMValueRef storage = Temporary(layout);
+            Store(Expression(instance), storage);
+            return storage;
+        }
+
+        private LLVMValueRef StructCreation(IObjectCreationOperation creation) {
+            LLVMTypeRef layout = Layout(creation.Type!, creation.Syntax);
+            LLVMValueRef storage = Temporary(layout);
+            InitializeObject(creation, storage, null);
+            return Load(layout, storage);
         }
 
         private LLVMValueRef AssignmentAddress(IOperation target) {
@@ -991,7 +1039,7 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef layout = default;
             if (storage.Handle != 0) {
                 layout = Layout(creation.Type!, creation.Syntax);
-                Store(InitialValue(creation.Type!, layout), storage);
+                Store(SourceCompiler.IsStruct(creation.Type) ? LLVMValueRef.CreateConstNull(layout) : InitialValue(creation.Type!, layout), storage);
             } else if (scalars != null) {
                 foreach ((IFieldSymbol field, LLVMValueRef member) in scalars) {
                     Store(FieldDefault(field), member);
@@ -1000,7 +1048,7 @@ namespace Catalyst.CCSC.Backend {
             if (storage.Handle == 0 && _scalarConstructors.TryGetValue(creation, out IBlockOperation? body)) {
                 EmitScalarMember(creation.Constructor!, creation.Arguments, body, scalars ?? new(SymbolEqualityComparer.Default));
             } else if (!creation.Constructor!.IsImplicitlyDeclared) {
-                Invoke(creation.Constructor, creation.Arguments, storage, default, creation.Syntax);
+                Invoke(creation.Constructor, creation.Arguments, storage, NeedsResultStorage(creation.Constructor) ? Destination(creation) : default, creation.Syntax);
             }
             if (creation.Initializer == null) {
                 return;
@@ -1091,14 +1139,21 @@ namespace Catalyst.CCSC.Backend {
         
         // Roslyn exposes pointer indexing and indirection as None operations with bound children.
         private static bool IsIndirect(IOperation op) {
-            return op.Kind == OperationKind.None &&
-                   (op.Syntax.IsKind(SyntaxKind.PointerIndirectionExpression) || op.Syntax is ElementAccessExpressionSyntax &&
-                   op.ChildOperations.First().Type is IPointerTypeSymbol);
+            if (op.Kind != OperationKind.None) {
+                return false;
+            }
+            if (op.Syntax.IsKind(SyntaxKind.PointerIndirectionExpression) || op.Syntax is ElementAccessExpressionSyntax && op.ChildOperations.First().Type is IPointerTypeSymbol) {
+                return true;
+            }
+            return op.Type != null && op.ChildOperations.Take(2).Count() == 1 && op.ChildOperations.First().Type is IPointerTypeSymbol pointed &&
+                SymbolEqualityComparer.Default.Equals(pointed.PointedAtType, op.Type);
         }
         
         private static bool HasAddress(IOperation op) {
             return op switch {
-                IFieldReferenceOperation or ILocalReferenceOperation or IParameterReferenceOperation or IDeclarationExpressionOperation or IDiscardOperation => true,
+                IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } => true,
+                IFieldReferenceOperation field => SourceCompiler.IsStruct(field.Instance?.Type) || SourceCompiler.IsStruct(field.Type),
+                ILocalReferenceOperation or IParameterReferenceOperation or IDeclarationExpressionOperation or IDiscardOperation => true,
                 IInvocationOperation invocation => invocation.TargetMethod.RefKind != RefKind.None,
                 ISimpleAssignmentOperation { IsRef: true } or IConditionalOperation { IsRef: true } => true,
                 IParenthesizedOperation parens => HasAddress(parens.Operand),
@@ -1109,6 +1164,8 @@ namespace Catalyst.CCSC.Backend {
         // Address yields the referent. The slot of a ref local/parameter instead holds its current binding.
         private LLVMValueRef Address(IOperation op) {
             switch (op) {
+                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } when SourceCompiler.IsStruct(op.Type):
+                    return _this;
                 case ILocalReferenceOperation local:
                     return local.Local.RefKind == RefKind.None ? slots[local.Local] : Load(Pointer, slots[local.Local]);
                 case IParameterReferenceOperation parameter:
@@ -1117,6 +1174,9 @@ namespace Catalyst.CCSC.Backend {
                     return Address(declaration.Expression);
                 case IDiscardOperation discard:
                     return Temporary(TypeOf(discard.Type!, discard.Syntax));
+                case IFieldReferenceOperation field when !field.Field.IsStatic &&
+                    (SourceCompiler.IsStruct(field.Instance?.Type) || SourceCompiler.IsStruct(field.Field.Type)):
+                    return FieldAddress(field);
                 case IParenthesizedOperation parens:
                     return Address(parens.Operand);
                 case IInvocationOperation invocation when invocation.TargetMethod.RefKind != RefKind.None:
@@ -1135,7 +1195,7 @@ namespace Catalyst.CCSC.Backend {
                 case { Kind: OperationKind.None } when IsIndirect(op):
                     IOperation operand = op.ChildOperations.First();
                     LLVMValueRef pointer = Expression(operand);
-                    if (op.Syntax.IsKind(SyntaxKind.PointerIndirectionExpression)) {
+                    if (op.Syntax.IsKind(SyntaxKind.PointerIndirectionExpression) || op.Syntax is not ElementAccessExpressionSyntax) {
                         return pointer;
                     }
                     IOperation index = op.ChildOperations.Last();
@@ -1195,7 +1255,8 @@ namespace Catalyst.CCSC.Backend {
                     return EmitScalarMember(callee, invocation.Arguments, body, fields);
                 }
             }
-            LLVMValueRef receiver = invocation.Instance == null ? default : Expression(invocation.Instance);
+            LLVMValueRef receiver = invocation.Instance == null ? default : SourceCompiler.IsStruct(invocation.Instance.Type)
+                ? StructAddress(invocation.Instance, !callee.IsReadOnly && ReadOnlyReceiver(invocation.Instance)) : Expression(invocation.Instance);
             if (_priorOwners.TryGetValue(invocation, out LLVMValueRef previous)) {
                 LLVMValueRef destination = _objectStorage[invocation];
                 Store(LLVMValueRef.CreateConstNull(Pointer), destination);
@@ -1272,6 +1333,9 @@ namespace Catalyst.CCSC.Backend {
         private LLVMValueRef StackAlloc(IOperation op) {
             if (op.Type is not IPointerTypeSymbol pointer) {
                 throw CompilationError.At(op.Syntax, "Only pointer-valued stackalloc is supported.");
+            }
+            if (SourceCompiler.IsStruct(pointer.PointedAtType)) {
+                throw CompilationError.At(op.Syntax, "stackalloc of structures is unsupported.");
             }
             LLVMTypeRef element = TypeOf(pointer.PointedAtType, op.Syntax);
             // The bound children are the int count followed by the converted initializers in source order.

@@ -66,6 +66,30 @@ These measurements represent initial local experiments, not guaranteed executabl
 
 The locally tested Mandelbrot renderer used the explicitly linked static support library `libcmt.lib` to resolve stack probing; it did not rely on managed execution. Its source is not currently included in the repository.
 
+## Structure copies
+
+```csharp
+internal struct Point {
+    internal int X;
+    internal int Y;
+
+    internal void Move(int n) {
+        X += n;
+    }
+}
+
+public static class Example {
+    public static int Copy() {
+        Point first = new Point { X = 3, Y = 2 };
+        Point second = first;
+        second.Move(4);
+        return first.X * 10 + second.X;
+    }
+}
+```
+
+`Copy()` returns 37. The two values have independent coordinates. If a field contains a class reference, both copies initially refer to the same object. Reassigning that field changes only its containing value. The [structure fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Structures.cs) exercises these cases alongside constructors, interior aliases and loop-carried copies.
+
 ## Joined workers
 
 The caller initializes the work, hands it to one worker and reads the result after completion. The receiver remains in the caller's frame.

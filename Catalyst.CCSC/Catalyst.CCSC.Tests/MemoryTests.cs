@@ -37,6 +37,58 @@ namespace Catalyst.CCSC.Tests {
         }
         
         [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task StructureValuesMatchRoslyn(string optimization) {
+            string source = ProgramFile("Structures.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
+            string ir = PathInOutput("values.ll");
+            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            Assert.AreEqual("", module.DataLayout);
+            Assert.DoesNotContain("ccsc.heap", module.GetNamedFunction("History").PrintToString());
+            Assert.Contains("region.objects", module.GetNamedFunction("History").PrintToString());
+            Assert.Contains("ccsc.heap.acquire", module.GetNamedFunction("Chain").PrintToString());
+            Assert.Contains("alloca { i8, i64, { i32, i32 }, { i8 } }", module.GetNamedFunction("Values").PrintToString());
+            foreach (int bits in new[] { 32, 64 }) {
+                module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
+                Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+                LLVMValueRef slot = module.GetNamedFunction("Values").EntryBasicBlock.FirstInstruction;
+                while (slot.Handle != 0 && slot.Name != "record") {
+                    slot = slot.NextInstruction;
+                }
+                Assert.AreNotEqual(IntPtr.Zero, slot.Handle);
+                LLVMTypeRef record = slot.AllocatedType;
+                Assert.AreEqual((ulong) (bits / 8), module.DataLayoutObject.OffsetOfElement(record, 1));
+                Assert.AreEqual(bits == 32 ? 24UL : 32UL, module.DataLayoutObject.ABISizeOfType(record));
+            }
+            CSharpCompilation compilation = CSharpCompilation.Create("StructureOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+            using MemoryStream image = new();
+            Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
+            Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Type oracle = System.Reflection.Assembly.Load(image.ToArray()).GetType("Structures")!;
+            string caller = PathInOutput("compare.c");
+            using (StreamWriter writer = File.CreateText(caller)) {
+                writer.WriteLine("int main(void) {");
+                foreach (string name in new[] { "Values", "Share", "Order", "History", "Chain", "Identity", "Overlap" }) {
+                    Func<int, int> run = oracle.GetMethod(name)!.CreateDelegate<Func<int, int>>();
+                    writer.WriteLine($"extern int {name}(int);");
+                    foreach (int n in new[] { -1, 0, 1, 2, 3, 7, 16, 63, 128, 4096 }) {
+                        writer.WriteLine($"if ({name}({n}) != {run(n)}) return __LINE__;");
+                    }
+                }
+                writer.WriteLine("return 0; }");
+            }
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         public async Task WorkerStorageIsDemandDriven() {
             string source = PathInOutput("Storage.cs"), ir = PathInOutput("storage.ll");
             string program = """
@@ -251,6 +303,28 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        [DataRow("struct S { public int x; } class C { S s; static ref int Leak() { C c = new C(); return ref c.s.x; } }", "interior address", "CCSC1002")]
+        [DataRow("class C { public int x; } struct S { C value; static int F() { S s=default; return s.value.x; } }", "non-null", "CCSC1002")]
+        [DataRow("class C {} struct S { C value; static void Set(ref S s, S v) { s=v; } static void Leak(ref S s) { Set(ref s,new S { value=new C() }); } }", "borrowed structure", "CCSC1002")]
+        [DataRow("struct S { int x; static int* Leak() { S value = default; return &value.x; } }", "interior address", "CCSC1002")]
+        [DataRow("struct S { S Child; }", "cycle", "CS0523")]
+        [DataRow("struct S { static bool Match(S s) => s is S; }", "Runtime type tests", "CCSC1001")]
+        [DataRow("struct S { static ref int Bad() { S value=default; return ref value.x; } int x; }", "local", "CS9092")]
+        [DataRow("struct S { public C Root; } class C { C next; static C Build(int n){ C h=null; while(n-->0) h=new C {next=h}; return h; } static S Empty() => default; static void Bad(int n){ S s=Empty(); while(n-->0) { C h=Build(n); s.Root=h; } } }", "embedded references may survive", "CCSC1002")]
+        [DataRow("struct S { int* p; }", "Structure fields", "CCSC1001")]
+        [DataRow("struct S { int X { get; set; } }", "properties", "CCSC1001")]
+        [DataRow("struct S { static int F() => sizeof(S); }", "sizeof", "CCSC1001")]
+        [DataRow("struct S { static void F() { S* p = stackalloc S[1]; } }", "stackalloc", "CCSC1001")]
+        [DataRow("struct S { [CCSC.NativeExport(\"leak\")] static S Leak() => default; }", "native signatures", "CCSC1001")]
+        [DataRow("struct S { [CCSC.NativeImport(\"pass\")] static extern void Pass(ref S s); }", "native signatures", "CCSC1001")]
+        [DataRow("public struct S { public static S Leak() => default; }", "native signatures", "CCSC1001")]
+        [DataRow("struct S { static void F(S? s) {} }", "Nullable structures", "CCSC1001")]
+        [DataRow("struct S { static void F(S[] s) {} }", "Arrays of structures", "CCSC1001")]
+        [DataRow("struct S { static object Box(S s) => s; }", "Conversions", "CCSC1001")]
+        [DataRow("struct S { S(int a) : this() {} }", "constructor initializers", "CCSC1001")]
+        [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
+        [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
+        [DataRow("class C {} struct S { C value; static void F(S* p) {} }", "embedded object", "CCSC1002")]
         [DataRow("using System.Threading; class C { int x; void W(){x++;} static void F(){ C c=new C(); Thread a=new(c.W), b=new(c.W); a.Start(); b.Start(); b.Join(); a.Join(); } }", "unsynchronized", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Start(); } }", "join", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Join(); t.Start(); } }", "Start", "CCSC1004")]

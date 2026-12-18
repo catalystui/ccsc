@@ -18,6 +18,7 @@ namespace Catalyst.CCSC.Backend {
     internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder, Dictionary<IMethodSymbol, ObjectPlan> plans) {
         
         private LLVMValueRef function;
+        private IMethodSymbol _method = null!;
         private bool returnsReference;
         private ObjectPlan _plan = null!;
         private LLVMTypeRef Pointer => context.CreatePointerType(0);
@@ -31,6 +32,9 @@ namespace Catalyst.CCSC.Backend {
             if (SourceCompiler.IsObject(symbol.ReturnType) && (externalLinkage || symbol.RefKind != RefKind.None) ||
                 symbol.Parameters.Any(p => SourceCompiler.IsObject(p.Type) && (externalLinkage || p.RefKind != RefKind.None))) {
                 throw CompilationError.At(declaration, "Object references are supported only on internal by-value calls.");
+            }
+            if (externalLinkage && (SourceCompiler.ContainsStruct(symbol.ReturnType) || symbol.Parameters.Any(p => SourceCompiler.ContainsStruct(p.Type)))) {
+                throw CompilationError.At(declaration, "Structures have a private layout and cannot appear in native signatures.");
             }
             LLVMTypeRef result = fresh && !plans[symbol].Mixed ? context.VoidType : StorageType(symbol.ReturnType, symbol.RefKind, declaration);
             LLVMTypeRef[] parameters = symbol.Parameters.Select(p => StorageType(p.Type, p.RefKind, declaration)).ToArray();
@@ -48,8 +52,9 @@ namespace Catalyst.CCSC.Backend {
             ApplyAbi(declared, symbol, false);
         }
         
-        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body, ObjectPlan plan) {
+        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body, ObjectPlan plan, List<IFieldInitializerOperation> initializers) {
             function = functions[symbol];
+            _method = symbol;
             _plan = plan;
             returnsReference = symbol.RefKind != RefKind.None;
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
@@ -76,6 +81,15 @@ namespace Catalyst.CCSC.Backend {
                         Store(LLVMValueRef.CreateConstNull(Pointer), slots[local]);
                     }
                 }
+            }
+            // Slot selection may precede the first assignment on a branch.
+            foreach (ILocalSymbol local in plan.Regions.Values.SelectMany(r => r.Lifetime.Embedded).Select(e => e.Local).Distinct<ILocalSymbol>(SymbolEqualityComparer.Default)) {
+                Store(LLVMValueRef.CreateConstNull(TypeOf(local.Type, body.Syntax)), slots[local]);
+            }
+            foreach (IFieldInitializerOperation initializer in initializers) {
+                IFieldSymbol field = initializer.InitializedFields.Single();
+                LLVMTypeRef layout = Layout(symbol.ContainingType, initializer.Syntax);
+                Store(Expression(initializer.Value), MemberAddress(layout, _this, _fieldIndices[field]));
             }
             Statement(body);
             if (builder.InsertBlock.Terminator.Handle == 0) {
@@ -219,6 +233,9 @@ namespace Catalyst.CCSC.Backend {
             if (SourceCompiler.IsObject(type)) {
                 return Pointer;
             }
+            if (SourceCompiler.IsStruct(type)) {
+                return Layout(type, node);
+            }
             if (type is IPointerTypeSymbol pointer) {
                 if (SourceCompiler.IsObject(pointer.PointedAtType)) {
                     throw CompilationError.At(node, "Raw pointers to object references are unsupported.");
@@ -267,11 +284,13 @@ namespace Catalyst.CCSC.Backend {
             SpecialType kind = op.Type.SpecialType;
             switch (op) {
                 case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }:
-                    return _this;
+                    return SourceCompiler.IsStruct(op.Type) ? Load(type, _this) : _this;
                 case IObjectCreationOperation creation when SourceCompiler.IsObject(creation.Type):
                     LLVMValueRef storage = Destination(op);
                     InitializeObject(creation, storage, null);
                     return storage;
+                case IObjectCreationOperation creation when SourceCompiler.IsStruct(creation.Type):
+                    return StructCreation(creation);
                 case IFieldReferenceOperation { Field.IsStatic: true } field:
                     return StaticObject(field);
                 case IFieldReferenceOperation field:
@@ -291,12 +310,17 @@ namespace Catalyst.CCSC.Backend {
                     if (SourceCompiler.IsObject(size.TypeOperand)) {
                         throw CompilationError.At(op.Syntax, "Object layout is private.");
                     }
+                    if (SourceCompiler.IsStruct(size.TypeOperand)) {
+                        throw CompilationError.At(op.Syntax, "Structure layout is private; sizeof is unsupported for structures.");
+                    }
                     LLVMTypeRef sized = size.TypeOperand.SpecialType is System_IntPtr or System_UIntPtr ? Pointer : TypeOf(size.TypeOperand, op.Syntax);
                     return builder.BuildIntCast2(sized.SizeOf, context.Int32Type, false);
                 case { Kind: OperationKind.None, Syntax: StackAllocArrayCreationExpressionSyntax or ImplicitStackAllocArrayCreationExpressionSyntax }:
                     return StackAlloc(op);
                 case { Kind: OperationKind.None } when IsIndirect(op):
                     return Load(type, Address(op));
+                case IDefaultValueOperation when SourceCompiler.IsStruct(op.Type):
+                    return LLVMValueRef.CreateConstNull(type);
                 case ILiteralOperation or IDefaultValueOperation:
                     if (op.Type is IPointerTypeSymbol) {
                         return LLVMValueRef.CreateConstNull(Pointer);
@@ -327,6 +351,8 @@ namespace Catalyst.CCSC.Backend {
                     return assigned;
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);
+                case IConversionOperation { IsImplicit: true, OperatorMethod: null } conversion when SourceCompiler.IsStruct(op.Type):
+                    return Expression(conversion.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
                     if (op.Type is IPointerTypeSymbol && cast.Operand.ConstantValue is { HasValue: true, Value: null }) {
                         return LLVMValueRef.CreateConstNull(Pointer);

@@ -113,7 +113,11 @@ A known size may fit an existing caller destination if its full lifetime and ext
 
 ### Implications for Phase 7 and later language work
 
-A structure assignment copies a value. Any embedded references need field-sensitive provenance and lifetime handling across copies, overlapping assignments and returns. The compiler must evaluate the full source before retiring overwritten owners. An address of a structure field borrows the containing storage. Its validity depends on that storage's lifetime and location. Layout and alignment still come from the LLVM target. Composite native signatures require an approved ABI.
+A structure assignment evaluates its target once and loads the complete right-hand value before writing the destination. This preserves self-assignment and overlapping copies. Reference fields carry identity. The storage owner must survive every live copy, even when the source binding has been overwritten.
+
+For a closed loop of local values holding leaf objects, the planner enumerates nested reference fields and ordinary local roots. Before each construction it finds a free generation in the existing region using those addresses. An old slot becomes reusable only when no observed copy still points into it. These regions need at most one more slot than the number of roots. Other retained graphs can use a proven trip bound or the existing growing region with collective release at invocation exit.
+
+When precise last use is unavailable, the compiler keeps distinct sites for the activation. A result that can carry a fresh reference reserves caller storage conservatively, which can retain unrelated sites and reject repeated or recursive factories. The compiler does not independently retire nodes hidden behind untracked value copies. Interior aliases, publication and mutation through borrowed storage need separate proofs. Composite native layout, cross-thread aggregate access and broader reclamation remain open decisions.
 
 Instance calls, properties and accessors need the same receiver, effect and capture summaries as ordinary calls. Arrays require checked element strides, lengths and enumeration of reference elements. Closed generic layouts can specialize those decisions. Inheritance and dispatch require conservative summaries for all possible callees and the actual layout's reference fields. Delegate captures introduce additional owning roots whose lifetimes may exceed the creating invocation. These are design requirements for later phases. No new source feature or runtime representation is implied.
 

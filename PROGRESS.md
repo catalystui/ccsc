@@ -687,6 +687,43 @@ Get-ChildItem -Path "$d/O2","$d/CO2","$d/Oz","$d/COz" | Select-Object Name,Lengt
 
 The bounded worker model is available for Phase 7 design review. Structure copies with embedded references, interior borrows, native composite ABI, general publication, recovery and scheduler contracts still need owner decisions. No structure or async language work is included. Future suspension needs explicit liveness and completion proofs even when continuation storage can be reused.
 
+## Phase 7
+
+### Structures and value semantics
+
+The [structure subset](docs/lang/en-US/language-reference/index.md#structures) includes ordinary instance and static methods, default values, constructors, field and object initializers, nested fields, internal aggregate arguments and returns, writable and readonly receivers, and checked reference escapes. The [private layout](docs/lang/en-US/compiler-reference/index.md#structure-layout) preserves field order. Empty values occupy one byte. A complete aggregate load precedes a copy store, so aliases see C# value semantics. Embedded class references keep their identity.
+
+The [ownership planner](docs/lang/en-US/assumptions/index.md#implications-for-phase-7-and-later-language-work) uses existing frame, caller-result and region storage. A closed set of local holders can protect leaf objects by inspecting nested field paths when selecting a reusable slot. More complex retained graphs use bounded or growing regions. A method with embedded references can keep unrelated sites alive longer than strictly necessary. Early retirement, slot sharing and moves are deliberately conservative where an interior or a copied reference can remain live. Repeated dynamic factory transfers with potentially surviving embedded references are diagnosed. No per-value header, runtime dependency or public composite ABI was added.
+
+### Phase 7 verification
+
+- From the clean `4f8fd2c` baseline to the Phase 7 implementation, the macOS ARM64 Release suite went from 157 to 185 passing cases with zero failures and three Windows-only skips in both runs. The Release builds had no warnings or errors.
+- The [fixture](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Structures.cs) matched a Roslyn-compiled .NET reference for seven functions on ten inputs at O0, O1, O2, O3, Os and Oz. It covers evaluation order, assignment through aliases, defensive copies, interior addresses, default versus explicit construction, static references, caller storage, retained links and slot reuse. Diagnostic cases include recursive layout, definite assignment, unsafe publication, lifetime escapes, unsupported forms and native boundaries.
+- LLVM 23 assembled and verified 20 portable programs, including synthetic 32- and 64-bit layouts. The mixed record occupied 24 and 32 bytes respectively under those layouts. The portable script also emitted i386 Linux, x64 Linux and x64 Windows objects. Native execution was confined to macOS ARM64. Heap verification covered 4,096 lengths, two counter faults and 151 allocation failures.
+- All 19 earlier fixtures were compared at O2. Main0, HelloWorld, HelloWorldWindows, Objects, OwnershipBench, Independent, Integration and Threads were also compared at the other five levels. The resulting 118 IR and object files matched the baseline byte for byte.
+- The six optimization levels produced identical portable structure IR. On this host the O2 `Values` body reduced to two adds and a return. `History` used four reusable frame slots. Only the retained `Chain` needed heap calls. The combined object referenced malloc and free. An LLVM extraction of the other six functions and their static data had no undefined symbols.
+
+### Reproduction
+
+From the repository root in PowerShell with the .NET 11 SDK, LLVM 23 tools and an available host linker, run these commands. For baseline comparison, run the same compiler commands for the earlier programs at each revision and compare the hashes of the resulting IR and objects.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$d = 'artifacts/phase7'
+$c = 'artifacts/bin/Catalyst.CCSC/release/ccsc'
+New-Item -ItemType Directory -Force -Path $d | Out-Null
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $p -c Release --no-build
+pwsh -NoProfile -File "$p/VerifyPortable.ps1" -OutputDirectory "$d/portable"
+pwsh -NoProfile -File "$p/VerifyHeap.ps1" -OutputDirectory "$d/heap"
+foreach ($level in 'O0','O1','O2','O3','Os','Oz') {
+    & $c "$p/Programs/Structures.cs" "-$level" --emit-ir "$d/$level.ll" -o "$d/$level.o"
+    Get-FileHash "$d/$level.ll"
+}
+llvm-objdump -dr "$d/O2.o"
+llvm-nm -u "$d/O2.o"
+```
+
 ## Planned features
 
-- [ ] Add structures and general instance members in Phase 7.
+Composite native signatures, structure `sizeof` and `stackalloc`, and broader publication and reclamation require separate decisions. Phase 8 and asynchronous execution remain outside this pass.

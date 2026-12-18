@@ -60,6 +60,12 @@ LLVM IR output can be consumed by external tools and compatible LLVM backends in
 
 Target-specific ABI and representation requirements still apply when lowering the intermediate representation into machine code.
 
+### Structure layout
+
+CCSC uses an unpacked LLVM aggregate in declaration order. The selected target determines offsets, padding, alignment and stride. An empty value has one byte so distinct addressable values can have different addresses. No object header or implicit lifetime counter is present. Portable IR uses typed field indices and carries no target layout. LLVM can eliminate aggregate storage and copies when the addresses and intermediate values are unobservable.
+
+Internal by-value calls use aggregate operands and results. A variable receiver and reference parameters use addresses. When a value carries freshly constructed objects, an additional private destination can hold the referents independently of the returned value. The private layout does not establish a C ABI. Explicit imports, exports and compatibility exports with structure signatures receive `CCSC1001`. Use primitive boundary functions. A lifetime, capacity or escaping interior that cannot be proved safe receives `CCSC1002` or a Roslyn diagnostic.
+
 ### Dynamic storage linkage
 
 Portable modules that require additional storage can declare these C calling convention functions. The names include dots to avoid conflicts with supported source-level native identifiers.

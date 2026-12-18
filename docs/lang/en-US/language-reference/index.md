@@ -17,8 +17,8 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | `ref`, `out`, and `in` parameters | Implemented |
 | Reference locals and returns | Implemented |
 | `sizeof` and `stackalloc` | Implemented |
-| Source classes with primitive or source-class reference fields | Implemented |
-| Structures | Planned |
+| Source classes with primitive, struct or source-class reference fields | Implemented |
+| Ordinary structures | [Implemented subset](#structures) |
 | Nonvirtual instance methods and instance constructors | Implemented for the subset below |
 | Properties | Planned |
 | Operator overloading | Planned |
@@ -28,6 +28,20 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | Compile-time generics | Planned |
 
 Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
+
+## Structures
+
+An ordinary `struct` is a value. It can contain primitive fields, finite nested structures and references to source classes. A class can also contain structures. Static methods and nonvirtual instance methods use ordinary C# syntax. Existing static field restrictions still apply.
+
+- `default(S)` and default-initialized fields contain recursive zero and null values. They skip field initializers and constructors.
+- `new S()` uses the explicit parameterless constructor when present. The implicit default constructor produces the default value. Explicit constructors run declaration initializers in source order before the constructor body. Object initializer assignments follow construction. Roslyn checks definite assignment.
+- Assignment, by-value arguments and returns copy the complete value. Copying a reference field preserves the identity of its target. Replacing one copy leaves the other copies unchanged. See the [copy example](../examples/index.md#structure-copies).
+- A mutable receiver designates its original slot, including a nested field or a writable reference return. A temporary has its own storage. Calling a mutating member through a readonly receiver uses a defensive copy.
+- Internal methods support `ref`, `out`, `in`, and reference returns subject to escape checks. A reference into a field borrows its containing storage. A raw pointer may address an unmanaged local structure or a primitive field while that storage remains valid. Raw pointers to structures containing references and unproven escaping interior addresses are rejected.
+
+Embedded references use the existing [storage planner](../assumptions/index.md#implications-for-phase-7-and-later-language-work). A bounded factory can supply fresh referents through caller storage. Copying the returned value does not allocate another graph. If a nullable field cannot be proved non-null, copy it to a local and guard that local before dereferencing it. The planner can reject a safe program when a reference is written through a borrowed receiver, a repeated factory needs unbounded caller storage or a shared worker can observe a structure inside a class.
+
+The subset excludes generic, partial, readonly, ref and record structures, primary or chained constructors, explicit layout, fixed buffers, pointer and ref fields, arrays of structures, nullable value types, boxing, runtime type tests and pattern matching. Structure `sizeof`, `stackalloc` and native signatures remain unsupported. See [layout and linkage](../compiler-reference/index.md#structure-layout).
 
 ## Memory Management
 
@@ -221,6 +235,6 @@ Reference locals bind to storage: ordinary assignment writes through the referen
 
 ## Current Limitations
 
-Structures, virtual instance methods, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
+Virtual instance methods, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
 
 Unsupported constructs produce diagnostics rather than silently falling back to managed execution.

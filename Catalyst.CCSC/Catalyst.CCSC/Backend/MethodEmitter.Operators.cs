@@ -49,7 +49,8 @@ namespace Catalyst.CCSC.Backend {
                         _staticObjects.Add(field.Field, cell);
                     }
                     args[0] = cell;
-                } else if (value is IFieldReferenceOperation { Field.IsStatic: false } member && alignment == 4) {
+                } else if (value is IFieldReferenceOperation { Field.IsStatic: false } member && alignment == 4 &&
+                    (SourceCompiler.IsObject(member.Instance?.Type) || member.Instance is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None })) {
                     args[0] = FieldAddress(member);
                 } else if (value is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None }) {
                     args[0] = Address(value);
