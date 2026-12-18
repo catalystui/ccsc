@@ -106,42 +106,77 @@ namespace Catalyst.CCSC.Backend {
             return to.SpecialType == SpecialType.System_Double ? builder.BuildFPExt(value, type) : builder.BuildFPTrunc(value, type);
         }
         
+        private LLVMValueRef OperatorCall(IOperation site, IMethodSymbol method, params LLVMValueRef[] values) {
+            for (int i = 0; i < values.Length; i++) {
+                if (method.Parameters[i].RefKind != RefKind.None) {
+                    LLVMValueRef copy = Temporary(values[i].TypeOf);
+                    Store(values[i], copy);
+                    values[i] = copy;
+                }
+            }
+            return MemberCall(site, method, values);
+        }
+
+        private LLVMValueRef CompoundConversion(ICompoundAssignmentOperation op, LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, CommonConversion conversion) {
+            if (conversion.MethodSymbol is not { } method) {
+                return ConvertValue(value, from, to, op.Syntax);
+            }
+            LLVMValueRef input = ConvertValue(value, from, method.Parameters[0].Type, op.Syntax);
+            LLVMValueRef result = OperatorCall(op, method, input);
+            return ConvertValue(result, method.ReturnType, to, op.Syntax);
+        }
+
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
-            LLVMValueRef slot = AssignmentAddress(op.Target);
-            LLVMValueRef old = Load(TypeOf(op.Target.Type!, op.Syntax), slot);
+            if (op.OperatorMethod is { IsStatic: false } instance) {
+                LLVMValueRef receiver = Receiver(op.Target, instance);
+                return MemberCall(op, instance, [ Expression(op.Value) ], receiver);
+            }
+            Target target = PrepareTarget(op.Target);
+            LLVMValueRef old = Read(target);
             if (op.Target.Type is IPointerTypeSymbol pointer) {
                 LLVMValueRef updated = Offset(pointer, old, WideIndex(Expression(op.Value), op.Value.Type!), op.OperatorKind == Subtract, op.Syntax);
-                Store(updated, slot);
+                Write(target, updated);
                 return updated;
             }
-            // Roslyn's built-in operator signature includes the promoted left operand.
-            if (op.SemanticModel!.GetSymbolInfo(op.Syntax).Symbol is not IMethodSymbol { MethodKind: MethodKind.BuiltinOperator } symbol) {
-                throw CompilationError.At(op.Syntax, "Expected a built-in compound assignment operator.");
+            IMethodSymbol? symbol = op.OperatorMethod ?? op.SemanticModel!.GetSymbolInfo(op.Syntax).Symbol as IMethodSymbol;
+            if (symbol == null || symbol.MethodKind is not (MethodKind.BuiltinOperator or MethodKind.UserDefinedOperator)) {
+                throw CompilationError.At(op.Syntax, "Expected a resolved compound assignment operator.");
             }
             ITypeSymbol storageType = op.Target.Type!;
             ITypeSymbol promoted = symbol.Parameters[0].Type;
-            LLVMValueRef left = ConvertValue(old, storageType, promoted, op.Syntax);
-            LLVMValueRef result = Binary(op.OperatorKind, left, Expression(op.Value), promoted, op.Syntax);
-            LLVMValueRef assigned = ConvertValue(result, symbol.ReturnType, storageType, op.Syntax);
-            Store(assigned, slot);
+            LLVMValueRef left = CompoundConversion(op, old, storageType, promoted, op.InConversion);
+            LLVMValueRef right = Expression(op.Value);
+            LLVMValueRef result = op.OperatorMethod == null ? Binary(op.OperatorKind, left, right, promoted, op.Syntax) : OperatorCall(op, symbol, left, right);
+            LLVMValueRef assigned = CompoundConversion(op, result, symbol.ReturnType, storageType, op.OutConversion);
+            Write(target, assigned);
             return assigned;
         }
-        
+
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
-            LLVMTypeRef type = TypeOf(op.Type!, op.Syntax);
-            LLVMValueRef slot = AssignmentAddress(op.Target);
-            LLVMValueRef old = Load(type, slot);
-            if (op.Type is IPointerTypeSymbol pointer) {
-                LLVMValueRef updated = Offset(pointer, old, LLVMValueRef.CreateConstInt(context.Int64Type, 1), op.Kind == OperationKind.Decrement, op.Syntax);
-                Store(updated, slot);
-                return op.IsPostfix ? old : updated;
+            if (op.OperatorMethod is { IsStatic: false } instance) {
+                LLVMValueRef receiver = Receiver(op.Target, instance);
+                LLVMValueRef call = MemberCall(op, instance, [], receiver);
+                if (op.Type?.SpecialType == SpecialType.System_Void) {
+                    return call;
+                }
+                return SourceCompiler.IsStruct(op.Target.Type) ? Load(TypeOf(op.Target.Type!, op.Syntax), receiver) : receiver;
             }
-            LLVMValueRef one = Floating(op.Type!.SpecialType) ? LLVMValueRef.CreateConstReal(type, 1) : LLVMValueRef.CreateConstInt(type, 1);
-            LLVMValueRef next = Binary(op.Kind == OperationKind.Increment ? Add : Subtract, old, one, op.Type, op.Syntax);
-            Store(next, slot);
+            Target target = PrepareTarget(op.Target);
+            LLVMValueRef old = Read(target);
+            LLVMValueRef next;
+            if (op.OperatorMethod is { } method) {
+                next = OperatorCall(op, method, old);
+            } else if (op.Type is IPointerTypeSymbol pointer) {
+                next = Offset(pointer, old, Index(context.Int64Type, 1), op.Kind == OperationKind.Decrement, op.Syntax);
+            } else {
+                LLVMTypeRef type = old.TypeOf;
+                LLVMValueRef one = Floating(op.Type!.SpecialType) ? LLVMValueRef.CreateConstReal(type, 1) : LLVMValueRef.CreateConstInt(type, 1);
+                next = Binary(op.Kind == OperationKind.Increment ? Add : Subtract, old, one, op.Type, op.Syntax);
+            }
+            Write(target, next);
             return op.IsPostfix ? old : next;
         }
-        
+
         private LLVMValueRef Binary(BinaryOperatorKind kind, LLVMValueRef left, LLVMValueRef right, ITypeSymbol operand, SyntaxNode syntax) {
             bool fp = Floating(operand.SpecialType);
             bool signed = Signed(operand.SpecialType);

@@ -149,3 +149,35 @@ The tests exercise positive and negative source cases, portable IR reparsing, 32
 These checks do not establish complete language or platform coverage. No CI status is asserted here.
 
 For build requirements see [Getting Started](../getting-started/index.md).
+
+## Vector arithmetic
+
+Translate a point by three units along both axes and compute its squared distance from the origin. The implicit conversion makes the scalar offset a vector. The explicit conversion reads the computed property.
+
+```csharp
+internal readonly struct Vector2 {
+    public int X { get; }
+    public int Y { get; }
+
+    public Vector2(int x, int y) {
+        X = x;
+        Y = y;
+    }
+
+    public Vector2(int x) : this(x, x) {}
+    public int LengthSquared => X * X + Y * Y;
+    public static Vector2 operator +(Vector2 a, Vector2 b) => new(a.X + b.X, a.Y + b.Y);
+    public static implicit operator Vector2(int n) => new(n);
+    public static explicit operator int(Vector2 v) => v.LengthSquared;
+}
+
+public static class Geometry {
+    public static int DistanceSquared(int x, int y) {
+        Vector2 point = new(x, y);
+        point += 3;
+        return (int)point;
+    }
+}
+```
+
+For `(0, 1)`, the translated point is `(3, 4)` and the result is `25`.

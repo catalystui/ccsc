@@ -185,3 +185,9 @@ For a stack-backed runtime-sized sequential region the same check uses the prove
 An exported parameterless `void` entry has no specified process exit code. The Windows example calls `ExitProcess` explicitly. The Windows-only `WindowsEntryTermination` check compares that path with returning from the entry under a timeout. A cross-compiled return instruction alone cannot establish how the loader and remaining threads behave.
 
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.
+
+## Member lowering
+
+Computed accessors, operators and conversions are private functions. Conversion names encode the result type as well as the input. Auto-accessors use the associated field in the target aggregate. A constructor that supplies fresh embedded objects can use additional caller storage next to its receiver. These layouts remain private to CCSC. No composite native ABI or property metadata is required.
+
+The compiler removes unreachable internal definitions from member modules. After target selection LLVM can inline calls, promote aggregates and eliminate redundant copies. Observable getter effects, aliasing and synchronization constrain those transformations. A property access does not guarantee a particular instruction count.

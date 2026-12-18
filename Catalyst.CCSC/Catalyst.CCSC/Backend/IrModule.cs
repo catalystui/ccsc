@@ -53,13 +53,13 @@ namespace Catalyst.CCSC.Backend {
                 using LLVMBuilderRef builder = ir.context.CreateBuilder();
                 Dictionary<IMethodSymbol, ObjectPlan> plans = ObjectPlan.Analyze(methods);
                 MethodEmitter emitter = new(ir.context, ir.Module, builder, plans);
-                ILookup<string, SourceMethod> byName = methods.Where(m => m.Symbol.IsStatic).ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
+                ILookup<string, SourceMethod> byName = methods.Where(m => m.Symbol.IsStatic && m.Symbol.MethodKind == MethodKind.Ordinary).ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
                 HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
                     token.ThrowIfCancellationRequested();
                     IMethodSymbol symbol = method.Symbol;
                     // Keep the original C ABI for unique public entry points in global public classes.
-                    bool legacy = symbol.IsStatic && symbol.DeclaredAccessibility == Accessibility.Public &&
+                    bool legacy = symbol.MethodKind == MethodKind.Ordinary && symbol.IsStatic && symbol.DeclaredAccessibility == Accessibility.Public &&
                                   symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
                                   symbol.ContainingType.ContainingType == null && symbol.ContainingNamespace.IsGlobalNamespace &&
                                   byName[symbol.Name].Count() == 1;
@@ -72,14 +72,14 @@ namespace Catalyst.CCSC.Backend {
                 for (int i = 0; i < methods.Count; i++) {
                     SourceMethod method = methods[i];
                     token.ThrowIfCancellationRequested();
-                    if (method.Body != null) {
-                        emitter.EmitBody(method.Symbol, method.Body, plans[method.Symbol], method.Initializers);
+                    if (method.Defined) {
+                        emitter.EmitBody(method, plans[method.Symbol]);
                     }
                 }
                 Verify();
                 // An unreachable internal method must not pull a provider
                 // into a primitive-only module, including at O0.
-                if (emitter.UsesAtomics || ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0 || ir.Module.GetNamedFunction("ccsc.thread.start").Handle != 0) {
+                if (methods.Any(m => m.Symbol.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.UserDefinedOperator or MethodKind.Conversion) || emitter.UsesAtomics || ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0 || ir.Module.GetNamedFunction("ccsc.thread.start").Handle != 0) {
                     using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
                     if (!ir.Module.TryRunPasses("globaldce,strip-dead-prototypes", default, options, out string passError)) {
                         throw new CompilationError($"error CCSC2004: Cannot determine reachable compiler support: {passError}");
@@ -105,7 +105,8 @@ namespace Catalyst.CCSC.Backend {
             for (ISymbol? scope = method; scope is IMethodSymbol or INamedTypeSymbol or INamespaceSymbol { IsGlobalNamespace: false }; scope = scope.ContainingSymbol) {
                 path.Push(scope.MetadataName);
             }
-            return "ccsc." + string.Join(".", path) + "$" + string.Join("$", method.Parameters.Select(p => (p.RefKind == RefKind.None ? "" : p.RefKind + "_") + TypeName(p.Type)));
+            string result = method.MethodKind == MethodKind.Conversion ? "$to_" + TypeName(method.ReturnType) : "";
+            return "ccsc." + string.Join(".", path) + result + "$" + string.Join("$", method.Parameters.Select(p => (p.RefKind == RefKind.None ? "" : p.RefKind + "_") + TypeName(p.Type)));
         }
         
         private static string TypeName(ITypeSymbol type) {

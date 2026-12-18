@@ -27,7 +27,7 @@ namespace Catalyst.CCSC.Backend {
         private readonly Dictionary<IMethodSymbol, LLVMValueRef> functions = new(SymbolEqualityComparer.Default);
         
         internal void Declare(IMethodSymbol symbol, string name, bool externalLinkage) {
-            SyntaxNode declaration = symbol.DeclaringSyntaxReferences[0].GetSyntax();
+            SyntaxNode declaration = SourceCompiler.Declaration(symbol);
             bool fresh = NeedsResultStorage(symbol);
             if (SourceCompiler.IsObject(symbol.ReturnType) && (externalLinkage || symbol.RefKind != RefKind.None) ||
                 symbol.Parameters.Any(p => SourceCompiler.IsObject(p.Type) && (externalLinkage || p.RefKind != RefKind.None))) {
@@ -52,7 +52,9 @@ namespace Catalyst.CCSC.Backend {
             ApplyAbi(declared, symbol, false);
         }
         
-        internal void EmitBody(IMethodSymbol symbol, IBlockOperation body, ObjectPlan plan, List<IFieldInitializerOperation> initializers) {
+        internal void EmitBody(SourceMethod method, ObjectPlan plan) {
+            IMethodSymbol symbol = method.Symbol;
+            IOperation body = method.Body ?? method.Initializers[0].Value;
             function = functions[symbol];
             _method = symbol;
             _plan = plan;
@@ -69,7 +71,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildStore(argument, slot);
             }
             // Storage belongs to the invocation. Initializers still execute at the declaration.
-            foreach (IOperation op in body.Descendants()) {
+            foreach (IOperation op in method.Operations) {
                 ILocalSymbol? local = op switch {
                     IVariableDeclaratorOperation variable => variable.Symbol,
                     ILocalReferenceOperation { IsDeclaration: true } declared => declared.Local,
@@ -86,12 +88,16 @@ namespace Catalyst.CCSC.Backend {
             foreach (ILocalSymbol local in plan.Regions.Values.SelectMany(r => r.Lifetime.Embedded).Select(e => e.Local).Distinct<ILocalSymbol>(SymbolEqualityComparer.Default)) {
                 Store(LLVMValueRef.CreateConstNull(TypeOf(local.Type, body.Syntax)), slots[local]);
             }
-            foreach (IFieldInitializerOperation initializer in initializers) {
-                IFieldSymbol field = initializer.InitializedFields.Single();
-                LLVMTypeRef layout = Layout(symbol.ContainingType, initializer.Syntax);
-                Store(Expression(initializer.Value), MemberAddress(layout, _this, _fieldIndices[field]));
+            foreach ((IFieldSymbol field, IOperation value) in method.Initializers) {
+                LLVMTypeRef layout = Layout(symbol.ContainingType, value.Syntax);
+                Store(Expression(value), MemberAddress(layout, _this, _fieldIndices[field]));
             }
-            Statement(body);
+            if (method.Delegation != null) {
+                Statement(method.Delegation);
+            }
+            if (method.Body != null) {
+                Statement(method.Body);
+            }
             if (builder.InsertBlock.Terminator.Handle == 0) {
                 if (symbol.ReturnsVoid) {
                     ReleaseRegions();
@@ -151,7 +157,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                     if (expression.Operation is ISimpleAssignmentOperation { Target: ILocalReferenceOperation target } copy && _snapshots.Contains(target.Local)) {
                         StoreSnapshot(target.Local, copy.Value);
-                    } else if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared || _scalarConstructors.ContainsKey(creation))) {
+                    } else if (expression.Operation is IObjectCreationOperation creation && SourceCompiler.IsObject(creation.Type) && (creation.Constructor!.IsImplicitlyDeclared && !functions.ContainsKey(creation.Constructor) || _scalarConstructors.ContainsKey(creation))) {
                         InitializeObject(creation, default, null);
                     } else if (expression.Operation is IInvocationOperation call) {
                         Call(call);
@@ -291,6 +297,8 @@ namespace Catalyst.CCSC.Backend {
                     return storage;
                 case IObjectCreationOperation creation when SourceCompiler.IsStruct(creation.Type):
                     return StructCreation(creation);
+                case IPropertyReferenceOperation property:
+                    return Read(PrepareTarget(property));
                 case IFieldReferenceOperation { Field.IsStatic: true } field:
                     return StaticObject(field);
                 case IFieldReferenceOperation field:
@@ -330,6 +338,11 @@ namespace Catalyst.CCSC.Backend {
                     return Load(type, Address(op));
                 case ISimpleAssignmentOperation { IsRef: true } rebind:
                     return Load(type, Address(rebind));
+                case ISimpleAssignmentOperation { Target: IPropertyReferenceOperation property } assignment:
+                    Target access = PrepareTarget(property);
+                    LLVMValueRef value = Expression(assignment.Value);
+                    Write(access, value);
+                    return value;
                 case ISimpleAssignmentOperation assignment:
                     LLVMValueRef target = AssignmentAddress(assignment.Target);
                     LLVMValueRef assigned = Expression(assignment.Value);
@@ -351,6 +364,15 @@ namespace Catalyst.CCSC.Backend {
                     return assigned;
                 case IParenthesizedOperation parentheses:
                     return Expression(parentheses.Operand);
+                case IConversionOperation { OperatorMethod: { } conversionMethod, IsChecked: false } convert:
+                    return OperatorCall(convert, conversionMethod, Expression(convert.Operand));
+                case IUnaryOperation { OperatorMethod: { } unaryMethod, IsChecked: false } operation:
+                    return OperatorCall(operation, unaryMethod, Expression(operation.Operand));
+                case IBinaryOperation { OperatorMethod: { } binaryMethod, IsChecked: false } operation:
+                    LLVMValueRef firstOperand = Expression(operation.LeftOperand);
+                    return operation.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr
+                        ? ShortCircuit(operation, firstOperand)
+                        : OperatorCall(operation, binaryMethod, firstOperand, Expression(operation.RightOperand));
                 case IConversionOperation { IsImplicit: true, OperatorMethod: null } conversion when SourceCompiler.IsStruct(op.Type):
                     return Expression(conversion.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
@@ -358,9 +380,9 @@ namespace Catalyst.CCSC.Backend {
                         return LLVMValueRef.CreateConstNull(Pointer);
                     }
                     return ConvertValue(Expression(cast.Operand), cast.Operand.Type!, op.Type, op.Syntax);
-                case ICompoundAssignmentOperation compound when !compound.IsChecked && compound.OperatorMethod == null:
+                case ICompoundAssignmentOperation compound when !compound.IsChecked:
                     return Compound(compound);
-                case IIncrementOrDecrementOperation update when !update.IsChecked && update.OperatorMethod == null:
+                case IIncrementOrDecrementOperation update when !update.IsChecked:
                     return Increment(update);
                 case IUnaryOperation unary when !unary.IsChecked && unary.OperatorMethod == null:
                     LLVMValueRef arg = Expression(unary.Operand);

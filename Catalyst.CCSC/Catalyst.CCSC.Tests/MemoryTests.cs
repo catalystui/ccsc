@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -81,6 +82,48 @@ namespace Catalyst.CCSC.Tests {
                     writer.WriteLine($"extern int {name}(int);");
                     foreach (int n in new[] { -1, 0, 1, 2, 3, 7, 16, 63, 128, 4096 }) {
                         writer.WriteLine($"if ({name}({n}) != {run(n)}) return __LINE__;");
+                    }
+                }
+                writer.WriteLine("return 0; }");
+            }
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task MemberValuesMatchRoslyn(string optimization) {
+            string source = ProgramFile("Members.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
+            string ir = PathInOutput("values.ll");
+            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            Assert.AreEqual("", module.DataLayout);
+            foreach (int bits in new[] { 32, 64 }) {
+                module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
+                Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+            }
+            CSharpCompilation compilation = CSharpCompilation.Create("MemberOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+            using MemoryStream image = new();
+            Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
+            Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Type oracle = System.Reflection.Assembly.Load(image.ToArray()).GetType("Members")!;
+            string caller = PathInOutput("compare.c");
+            using (StreamWriter writer = File.CreateText(caller)) {
+                writer.WriteLine("int main(void) {");
+                Random random = new(817);
+                foreach (string name in new[] { "Calculate", "Primitive", "Update", "Order", "Condition", "Nested", "Aliases" }) {
+                    Func<int, int, int> run = oracle.GetMethod(name)!.CreateDelegate<Func<int, int, int>>();
+                    writer.WriteLine($"extern int {name}(int, int);");
+                    foreach (int x in new[] { int.MinValue, -1, 0, 1, int.MaxValue }.Concat(Enumerable.Range(0, 128).Select(_ => random.Next(int.MinValue, int.MaxValue)))) {
+                        int y = random.Next(int.MinValue, int.MaxValue);
+                        writer.WriteLine($"if ({name}({x}, {y}) != {run(x, y)}) return 1;");
                     }
                 }
                 writer.WriteLine("return 0; }");
@@ -312,7 +355,11 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { static ref int Bad() { S value=default; return ref value.x; } int x; }", "local", "CS9092")]
         [DataRow("struct S { public C Root; } class C { C next; static C Build(int n){ C h=null; while(n-->0) h=new C {next=h}; return h; } static S Empty() => default; static void Bad(int n){ S s=Empty(); while(n-->0) { C h=Build(n); s.Root=h; } } }", "embedded references may survive", "CCSC1002")]
         [DataRow("struct S { int* p; }", "Structure fields", "CCSC1001")]
-        [DataRow("struct S { int X { get; set; } }", "properties", "CCSC1001")]
+        [DataRow("class C { int x; ref int P => ref x; static ref int F() { C c=new(); return ref c.P; } }", "interior address", "CCSC1002")]
+        [DataRow("class C { int X { get; init; } void F(){ X=1; } }", "Init-only", "CS8852")]
+        [DataRow("class C { int X { get; } void F(){ X=1; } }", "read only", "CS0200")]
+        [DataRow("using System.Threading; class C { int X {get;set;} void W(){X++;} static void F(){ C c=new(); Thread t=new(c.W); t.Start(); c.X++; t.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("struct S { static int X { get; set; } }", "Automatic properties", "CCSC1001")]
         [DataRow("struct S { static int F() => sizeof(S); }", "sizeof", "CCSC1001")]
         [DataRow("struct S { static void F() { S* p = stackalloc S[1]; } }", "stackalloc", "CCSC1001")]
         [DataRow("struct S { [CCSC.NativeExport(\"leak\")] static S Leak() => default; }", "native signatures", "CCSC1001")]
@@ -321,7 +368,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { static void F(S? s) {} }", "Nullable structures", "CCSC1001")]
         [DataRow("struct S { static void F(S[] s) {} }", "Arrays of structures", "CCSC1001")]
         [DataRow("struct S { static object Box(S s) => s; }", "Conversions", "CCSC1001")]
-        [DataRow("struct S { S(int a) : this() {} }", "constructor initializers", "CCSC1001")]
+        [DataRow("class S { S(int a) : base() {} }", "Base constructor", "CCSC1001")]
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
         [DataRow("class C {} struct S { C value; static void F(S* p) {} }", "embedded object", "CCSC1002")]
@@ -364,7 +411,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class C { static void F(C c) { lock (c) {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { static void F() { try { new C(); } finally {} } }", "Unsupported statement", "CCSC1001")]
         [DataRow("class C { ~C() {} }", "Unsupported declaration", "CCSC1001")]
-        [DataRow("class C { public int N = 4; }", "primitive instance field", "CCSC1001")]
+        [DataRow("class C { public static int N = 4; }", "primitive instance field", "CCSC1001")]
         [DataRow("class C { static C saved; }", "static readonly", "CCSC1001")]
         [DataRow("class C { int n; static readonly C shared = new C(); }", "immutable object", "CCSC1001")]
         [DataRow("class C { [CCSC.NativeImport(\"keep\")] static extern void Keep(C c); }", "internal by-value", "CCSC1001")]

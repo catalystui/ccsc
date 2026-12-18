@@ -726,4 +726,52 @@ llvm-nm -u "$d/O2.o"
 
 ## Planned features
 
-Composite native signatures, structure `sizeof` and `stackalloc`, and broader publication and reclamation require separate decisions. Phase 8 and asynchronous execution remain outside this pass.
+Composite native signatures, structure `sizeof` and `stackalloc`, and broader publication and reclamation require separate decisions. Asynchronous execution remains outside this pass.
+
+## Phase 8 member subset
+
+Construction, accessors, indexers, operators and conversions use Roslyn symbols and ordinary internal calls. See the [language reference](docs/lang/en-US/language-reference/index.md#members), [lowering notes](docs/lang/en-US/compiler-reference/index.md#member-lowering) and [vector example](docs/lang/en-US/examples/index.md#vector-arithmetic). Receiver and argument evaluation are shared by reads and updates. Worker analysis follows implicit calls. A stable target-typed construction can serve as a worker receiver. Implicit calls and embedded references can require distinct frame slots or caller storage. General graph publication and independently retiring aliases remain restricted.
+
+### Verification on macOS ARM64
+
+- Release at `bd5b6d4` passed 185 tests. The updated suite passed 195. Both runs had zero failures and three Windows-only skips. The solution built without warnings. NativeAOT publication succeeded with Roslyn trimming and native debug information warnings. Published and managed compilers emitted identical member IR and O2 objects.
+- The member comparison used seven entry points with 133 input pairs each, including signed boundaries and a seeded generator. All 5,586 comparisons matched Roslyn execution across O0, O1, O2, O3, Os and Oz. Checks cover ordered side effects, short circuiting, nested reference initialization, ref access, defensive copies and vector arithmetic.
+- LLVM 23 independently verified 21 portable modules and optimized both 32-bit and 64-bit layouts. Cross-generation produced 63 Linux i386, Linux x64 and Windows x64 objects. Only macOS ARM64 executed natively. Heap verification covered 4,096 lengths, two counter faults and 151 allocation failures per run.
+- All 120 portable IR files and 120 host objects from the 20 existing fixtures at six optimization levels were byte-identical. All nine Integration O2 checksums matched. Median time for the sites case changed from 1.695 to 1.882 ns per iteration and replacement from 41.326 to 40.505 ns. Identical generated code precludes attributing that spread to an optimization.
+
+### Vector measurements
+
+On Apple ARM64, CCSC O2 emitted identical five-instruction functions for the translated squared length and the direct integer expression. Each used two adds, multiply, multiply-add and return. Neither needed calls, memory access, stack space, allocation, ownership operations or synchronization. The 648-byte object containing all seven functions had no undefined symbols. The host C driver linked only libSystem. LLVM eliminated the copies without a custom algebra rewrite or mandatory inlining.
+
+| Implementation | Median ns per iteration | Linked bytes |
+| --- | ---: | ---: |
+| CCSC members | 1.537 | 33,512 |
+| CCSC primitive | 1.524 | 33,512 |
+| C reference | 1.539 | 33,512 |
+
+The Apple C driver used O2, dead stripping, a volatile function pointer and a dependent checksum. Each run warmed up once, then measured five batches of ten million iterations. All returned 1136556409. A separate .NET 11 delegate driver using the same recurrence measured 1.792 ns with the JIT and 5.772 ns with NativeAOT (1,351,864 linked bytes). These include different invocation and timing mechanisms. They do not isolate language overhead. Startup was excluded. A separate published compiler invocation including startup took 0.04 seconds and peaked at 89,456,640 resident bytes. AddressSanitizer exercised the C driver only.
+
+### Reproduction
+
+Run from the repository root with LLVM 23 on PATH. The native driver commands use the macOS linker.
+
+```powershell
+$p = "Catalyst.CCSC/Catalyst.CCSC.Tests"
+$d = "artifacts/members"
+New-Item -ItemType Directory -Force $d
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $p -c Release --no-build
+dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release
+$c = "artifacts/publish/Catalyst.CCSC/release/ccsc"
+& "$p/VerifyPortable.ps1" -Compiler $c
+& "$p/VerifyHeap.ps1" -Compiler $c
+& $c "$p/Programs/Members.cs" -O2 --emit-ir "$d/m.ll" -o "$d/m.o"
+llvm-objdump -d "$d/m.o"
+foreach ($name in "Calculate","Primitive","Reference") {
+    $inputArg = if ($name -eq "Reference") { "-DREFERENCE" } else { "$d/m.o" }
+    cc -O2 "-Wl,-dead_strip" "-DKERNEL=$name" "$p/Programs/MemberBench.c" $inputArg -o "$d/$name"
+    & "$d/$name"
+}
+```
+
+This evidence covers a subset. Static auto-properties, runtime static initialization, checked arithmetic, unproven escaping class interiors and separate fresh results inside compound conversions remain unsupported. The vector measurement cannot establish zero overhead for all members. Before Phase 9, review publication through nested accessors and result storage for independently owned graphs. No new native ABI, destruction policy or general class ownership model is implied.

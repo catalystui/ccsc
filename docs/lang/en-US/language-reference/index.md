@@ -20,14 +20,26 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | Source classes with primitive, struct or source-class reference fields | Implemented |
 | Ordinary structures | [Implemented subset](#structures) |
 | Nonvirtual instance methods and instance constructors | Implemented for the subset below |
-| Properties | Planned |
-| Operator overloading | Planned |
+| Properties and indexers | [Implemented subset](#members) |
+| Operators and conversions | [Implemented subset](#members) |
 | Compiler-directed object storage and borrowing | Implemented for the subset below |
 | Single inheritance and virtual dispatch | Planned |
 | Abstract classes and interfaces | Planned |
 | Compile-time generics | Planned |
 
 Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
+
+## Members
+
+Instance field and auto-property initializers run in declaration order in the nondelegating constructor. A constructor can delegate with `this(...)`. The delegated body finishes first. Object initializers then perform their assignments in source order. Target-typed `new` uses the constructor selected by Roslyn. A struct's `default` skips construction.
+
+Ordinary nonvirtual properties and indexers support explicit bodies, expression bodies and accessible `get`, `set` and `init` accessors. An automatic instance property or a property using `field` has a private backing field. Static computed properties need no new storage. Automatic static properties, runtime type initialization and base constructor calls are unsupported.
+
+For `a[i] += b`, CCSC evaluates the receiver and indices once, reads the old value, evaluates the right side, applies the bound operation and conversions, then stores the result. Named indices evaluate in source order. A ref getter supplies an address. A reference into a class can be used locally subject to lifetime checks. Returning that address through a property is rejected. Readonly structs and readonly receivers retain value semantics, including defensive copies for mutating calls.
+
+User-defined unary and binary operators, increments, compound updates and implicit and explicit conversions use the selected source methods. Conditional `&&` and `||` test the left operand with `false` or `true` before evaluating the right operand and invoking `&` or `|`. Checked arithmetic and lifted nullable operations remain unsupported. See the [vector example](../examples/index.md#vector-arithmetic).
+
+A property can hide a call, a borrowed reference or a fresh allocation. Copying a struct preserves the identities of its embedded objects. Guard a local copy when the compiler cannot prove a reference is non-null. A setter provides no synchronization. Worker analysis follows member bodies and checks backing field conflicts. Unproven publication, escaping aliases and compound conversions needing independent result storage can produce `CCSC1002`. Concurrent conflicts can produce `CCSC1004`. Roslyn enforces accessibility, overload resolution and init-only writes.
 
 ## Structures
 
@@ -41,7 +53,7 @@ An ordinary `struct` is a value. It can contain primitive fields, finite nested 
 
 Embedded references use the existing [storage planner](../assumptions/index.md#implications-for-phase-7-and-later-language-work). A bounded factory can supply fresh referents through caller storage. Copying the returned value does not allocate another graph. If a nullable field cannot be proved non-null, copy it to a local and guard that local before dereferencing it. The planner can reject a safe program when a reference is written through a borrowed receiver, a repeated factory needs unbounded caller storage or a shared worker can observe a structure inside a class.
 
-The subset excludes generic, partial, readonly, ref and record structures, primary or chained constructors, explicit layout, fixed buffers, pointer and ref fields, arrays of structures, nullable value types, boxing, runtime type tests and pattern matching. Structure `sizeof`, `stackalloc` and native signatures remain unsupported. See [layout and linkage](../compiler-reference/index.md#structure-layout).
+The subset excludes generic, partial, ref and record structures, primary constructors, explicit layout, fixed buffers, pointer and ref fields, arrays of structures, nullable value types, boxing, runtime type tests and pattern matching. Structure `sizeof`, `stackalloc` and native signatures remain unsupported. See [layout and linkage](../compiler-reference/index.md#structure-layout).
 
 ## Memory Management
 
@@ -70,7 +82,7 @@ Native imports remain available for explicitly managed raw storage. Supported so
 
 ### Compiler-directed object storage
 
-Source classes can have primitive and nullable source-class fields, instance constructors without explicit constructor initializers, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
+Source classes can have primitive and nullable source-class fields, instance constructors with optional `this(...)` delegation, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
 
 ```csharp
 internal sealed class Counter {

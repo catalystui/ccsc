@@ -122,7 +122,7 @@ No additional context.
 - Phase 6.5: optimization levels and CRT-free Windows x64 executable linking.
 - Phase 6.75: compiler-directed execution and structured native workers. Preserve mandatory joins, stable reachable frame storage, atomic ordering and demand-driven target binding. See the language and compiler references for limits and the approved interim trap. Shared retirement, queued dispatch and async remain outside the implemented subset.
 - Phase 7: ordinary structs use private target-aligned LLVM aggregates. Preserve whole-value copies, shallow class identity and the lifetime of embedded references. Keep composite native signatures, struct sizeof and struct stackalloc unsupported.
-- Phase 8: construction, properties, indexers, operators, user-defined conversions.
+- Phase 8: a subset of construction, properties, indexers, operators and conversions is implemented. Preserve single evaluation of targets, private backing fields, defensive copies and implicit call effects. See the language reference for limits.
 - Phase 9: classes, reference semantics, explicit allocation and destruction.
 - Phase 10: single inheritance, virtual dispatch, overrides, abstract/sealed classes.
 - Phase 11: interfaces and native interface dispatch without runtime type discovery.

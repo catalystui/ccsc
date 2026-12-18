@@ -120,13 +120,21 @@ namespace Catalyst.CCSC.Backend {
             LLVMBasicBlockRef rhs = Block("logical.rhs");
             LLVMBasicBlockRef end = Block("logical.end");
             bool and = binary.OperatorKind == BinaryOperatorKind.ConditionalAnd;
-            builder.BuildCondBr(left, and ? rhs : end, and ? end : rhs);
+            if (binary.OperatorMethod == null) {
+                builder.BuildCondBr(left, and ? rhs : end, and ? end : rhs);
+            } else {
+                LLVMValueRef stop = OperatorCall(binary, SourceCompiler.TruthOperator(binary), left);
+                builder.BuildCondBr(stop, end, rhs);
+            }
             builder.PositionAtEnd(rhs);
             LLVMValueRef right = Expression(binary.RightOperand);
+            if (binary.OperatorMethod != null) {
+                right = OperatorCall(binary, binary.OperatorMethod, left, right);
+            }
             LLVMBasicBlockRef rhsEnd = builder.InsertBlock;
             builder.BuildBr(end);
             builder.PositionAtEnd(end);
-            LLVMValueRef result = builder.BuildPhi(context.Int1Type);
+            LLVMValueRef result = builder.BuildPhi(left.TypeOf);
             result.AddIncoming([ left, right ], [ start, rhsEnd ], 2);
             return result;
         }
