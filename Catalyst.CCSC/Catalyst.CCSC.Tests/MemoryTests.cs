@@ -132,6 +132,111 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task GeometryMatchesRoslyn(string optimization) {
+            string source = ProgramFile("Geometry.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "geometry.obj" : "geometry.o");
+            string ir = PathInOutput("geometry.ll");
+            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            Assert.DoesNotContain("ccsc.heap", File.ReadAllText(ir));
+            CSharpCompilation compilation = CSharpCompilation.Create("GeometryOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using MemoryStream image = new();
+            Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
+            Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            Type oracle = System.Reflection.Assembly.Load(image.ToArray()).GetType("Geometry")!;
+            string caller = PathInOutput("geometry.c");
+            using (BinaryWriter data = new(File.Create(PathInOutput("pairs.bin"))))
+            using (StreamWriter writer = File.CreateText(caller)) {
+                writer.WriteLine("""
+                    #include <stdio.h>
+                    #include <string.h>
+                    #include <math.h>
+                    int main(void) {
+                        FILE *pairs = fopen("pairs.bin", "rb");
+                        if (!pairs) return 1;
+                    """);
+                double[] edges = [ 0.0, -0.0, 1, -1, 2, -2, double.Epsilon, -double.Epsilon, double.MaxValue, double.MinValue,
+                    double.PositiveInfinity, double.NegativeInfinity, double.NaN, float.Epsilon, -float.Epsilon, float.MaxValue, float.MinValue ];
+                Compare<int>("int", [ 0, 1, -1, 2, -2, int.MinValue, int.MaxValue, 65535, -65536 ], data.Write);
+                Compare<double>("double", edges, data.Write);
+                Compare<float>("float", edges.Select(n => (float)n).ToArray(), data.Write);
+                writer.WriteLine("return fclose(pairs); }");
+
+                void Compare<T>(string type, T[] boundaries, Action<T> write) where T : unmanaged {
+                    foreach (System.Reflection.MethodInfo method in oracle.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)) {
+                        if (method.ReturnType != typeof(T) || method.Name == "Stress") {
+                            continue;
+                        }
+                        Func<T, T, T> run = method.CreateDelegate<Func<T, T, T>>();
+                        Random random = new(817);
+                        byte[] bytes = new byte[Marshal.SizeOf<T>()];
+                        T Next() {
+                            random.NextBytes(bytes);
+                            return MemoryMarshal.Read<T>(bytes);
+                        }
+                        const int COUNT = 16384;
+                        for (int i = 0; i < COUNT; ++i) {
+                            bool edge = i < boundaries.Length * boundaries.Length;
+                            T a = edge ? boundaries[i / boundaries.Length] : Next();
+                            T b = edge ? boundaries[i % boundaries.Length] : Next();
+                            write(a);
+                            write(b);
+                            write(run(a, b));
+                        }
+                        string nan = type == "int" ? "" : " && !(isnan(actual) && isnan(v[2]))";
+                        writer.WriteLine($$"""
+                            extern {{type}} {{method.Name}}({{type}}, {{type}});
+                            for (int i = 0; i < {{COUNT}}; i++) {
+                                {{type}} v[3];
+                                if (fread(v, sizeof(v), 1, pairs) != 1) return 2;
+                                {{type}} actual = {{method.Name}}(v[0], v[1]);
+                                if (memcmp(&actual, v + 2, sizeof(actual)){{nan}}) {
+                                    fprintf(stderr, "{{method.Name}} pair %d\n", i);
+                                    return 3;
+                                }
+                            }
+                            """);
+                    }
+                }
+            }
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        public async Task SeparateWorkerProperties() {
+            string source = PathInOutput("Workers.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "workers.obj" : "workers.o");
+            File.WriteAllText(source, """
+                using System.Threading;
+                public class Worker {
+                    private int Value { get; set; }
+                    private void Advance() => Value++;
+                    public static int Pair(int n) {
+                        Worker a = new() { Value = n };
+                        Worker b = new() { Value = n + 3 };
+                        Thread x = new(a.Advance);
+                        Thread y = new(b.Advance);
+                        x.Start();
+                        y.Start();
+                        y.Join();
+                        x.Join();
+                        return a.Value + b.Value;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
+            string caller = PathInOutput("workers.c");
+            File.WriteAllText(caller, "extern int Pair(int); int main(void) { return Pair(10) != 25; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         public async Task WorkerStorageIsDemandDriven() {
             string source = PathInOutput("Storage.cs"), ir = PathInOutput("storage.ll");
             string program = """
@@ -355,6 +460,13 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { static ref int Bad() { S value=default; return ref value.x; } int x; }", "local", "CS9092")]
         [DataRow("struct S { public C Root; } class C { C next; static C Build(int n){ C h=null; while(n-->0) h=new C {next=h}; return h; } static S Empty() => default; static void Bad(int n){ S s=Empty(); while(n-->0) { C h=Build(n); s.Root=h; } } }", "embedded references may survive", "CCSC1002")]
         [DataRow("struct S { int* p; }", "Structure fields", "CCSC1001")]
+        [DataRow("class C { int x; ref int P => ref x; ref int this[C c] => ref c.P; static ref int F(C c){ C a=new(); return ref c[a]; } }", "interior address", "CCSC1002")]
+        [DataRow("class C { int x; ref int P => ref x; static ref int Pass(C c)=>ref c.P; static ref int F(){ C c=new(); return ref Pass(c); } }", "interior address", "CCSC1002")]
+        [DataRow("class C { int x; public static implicit operator int(C c)=>c.x; static int F(){ C c=null; return c; } }", "non-null", "CCSC1002")]
+        [DataRow("class C { int x; C P { set=>x=value.x; } void F(){ C c=null; P=c; } }", "non-null", "CCSC1002")]
+        [DataRow("class C { C P { get; set; } static void Bad(C c) { c.P=new C(); } }", "borrowed property", "CCSC1002")]
+        [DataRow("using System.Threading; class C { int x; int this[int i] { get=>x; set=>x=value; } void W(){this[1]++;} static void F(){ C c=new(); Thread t=new(c.W); t.Start(); c.x++; t.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; public static implicit operator int(C c)=>c.x; void W(){x++;} static void F(){ C c=new(); Thread t=new(c.W); t.Start(); int n=c; t.Join(); } }", "unsynchronized", "CCSC1004")]
         [DataRow("class C { int x; ref int P => ref x; static ref int F() { C c=new(); return ref c.P; } }", "interior address", "CCSC1002")]
         [DataRow("class C { int X { get; init; } void F(){ X=1; } }", "Init-only", "CS8852")]
         [DataRow("class C { int X { get; } void F(){ X=1; } }", "read only", "CS0200")]

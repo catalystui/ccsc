@@ -137,7 +137,20 @@ static void check(int count) {
     peak = 0;
 }
 
+extern int Stress(int, int), HistorySum(int);
+
 int main(void) {
+    for (int n = 4096; n <= 1048576; n *= 16) {
+        unsigned current = 817, saved = 817, cell = 7, alias = 7;
+        for (int i = 0; i < n; ++i) {
+            if (!(i & 7)) saved = current;
+            if (!(i & 3)) alias = cell;
+            current = (current + (unsigned)i) ^ 7;
+            cell = 7 + 817 + (unsigned)i;
+        }
+        assert((unsigned)Stress(n, 817) == (saved ^ current) + (alias ^ cell));
+        check(0);
+    }
     assert(!heap_exact(0) && !heap_stream(-1) && !heap_received(0));
     check(0);
     assert(heap_exact(1) == 0 && peak == 24);
@@ -147,6 +160,8 @@ int main(void) {
     for (int n = 1; n <= 4096; n++) {
         int blocks = 0, sum = n * (n - 1) / 2;
         for (int i = n; i; i >>= 1) blocks++;
+        assert(HistorySum(n) == sum);
+        check(1);
         assert(heap_exact(n) == sum && peak == 24u * n);
         check(1);
         assert(heap_shared(n) == sum + 7);
@@ -224,7 +239,14 @@ int main(void) {
     }
     counter_fault = 0;
     int (*cases[])(int,unsigned) = {node_unique, node_shared, node_cycles, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
-    int failures = 0;
+    fail_at = 1;
+    if (setjmp(failure) == 0) {
+        (void)HistorySum(4096);
+        abort();
+    }
+    assert(acquired == 1 && !released && !requested);
+    acquired = 0;
+    int failures = 1;
     for (size_t scenario = 0; scenario <= sizeof(cases)/sizeof(*cases); scenario++) {
         for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++) {
             if (setjmp(failure) == 0) {

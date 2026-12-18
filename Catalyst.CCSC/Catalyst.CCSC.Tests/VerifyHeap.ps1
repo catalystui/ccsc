@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $prefix = Join-Path $OutputDirectory "Heap"
-& $Compiler "$PSScriptRoot/Programs/Heap.cs" "$PSScriptRoot/Programs/Independent.cs" "$PSScriptRoot/Programs/Integration.cs" --ir-only -o "$prefix.ll"
+& $Compiler "$PSScriptRoot/Programs/Heap.cs" "$PSScriptRoot/Programs/Independent.cs" "$PSScriptRoot/Programs/Integration.cs" "$PSScriptRoot/Programs/Geometry.cs" "$PSScriptRoot/Programs/MemberHistory.cs" --ir-only -o "$prefix.ll"
 $source = Get-Content -Raw "$prefix.ll"
 # Redirect the portable symbols in a private copy. Replace the trap declaration
 # as well, so optimizer assumptions about intrinsic memory effects cannot leak.
@@ -31,7 +31,7 @@ foreach ($level in "O0", "O2") {
         & cl /nologo "$PSScriptRoot/Programs/HeapProvider.c" "$prefix-$level.o" "/Fo$prefix-provider.obj" "/Fe$prefix-$level.exe"
         & "$prefix-$level.exe"
     } else {
-        & cc -O2 "$PSScriptRoot/Programs/HeapProvider.c" "$prefix-$level.o" -o "$prefix-$level"
+        & cc -O2 "$PSScriptRoot/Programs/HeapProvider.c" "$prefix-$level.o" -lm -o "$prefix-$level"
         & "$prefix-$level"
     }
 }

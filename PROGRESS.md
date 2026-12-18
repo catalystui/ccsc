@@ -774,4 +774,102 @@ foreach ($name in "Calculate","Primitive","Reference") {
 }
 ```
 
-This evidence covers a subset. Static auto-properties, runtime static initialization, checked arithmetic, unproven escaping class interiors and separate fresh results inside compound conversions remain unsupported. The vector measurement cannot establish zero overhead for all members. Before Phase 9, review publication through nested accessors and result storage for independently owned graphs. No new native ABI, destruction policy or general class ownership model is implied.
+At the initial Phase 8 revision, static auto-properties, runtime static initialization, checked arithmetic, unproven escaping class interiors and separate fresh results inside compound conversions were unsupported. The vector measurement cannot establish zero overhead for all members. Before Phase 9, review publication through nested accessors and result storage for independently owned graphs. No new native ABI, destruction policy or general class ownership model is implied.
+
+## Phase 8 stabilization
+
+### Acceptance boundary
+
+The clean `3bff974` baseline on main passed 195 tests with three Windows skips. It reproduced the 5,586 member comparisons, 21 portable modules and 63 cross-target objects. All 240 earlier artifacts also matched the locally retained pre-Phase-8 sample. The stabilized subset supports the [member forms](docs/lang/en-US/language-reference/index.md#members) and [ownership cases](docs/lang/en-US/compiler-reference/index.md#storage-across-member-calls) described in the language and compiler references.
+
+- An O0 factory reproducer returned the wrong difference between two child values. An assignment to a getter-only property in a constructor body had left a pointer into the constructor frame. Constructor storage now follows the containing result. The `Snapshots` comparison keeps both children live.
+- Formal-to-actual substitution and read paths now cover implicit member calls and automatic backing fields. Non-null checks cover operator and conversion operands and explicit setter values. A borrowed parameter can supply an interior through a ref indexer and forwarding helper. Passing a local owner as an index argument could expose its address. That escape and unproven rebinding now produce diagnostics.
+- A compound assignment can retain distinct operator and conversion results. Indexers and properties can replace a local holder while earlier copies retain their old references. A scratch object used only for direct scalar storage can stay in one reusable frame slot even when another result escapes. A single indexer result can transfer a dynamic history to its caller.
+- Worker checks follow hidden calls and backing fields. Two independent roots can update their own automatic scalar properties. Negative cases cover ordinary conflicts hidden by indexers and conversions. General shared publication, concurrent interior access and unproven overlapping receivers remain restricted.
+
+### Verification
+
+Release and NativeAOT were exercised on Apple M4 Max, macOS ARM64 (Darwin 27.2), .NET SDK 11.0.101, LLVM 23.1.6 and Apple Clang 21.0.0. Release had zero warnings and errors. Publication retained Roslyn trim and native debug information warnings. The final suite passed 209 tests with zero failures and three Windows-only skips.
+
+- `GeometryMatchesRoslyn` uses compact binary input and expected-output files. It compares 24 operations × 16,384 pairs × six levels = 2,359,296 cases. Together with the 5,586 original member cases the total is 2,364,882. Seed 817 follows a boundary product. Floating-point comparisons use the exact bits, including signed zero, except that two NaNs may differ in encoding. Inputs cover subnormals, infinities, cancellation, products, division, remainder and comparisons.
+- At O0, O1, O2, O3, Os and Oz, SHA-256 comparisons matched all 126 portable IR files and 126 host objects from the 21 original fixtures. The managed and published compilers also matched byte for byte on all 36 IR and object outputs for Members, Geometry and MemberHistory.
+- LLVM independently assembled and verified all 23 modules and optimized both integral pointer layouts. Cross-generation produced 69 i386 Linux, x64 Linux and x64 Windows objects plus 23 ARM64 Linux objects. Only macOS ARM64 executed natively.
+- The guarded provider at O0 and O2 verified 4,096 input lengths, two counter faults and 152 injected allocation failures per run. A dynamic indexer history used one balanced allocation per positive length. Replacing getter and compound results at 4,096, 65,536 and 1,048,576 iterations kept old aliases valid with zero provider calls and zero provider bytes. Portable storage used three two-cell generations and three single-cell generations in separate functions. The static slots remain available to the invocation. Existing million-node unique, shared and cyclic cases peaked at 416, 272 and 224 provider bytes respectively.
+- Clang O1 AddressSanitizer ran the guarded harness with `sanitize_address` on generated IR definitions. ThreadSanitizer ran 100 pairs of independent auto-property workers with `sanitize_thread` on target-bound IR. Both runs completed without reports. These were separate local verification copies.
+
+### ARM64 generated code and timing
+
+The table compares CCSC O2 with an unsigned wrapping C control compiled at O2. Instruction counts include return. Each ARM64 instruction occupies four bytes. Linked sizes are equal within each pair after dead stripping. Times are median nanoseconds per dependent iteration, with the CCSC range in parentheses.
+
+| Kernel | Classification | Instructions CCSC / C | Linked bytes each | CCSC | C | .NET JIT | NativeAOT |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Calculate | Identical | 5 / 5 | 33,512 | 1.543 (1.448–1.769) | 1.531 | 1.799 | 5.678 |
+| Transform | Identical | 4 / 4 | 33,520 | 0.839 (0.783–0.978) | 0.866 | 1.877 | 5.713 |
+| Direct, primitive transform | Identical | 4 / 4 | 33,520 | 0.864 (0.779–0.965) | 0.872 | 3.609 | 2.308 |
+| NestedTransform | Optimization gap | 13 / 11 | 33,544 | 2.757 (2.737–2.998) | 2.716 | 3.277 | 12.788 |
+| Borrow | Identical | 2 / 2 | 33,520 | 0.748 (0.735–0.755) | 0.758 | 2.935 | 2.774 |
+| Compound | Equivalent | 8 / 8 | 33,520 | 2.224 (2.216–2.374) | 2.192 | 8.776 | 7.545 |
+| Retain | Optimization gap | 48 / 16 | 33,520 | 6.934 (6.912–7.074) | 4.688 | 41.410 | 34.469 |
+
+All seven kernels have zero calls, heap operations, atomic instructions and reference-count changes. Only Retain keeps a frame (32 bytes), four memory instructions and nine branches in the CCSC body. The primitive vector form also emitted the same five instructions as Calculate. Compound differed in register choice and scheduling. NestedTransform retained two extra arithmetic instructions computing negated products. No custom algebra rewrite was introduced. Retain keeps an occupancy search because an older copy may still point into an earlier generation. Two trial three-slot selectors reduced code size but raised paired medians from about 6.8 ns to 11 and 15 ns. Both were discarded. Eliding the references entirely would require proving scalar replacement across the loop and its aliases.
+
+Members, Geometry and MemberHistory objects measured 648, 2,136 and 608 bytes respectively. Geometry imports only `fmod` and `fmodf` for remainder. MemberHistory imports `malloc` and `free`. Native benchmark executables used libSystem. The separate combined NativeAOT benchmark measured 1,949,288 bytes and also linked Apple frameworks, Swift, ICU and Objective-C libraries.
+
+The C driver used a volatile function pointer, seed zero, wrapping checksum and `clock()`. Each measurement discarded one warmup and used five samples of ten million iterations (one million for Retain). An independent .NET delegate driver used Stopwatch with the same recurrence and counts. Checksums matched across all implementations. Invocation, timing and runtime costs differ. Startup was excluded. Five separate published compiler invocations on Geometry including startup had median wall time 0.06 s and peak resident size 101,007,360 bytes.
+
+Baseline and final Calculate medians were 1.528 and 1.543 ns. The Integration replacement medians were 42.733 and 39.815 ns. Thread handoff batch averages were 16,004 and 16,997 ns per call, two joins 17,784 and 18,355 ns, and 30,000 increments 177,090 and 178,385 ns. These are timing variations on unchanged objects.
+
+### Reproduction
+
+Run the Release, publication and verification commands above. For the additional macOS native measurements and generated-code inspection, use the same PowerShell variables.
+
+```powershell
+& $c "$p/Programs/Geometry.cs" -O2 --emit-ir "$d/geometry.ll" -o "$d/geometry.o"
+llvm-objdump -d "$d/geometry.o"
+nm -u "$d/geometry.o"
+foreach ($k in "Transform","Direct","NestedTransform","Borrow","Compound","Retain") {
+    $count = if ($k -eq "Retain") { 1000000 } else { 10000000 }
+    foreach ($mode in "native","control") {
+        $arg = if ($mode -eq "native") { "$d/geometry.o" } else { "-DCTRL_$k" }
+        $exe = "$d/$k-$mode"
+        cc -O2 "-Wl,-dead_strip" "-DKERNEL=$k" "-DITERATIONS=$count" "$p/Programs/MemberBench.c" $arg -o $exe
+        & $exe
+        (Get-Item $exe).Length
+        otool -L $exe
+        llvm-objdump -d $exe
+    }
+}
+```
+
+For the .NET comparison, create the following temporary driver under the output directory. Run the JIT and NativeAOT versions separately.
+
+```powershell
+$net = "$d/net"
+New-Item -ItemType Directory -Force $net
+Copy-Item "$p/Programs/Members.cs","$p/Programs/Geometry.cs" $net
+'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType><PublishAot>true</PublishAot></PropertyGroup></Project>' | Set-Content "$net/Bench.csproj"
+@'
+using System;
+using System.Diagnostics;
+
+foreach (Func<int, int, int> run in new Func<int, int, int>[] { Members.Calculate, Geometry.Transform, Geometry.Direct, Geometry.Compound, Geometry.NestedTransform, Geometry.Borrow, Geometry.Retain }) {
+    for (int pass = 0; pass < 6; pass++) {
+        int sum = 0;
+        int count = run.Method.Name == "Retain" ? 1000000 : 10000000;
+        Stopwatch watch = Stopwatch.StartNew();
+        for (int i = 0; i < count; i++) {
+            sum += run(i, sum);
+        }
+        watch.Stop();
+        Console.WriteLine($"{run.Method.Name} {watch.Elapsed.TotalNanoseconds/count:F3} {(uint)sum}");
+    }
+}
+'@ | Set-Content "$net/Program.cs"
+dotnet publish "$net/Bench.csproj" -c Release -o "$net/out"
+& "$net/out/Bench"
+dotnet "$net/bin/Release/net11.0/osx-arm64/Bench.dll"
+```
+
+### Phase 9 assessment
+
+Ready for class design within the existing closed ownership model. Generalized class implementation still requires [owner decisions](docs/lang/en-US/assumptions/index.md#readiness-for-phase-9). A dynamic transfer repeated through a member or composed with another dynamic compound stage needs separate owner lifetime and retirement proofs. Unproven escapes, automatic static storage, runtime type initialization, checked failure behavior and composite native signatures remain outside this acceptance boundary.

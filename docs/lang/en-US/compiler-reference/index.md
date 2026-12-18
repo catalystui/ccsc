@@ -191,3 +191,11 @@ For an unresolved `__chkstk` on Windows, a compatible static support library can
 Computed accessors, operators and conversions are private functions. Conversion names encode the result type as well as the input. Auto-accessors use the associated field in the target aggregate. A constructor that supplies fresh embedded objects can use additional caller storage next to its receiver. These layouts remain private to CCSC. No composite native ABI or property metadata is required.
 
 The compiler removes unreachable internal definitions from member modules. After target selection LLVM can inline calls, promote aggregates and eliminate redundant copies. Observable getter effects, aliasing and synchronization constrain those transformations. A property access does not guarantee a particular instruction count.
+
+### Storage across member calls
+
+A member result can refer to an argument, to the receiver, to storage supplied by the caller or to a transferred heap region. The planner maps formal receivers and arguments back to source operations and tracks reads and writes through automatic backing fields. The constructor of an object that stores a newly constructed child in a property receives space for that child. The child survives the constructor call.
+
+A compound update reserves one aggregate for the stages needing result storage. Each such conversion or operator gets a distinct field in evaluation order. A local reference into any field protects the entire aggregate. In a loop with a closed set of leaf references, the planner can inspect all relevant local fields and use one more generation than there are roots. It declines this proof for hidden owners such as escaping interior addresses. A separate temporary used exclusively for scalar storage can reuse its slot.
+
+A direct member call can receive a dynamically allocated history once and retire its owner when the receiving method exits. Repeated transfers, further forwarding and compound stages requiring independent dynamic owners need stronger retirement proofs. The compiler diagnoses these cases where it cannot establish ownership. No new release operation is exposed to source code.

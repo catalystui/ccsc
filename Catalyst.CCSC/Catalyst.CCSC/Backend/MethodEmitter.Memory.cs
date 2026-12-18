@@ -99,11 +99,11 @@ namespace Catalyst.CCSC.Backend {
                     storage.Pending = builder.BuildAlloca(Pointer, "node.pending");
                 }
             }
-            foreach ((IInvocationOperation call, ObjectPlan.Backing storage) in plan.Received) {
+            foreach ((IOperation call, ObjectPlan.Backing storage) in plan.Received) {
                 LLVMValueRef owner = builder.BuildAlloca(Pointer, "heap.owner");
                 Store(LLVMValueRef.CreateConstNull(Pointer), owner);
-                if (plan.Replacements.Contains(call)) {
-                    _priorOwners.Add(call, owner);
+                if (call is IInvocationOperation invocation && plan.Replacements.Contains(invocation)) {
+                    _priorOwners.Add(invocation, owner);
                     _objectStorage.Add(call, builder.BuildAlloca(Pointer, "heap.replacement"));
                 } else {
                     _objectStorage.Add(call, owner);
@@ -827,6 +827,11 @@ namespace Catalyst.CCSC.Backend {
         private readonly Dictionary<ObjectPlan, LLVMTypeRef> _resultLayouts = [];
 
         private LLVMTypeRef SiteLayout(IOperation site) {
+            if (site is ICompoundAssignmentOperation update) {
+                LLVMTypeRef[] stages = SourceCompiler.CompoundTargets(update).Where(NeedsResultStorage)
+                    .Select(m => ResultLayout(m, plans[m], site.Syntax)).ToArray();
+                return context.GetStructType(stages, false);
+            }
             if (SourceCompiler.MemberTarget(site) is { } member) {
                 return ResultLayout(member, plans[member], site.Syntax);
             }

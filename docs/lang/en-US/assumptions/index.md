@@ -121,6 +121,12 @@ When precise last use is unavailable, the compiler keeps distinct sites for the 
 
 Implicit member calls participate in storage and worker analysis. A getter may return a fresh graph, and a setter can expose an existing one. Conservative storage retention protects copied references where the analysis cannot shorten their lifetimes. Arrays require checked element strides, lengths and enumeration of reference elements. Closed generic layouts can specialize those decisions. Inheritance and dispatch require conservative summaries for all possible callees and the actual layout's reference fields. Delegate captures introduce additional owning roots whose lifetimes may exceed the creating invocation. These are design requirements for later phases. No new source feature or runtime representation is implied.
 
+### Readiness for Phase 9
+
+Constructor ordering, private layouts, shallow reference identity, call-site borrowing, caller storage, region transfer and joined-worker analysis can support further class design. The existing reclamation policies handle closed graphs, including selected shared subgraphs and cycles. They do not prove that arbitrary graph mutation, publication to another thread or an escaping interior is safe.
+
+Object storage and external resources have distinct lifetimes. A surviving alias may need memory after the last use of an external resource. Before generalizing classes, the owner must define explicit allocation and release, authority to release a shared resource, behavior of aliases after release and failure handling. Inheritance, virtual and interface dispatch need layout and effect contracts for all possible targets. Generic specialization needs concrete layouts. Suspended work needs durable storage and completion rules. None of these contracts follows from private member lowering.
+
 ## Portability and Interoperability
 
 Portable IR is emitted before a target triple, data layout, or native optimization is applied. Pointer strides and sizes depend on the consuming target's layout. Current pointer support is limited to integral 32- and 64-bit pointers. Backend availability is not proof of correct execution on every target.

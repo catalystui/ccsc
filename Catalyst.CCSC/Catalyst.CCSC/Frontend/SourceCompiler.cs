@@ -116,7 +116,7 @@ namespace Catalyst.CCSC.Frontend {
         internal readonly List<IndependentDomain> Domains = [];
         internal readonly Dictionary<IOperation, IndependentDomain> NodeSites = [];
         internal readonly Dictionary<ISymbol, IndependentDomain> NodeBindings = new(SymbolEqualityComparer.Default);
-        internal readonly Dictionary<IInvocationOperation, Backing> Received = [];
+        internal readonly Dictionary<IOperation, Backing> Received = [];
         internal bool ReturnsBorrow;
         internal bool Mixed;
 
@@ -124,8 +124,8 @@ namespace Catalyst.CCSC.Frontend {
         // whose destination must be supplied by a caller. At a call, substitute actuals for formals.
         // A field path is rooted in a formal parameter or this. A repeated read
         // operation widens the path so recursive summaries converge.
-        private sealed record ReadPath(int? Receiver, IFieldReferenceOperation Read, ReadPath? Parent = null, IOperation? Via = null) {
-            internal ReadPath Append(IFieldReferenceOperation read, IOperation? via) {
+        private sealed record ReadPath(int? Receiver, IOperation Read, ReadPath? Parent = null, IOperation? Via = null) {
+            internal ReadPath Append(IOperation read, IOperation? via) {
                 for (ReadPath? current = this; current != null; current = current.Parent) {
                     if (current.Read == read && current.Via == via) {
                         return new(null, read);
@@ -178,16 +178,23 @@ namespace Catalyst.CCSC.Frontend {
             // Restrict this proof to leaf objects. A reference in another heap
             // node, a caller slot or an interior alias would be an invisible root.
             internal bool ObserveValues(IOperation site, Region region) {
-                if (!method.Symbol.IsStatic || site is not IObjectCreationOperation || !SourceCompiler.IsObject(site.Type) ||
+                if (!method.Symbol.IsStatic || !SourceCompiler.IsObject(site.Type) && !SourceCompiler.HasReferences(site.Type) ||
                     method.Symbol.Parameters.Any(p => SourceCompiler.HasReferences(p.Type) || SourceCompiler.IsObject(p.Type)) ||
                     Operations.Any(op => op is IAddressOfOperation or IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } or
                         IArgumentOperation { Parameter.RefKind: not RefKind.None } or ILocalReferenceOperation { IsDeclaration: true } ||
-                        SourceCompiler.IsObject(op.Type) && !SymbolEqualityComparer.Default.Equals(op.Type, site.Type)) ||
-                    site.Type!.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && (SourceCompiler.IsObject(f.Type) || SourceCompiler.HasReferences(f.Type)))) {
+                        op.Type is IPointerTypeSymbol || SourceCompiler.IsObject(op.Type) && !Leaf(op.Type!))) {
                     return false;
                 }
+                // Any interior reference into a compound result protects its
+                // complete generation, including earlier conversion stages.
+                static bool Leaf(ITypeSymbol type) => !type.GetMembers().OfType<IFieldSymbol>().Any(f =>
+                    !f.IsStatic && (SourceCompiler.IsObject(f.Type) || SourceCompiler.HasReferences(f.Type)));
+
                 foreach (IVariableDeclaratorOperation variable in Operations.OfType<IVariableDeclaratorOperation>()) {
-                    Visit(variable.Symbol, variable.Symbol.Type, []);
+                    if (!Visit(variable.Symbol, variable.Symbol.Type, [])) {
+                        region.Lifetime.Embedded.Clear();
+                        return false;
+                    }
                 }
                 if (region.Lifetime.Embedded.Count == 0) {
                     return false;
@@ -196,22 +203,34 @@ namespace Catalyst.CCSC.Frontend {
                 region.Capacity = checked(region.Lifetime.RootCount + 1);
                 return true;
 
-                void Visit(ILocalSymbol local, ITypeSymbol type, IFieldSymbol[] path) {
-                    if (SymbolEqualityComparer.Default.Equals(type, site.Type)) {
+                bool Visit(ILocalSymbol local, ITypeSymbol type, IFieldSymbol[] path) {
+                    if (SourceCompiler.IsObject(type)) {
+                        if (!Leaf(type)) {
+                            return false;
+                        }
                         region.Lifetime.Embedded.Add((local, path));
                     } else if (SourceCompiler.HasReferences(type)) {
                         foreach (IFieldSymbol field in type.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)) {
-                            Visit(local, field.Type, [ .. path, field ]);
+                            if (!Visit(local, field.Type, [ .. path, field ])) {
+                                return false;
+                            }
                         }
                     }
+                    return true;
                 }
             }
 
             // Struct fields are inline until the first reference boundary.
             // A local copy of a reference does not make its target local.
             internal bool LocalHolder(IOperation target) {
-                while (target is IFieldReferenceOperation field && !field.Field.IsStatic) {
-                    target = Receiver(field)!;
+                if (target is IInvocationOperation { TargetMethod.RefKind: RefKind.None } && SourceCompiler.IsStruct(target.Type)) {
+                    return true;
+                }
+                while (target is IFieldReferenceOperation { Field.IsStatic: false } or IPropertyReferenceOperation { Instance: not null, Property.RefKind: RefKind.None }) {
+                    target = target is IFieldReferenceOperation field ? Receiver(field)! : ((IPropertyReferenceOperation) target).Instance!;
+                    if (target is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver }) {
+                        return true;
+                    }
                     if (SourceCompiler.IsObject(target.Type)) {
                         Origins origin = Value(target);
                         return !origin.Unknown && !origin.Interior && !origin.Static && origin.Arguments.Count == 0 && origin.Sites.Count != 0;
@@ -349,10 +368,45 @@ namespace Catalyst.CCSC.Frontend {
                     return SourceCompiler.IsObject(site.Type) || SourceCompiler.IsStruct(site.Type) &&
                         creation.Constructor != null && summaries.TryGetValue(creation.Constructor, out Origins? ctor) && ctor.EmbeddedStorage;
                 }
-                IMethodSymbol? target = site is IInvocationOperation call ? call.TargetMethod : SourceCompiler.MemberTarget(site);
-                return target != null && summaries.TryGetValue(target, out Origins? result) &&
+                if (site is ICompoundAssignmentOperation update) {
+                    return SourceCompiler.CompoundTargets(update).Any(Fresh);
+                }
+                return Fresh(site is IInvocationOperation call ? call.TargetMethod : SourceCompiler.MemberTarget(site));
+
+                bool Fresh(IMethodSymbol? target) => target != null && summaries.TryGetValue(target, out Origins? result) &&
                     (result.Sites.Count != 0 || result.EmbeddedStorage);
             }
+
+            // A scratch receiver used solely for direct scalar storage cannot
+            // be carried out by a different, reference-bearing return value.
+            internal bool ScalarScratch(IOperation site) {
+                if (site is not IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true, Initializer: null } creation ||
+                    summaries.ContainsKey(creation.Constructor!) || !SourceCompiler.IsObject(site.Type)) {
+                    return false;
+                }
+                IOperation value = site.Parent is IConversionOperation { OperatorMethod: null, IsImplicit: true } conversion ? conversion : site;
+                if (value.Parent is not IVariableInitializerOperation { Parent: IVariableDeclaratorOperation variable }) {
+                    return false;
+                }
+                foreach (ILocalReferenceOperation use in Operations.OfType<ILocalReferenceOperation>()) {
+                    if (!SymbolEqualityComparer.Default.Equals(use.Local, variable.Symbol)) {
+                        continue;
+                    }
+                    if (use.Parent is IFieldReferenceOperation field && field.Instance == use && SourceCompiler.IsObjectScalar(field.Field.Type) &&
+                        field.Parent is not (IAddressOfOperation or IArgumentOperation { Parameter.RefKind: not RefKind.None })) {
+                        continue;
+                    }
+                    if (use.Parent is IPropertyReferenceOperation access && access.Instance == use && DirectScalar(access.Property)) {
+                        continue;
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            internal bool DirectScalar(IPropertySymbol property) => SourceCompiler.IsObjectScalar(property.Type) &&
+                SourceCompiler.Backing(property) != null && (property.GetMethod == null || !summaries.ContainsKey(property.GetMethod)) &&
+                (property.SetMethod == null || !summaries.ContainsKey(property.SetMethod));
 
             // At a call boundary every internal field aliases the same
             // allocation unit as its factory call.
@@ -363,25 +417,30 @@ namespace Catalyst.CCSC.Frontend {
                 // Keep the full reachable allocation unit in caller storage when
                 // a value or a containing object can carry it out of this call.
                 if (HasHolders && (SourceCompiler.HasReferences(method.Symbol.ReturnType) || SourceCompiler.IsObject(method.Symbol.ReturnType) ||
-                    IsStructConstructor || ClassConstructor && (method.Initializers.Count != 0 || method.Delegation != null))) {
+                    IsStructConstructor || ClassConstructor)) {
                     foreach (IOperation site in Operations.Where(NeedsStorage)) {
-                        Owned.Add(site);
+                        if (!ScalarScratch(site)) {
+                            Owned.Add(site);
+                        }
                     }
                     Result.EmbeddedStorage = Owned.Count != 0;
                 }
                 bool changed = false;
                 foreach (IOperation op in Operations) {
-                    if (op is IInvocationOperation call && summaries.TryGetValue(call.TargetMethod, out Origins? callee)) {
+                    IMethodSymbol? target = op is IInvocationOperation call ? call.TargetMethod : SourceCompiler.MemberTarget(op);
+                    if (target != null && summaries.TryGetValue(target, out Origins? callee)) {
                         foreach (IFieldSymbol field in callee.GraphFields) {
-                            changed |= Member(call, field).Sites.Add(call);
-                            changed |= Binding(field).Sites.Add(call);
+                            changed |= Member(op, field).Sites.Add(op);
+                            changed |= Binding(field).Sites.Add(op);
                         }
-                        if (Owned.Contains(call)) {
+                        if (Owned.Contains(op)) {
                             Result.GraphFields.UnionWith(callee.GraphFields);
                         }
                     }
                     if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation fieldRef } write && SourceCompiler.IsObject(fieldRef.Type)) {
                         Follow(Receiver(fieldRef), fieldRef.Field, Value(write.Value));
+                    } else if (op is ISimpleAssignmentOperation setter && AutoStore(setter) is { } backing) {
+                        Follow(SourceCompiler.Actual(setter, -1), backing, Value(setter.Value));
                     }
                 }
                 foreach (Capture capture in Captures) {
@@ -410,13 +469,20 @@ namespace Catalyst.CCSC.Frontend {
 
             private readonly HashSet<(int Receiver, IFieldSymbol Field, int? Source)> _writes = [];
 
-            // Summarize writes in terms of incoming identities (-1 denotes this). Substitution
-            // at each call preserves argument identity through forwarding methods.
+            internal IFieldSymbol? AutoStore(ISimpleAssignmentOperation write) =>
+                write.Target is IPropertyReferenceOperation property && SourceCompiler.IsObject(property.Type) &&
+                (property.Property.SetMethod == null || !summaries.ContainsKey(property.Property.SetMethod))
+                    ? SourceCompiler.Backing(property.Property) : null;
+
+            // Summarize writes in terms of incoming identities (-1 denotes this).
+            // Substitution at each call preserves identity through forwarding.
             internal bool SummarizeWrites() {
                 int before = _writes.Count;
                 foreach (ISimpleAssignmentOperation write in Operations.OfType<ISimpleAssignmentOperation>()) {
                     if (write.Target is IFieldReferenceOperation field && SourceCompiler.IsObject(field.Type)) {
                         Publish(Receiver(field), field.Field, write.Value);
+                    } else if (AutoStore(write) is { } backing) {
+                        Publish(SourceCompiler.Actual(write, -1), backing, write.Value);
                     }
                 }
                 foreach (Capture capture in Captures) {
@@ -454,7 +520,9 @@ namespace Catalyst.CCSC.Frontend {
                     IMethodSymbol? callee = op switch {
                         IInvocationOperation call => call.TargetMethod,
                         IObjectCreationOperation creation => creation.Constructor,
-                        _ => null
+                        ISimpleAssignmentOperation { Target: IPropertyReferenceOperation property } when property.Property.RefKind == RefKind.None => property.Property.SetMethod,
+                        ICompoundAssignmentOperation or IIncrementOrDecrementOperation => null,
+                        _ => SourceCompiler.MemberTarget(op)
                     };
                     if (callee == null || !flows.TryGetValue(callee, out Flow? target)) {
                         continue;
@@ -472,12 +540,7 @@ namespace Catalyst.CCSC.Frontend {
                         Captures.Add(new(op, op, field, Actual(argument), path));
                     }
 
-                    IOperation Actual(int ordinal) {
-                        if (ordinal < 0) {
-                            return op is IInvocationOperation invoke ? invoke.Instance! : op;
-                        }
-                        return op.ChildOperations.OfType<IArgumentOperation>().Single(a => a.Parameter!.Ordinal == ordinal).Value;
-                    }
+                    IOperation Actual(int ordinal) => SourceCompiler.Actual(op, ordinal);
                 }
             }
 
@@ -553,8 +616,9 @@ namespace Catalyst.CCSC.Frontend {
 
             // A formal may alias another formal but cannot alias an unrelated
             // allocation in this invocation. Only published writes can affect it.
-            private Origins ReadMember(Origins receiver, IFieldReferenceOperation read, IOperation? via = null) {
-                IFieldSymbol field = read.Field;
+            private Origins ReadMember(Origins receiver, IOperation read, IOperation? via = null) {
+                IFieldSymbol field = read is IFieldReferenceOperation member ? member.Field :
+                    SourceCompiler.Backing(((IPropertyReferenceOperation) read).Property)!;
                 Origins value = new() { Interior = true, Null = true };
                 foreach (IOperation site in receiver.Sites) {
                     value.Merge(Member(site, field));
@@ -609,22 +673,11 @@ namespace Catalyst.CCSC.Frontend {
                         return Value(p.Operand);
                     case IConversionOperation c when c.Conversion.IsIdentity || c.IsImplicit && (c.Conversion.IsReference || c.Operand is IObjectCreationOperation && SymbolEqualityComparer.Default.Equals(c.Operand.Type, c.Type)):
                         return Value(c.Operand);
-                    case { } when SourceCompiler.MemberTarget(op) is { } member && summaries.TryGetValue(member, out Origins? returned):
-                        Origins value = new() { Static = returned.Static, Null = returned.Null, Interior = returned.Interior || returned.Reads.Count != 0, Unknown = returned.Unknown };
-                        if (NeedsStorage(op)) {
-                            value.Sites.Add(op);
-                        }
-                        foreach (int ordinal in returned.Arguments) {
-                            IOperation? operand = op switch {
-                                IPropertyReferenceOperation access => ordinal < 0 ? access.Instance : access.Arguments.First(a => a.Parameter!.Ordinal == ordinal).Value,
-                                IBinaryOperation binary => ordinal == 0 ? binary.LeftOperand : binary.RightOperand,
-                                IConversionOperation conversion => conversion.Operand,
-                                IUnaryOperation unary => unary.Operand,
-                                _ => null
-                            };
-                            value.Merge(Value(operand));
-                        }
-                        return value;
+                    case { } when op is not (ICompoundAssignmentOperation or IIncrementOrDecrementOperation) &&
+                        SourceCompiler.MemberTarget(op) is { } member && summaries.TryGetValue(member, out Origins? returned):
+                        return CallResult(op, returned);
+                    case IPropertyReferenceOperation property when SourceCompiler.Backing(property.Property) != null:
+                        return ReadMember(Value(property.Instance), property);
                     case IPropertyReferenceOperation:
                         return new() { Interior = true, Null = true };
                     case IInvocationOperation call when SourceCompiler.IsStruct(call.Type):
@@ -632,21 +685,25 @@ namespace Catalyst.CCSC.Frontend {
                     case IDefaultValueOperation when SourceCompiler.IsStruct(op.Type):
                         return new() { Null = true };
                     case IInvocationOperation call when summaries.TryGetValue(call.TargetMethod, out Origins? result):
-                        Origins Actual(int ordinal) => Value(ordinal < 0 ? call.Instance : call.Arguments.First(a => a.Parameter!.Ordinal == ordinal).Value);
-                        Origins actual = new() { Static = result.Static, Null = result.Null, Interior = result.Interior, Unknown = result.Unknown };
-                        foreach (ReadPath path in result.Reads) {
-                            actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path, call));
-                        }
-                        if (result.Sites.Count != 0 || result.EmbeddedStorage) {
-                            actual.Sites.Add(call);
-                        }
-                        foreach (int index in result.Arguments) {
-                            actual.Merge(Actual(index));
-                        }
-                        return actual;
+                        return CallResult(call, result);
                     default:
                         return new() { Interior = true, Null = true, Unknown = true };
                 }
+            }
+
+            private Origins CallResult(IOperation site, Origins result) {
+                Origins Actual(int ordinal) => Value(SourceCompiler.Actual(site, ordinal));
+                Origins actual = new() { Static = result.Static, Null = result.Null, Interior = result.Interior, Unknown = result.Unknown };
+                foreach (ReadPath path in result.Reads) {
+                    actual.Merge(Resolve(path.Receiver.HasValue ? Actual(path.Receiver.Value) : new() { Unknown = true }, path, site));
+                }
+                if (result.Sites.Count != 0 || result.EmbeddedStorage) {
+                    actual.Sites.Add(site);
+                }
+                foreach (int index in result.Arguments) {
+                    actual.Merge(Actual(index));
+                }
+                return actual;
             }
 
             private Origins Binding(ISymbol symbol) {
@@ -678,6 +735,8 @@ namespace Catalyst.CCSC.Frontend {
                         changed |= Binding(target).Merge(Value(a.Value));
                     } else if (op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation member } store && (SourceCompiler.IsObject(member.Type) || SourceCompiler.HasReferences(member.Type))) {
                         changed |= WriteMember(Receiver(member), member.Field, Value(store.Value));
+                    } else if (op is ISimpleAssignmentOperation setter && AutoStore(setter) is { } backing) {
+                        changed |= WriteMember(SourceCompiler.Actual(setter, -1), backing, Value(setter.Value));
                     } else if (op is IReturnOperation ret && SourceCompiler.IsObject(method.Symbol.ReturnType)) {
                         changed |= Result.Merge(Value(ret.ReturnedValue));
                     }
@@ -927,6 +986,10 @@ namespace Catalyst.CCSC.Frontend {
 
             bool ReceiverOnly(Worker worker) {
                 foreach (IOperation op in flows[worker.Entry.Method].Operations) {
+                    if (op is IPropertyReferenceOperation { Instance: IInstanceReferenceOperation } property &&
+                        flows[worker.Entry.Method].DirectScalar(property.Property)) {
+                        continue;
+                    }
                     if (op is IInvocationOperation or IObjectCreationOperation or IPropertyReferenceOperation || SourceCompiler.MemberTarget(op) != null ||
                         op is IFieldReferenceOperation { Instance: not IInstanceReferenceOperation }) {
                         return false;
@@ -974,18 +1037,17 @@ namespace Catalyst.CCSC.Frontend {
                                 result.Reads.Add(field.Field);
                             }
                         }
-                        if (SourceCompiler.MemberTarget(op) is { } member && flows.ContainsKey(member)) {
+                        if (op is not ICompoundAssignmentOperation && SourceCompiler.MemberTarget(op) is { } member && flows.ContainsKey(member)) {
                             work.Enqueue(member);
                         }
                         if (op is IBinaryOperation { OperatorMethod: not null, OperatorKind: BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr } binary) {
                             work.Enqueue(SourceCompiler.TruthOperator(binary));
                         }
                         if (op is ICompoundAssignmentOperation compound) {
-                            if (compound.InConversion.MethodSymbol is { } input) {
-                                work.Enqueue(input);
-                            }
-                            if (compound.OutConversion.MethodSymbol is { } output) {
-                                work.Enqueue(output);
+                            foreach (IMethodSymbol targetMethod in SourceCompiler.CompoundTargets(compound)) {
+                                if (flows.ContainsKey(targetMethod)) {
+                                    work.Enqueue(targetMethod);
+                                }
                             }
                         }
                         if (op is IPropertyReferenceOperation access) {
@@ -1108,8 +1170,20 @@ namespace Catalyst.CCSC.Frontend {
                     plans[call.TargetMethod].Transferred?.Storage != plan.Transferred.Storage)) {
                     throw CompilationError.At(method.Body!.Syntax, "Cannot mix incompatible dynamic result destinations.", "CCSC1002");
                 }
-                foreach (IInvocationOperation call in bySymbol[method.Symbol].Operations.OfType<IInvocationOperation>()) {
-                    if (plans.TryGetValue(call.TargetMethod, out ObjectPlan? callee) && callee.Transferred is { } result) {
+                foreach (IOperation site in bySymbol[method.Symbol].Operations) {
+                    if (site is ICompoundAssignmentOperation compound && SourceCompiler.CompoundTargets(compound).Any(m =>
+                        plans.TryGetValue(m, out ObjectPlan? stage) && stage.Transferred != null)) {
+                        throw CompilationError.At(site.Syntax, "A dynamic compound transfer needs an independent region owner per stage.", "CCSC1002");
+                    }
+                    IMethodSymbol? target = site is IInvocationOperation invocation ? invocation.TargetMethod : SourceCompiler.MemberTarget(site);
+                    if (target != null && plans.TryGetValue(target, out ObjectPlan? callee) && callee.Transferred is { } result) {
+                        if (site is not IInvocationOperation call) {
+                            if (EnclosingLoop(site) != null || plan.CallerSites.Contains(site) || !plan.FrameSites.Remove(site)) {
+                                throw CompilationError.At(site.Syntax, "Cannot establish a single receiving lifetime for this dynamic member result.", "CCSC1002");
+                            }
+                            plan.Received.Add(site, result.Storage);
+                            continue;
+                        }
                         if (plan.CallerSites.Contains(call) && plan.Transferred?.Storage == result.Storage && IsDirectReturn(call)) {
                             continue;
                         }
@@ -1265,6 +1339,7 @@ namespace Catalyst.CCSC.Frontend {
 
             long SiteUnits(IOperation site) => site switch {
                 IInvocationOperation call => SizeResult(call.TargetMethod),
+                ICompoundAssignmentOperation update => SourceCompiler.CompoundTargets(update).Where(m => plans.TryGetValue(m, out ObjectPlan? p) && (p.ResultMembers.Count != 0 || p.UsesRootSlot)).Sum(SizeResult),
                 _ when SourceCompiler.MemberTarget(site) is { } target => SizeResult(target),
                 IObjectCreationOperation { Constructor: { } ctor } when SourceCompiler.IsObject(site.Type) && plans.TryGetValue(ctor, out ObjectPlan? constructor) && constructor.ResultMembers.Count != 0 => Units(site.Type!) + SizeResult(ctor),
                 IObjectCreationOperation creation when SourceCompiler.IsStruct(site.Type) => SizeResult(creation.Constructor!),
@@ -1766,6 +1841,14 @@ namespace Catalyst.CCSC.Frontend {
             List<IOperation> operations = flow.Operations;
             bool mayAllocate = flow.HasHolders && operations.Any(flow.NeedsStorage);
             HashSet<SyntaxNode>? proven = null;
+
+            void RequireNonNull(IOperation? operand) {
+                if (operand != null && SourceCompiler.IsObject(operand.Type) && flow.MayBeNull(operand) &&
+                    !(proven ??= NonNullUses(cfg, captures)).Contains(operand.Syntax)) {
+                    throw CompilationError.At(operand.Syntax, "Cannot prove this object reference is non-null. Guard a local copy before using it.", "CCSC1002");
+                }
+            }
+
             List<(IOperation Site, ILoopOperation Loop)> repeated = [];
             foreach (IOperation operation in operations) {
                 IOperation? receiver = operation switch {
@@ -1775,18 +1858,28 @@ namespace Catalyst.CCSC.Frontend {
                     IArgumentOperation { Parameter: { } p } arg when SourceCompiler.IsObject(p.Type) && p.NullableAnnotation != NullableAnnotation.Annotated => arg.Value,
                     _ => null
                 };
-                if (receiver != null && SourceCompiler.IsObject(receiver.Type) && flow.MayBeNull(receiver) && !(proven ??= NonNullUses(cfg, captures)).Contains(receiver.Syntax)) {
-                    throw CompilationError.At(receiver.Syntax, "Cannot prove this object reference is non-null. Guard a local copy before using it.", "CCSC1002");
+                RequireNonNull(receiver);
+                if (operation is IBinaryOperation or IUnaryOperation or IConversionOperation && SourceCompiler.MemberTarget(operation) is { } memberMethod) {
+                    foreach (IParameterSymbol parameter in memberMethod.Parameters) {
+                        if (SourceCompiler.IsObject(parameter.Type) && parameter.NullableAnnotation != NullableAnnotation.Annotated) {
+                            RequireNonNull(SourceCompiler.Actual(operation, parameter.Ordinal));
+                        }
+                    }
                 }
-                if (operation is ICompoundAssignmentOperation update &&
-                    (update.InConversion.MethodSymbol is { } input && summaries.TryGetValue(input, out Origins? incoming) && (incoming.EmbeddedStorage || incoming.Sites.Count != 0) ||
-                     update.OutConversion.MethodSymbol is { } output && summaries.TryGetValue(output, out Origins? outgoing) && (outgoing.EmbeddedStorage || outgoing.Sites.Count != 0))) {
-                    throw CompilationError.At(update.Syntax, "A compound conversion requires separate result storage. Use an explicit intermediate local.", "CCSC1002");
+                if (operation is ISimpleAssignmentOperation { Target: IPropertyReferenceOperation access } write &&
+                    access.Property.SetMethod is { } setter && summaries.ContainsKey(setter) &&
+                    SourceCompiler.IsObject(access.Type) && setter.Parameters[^1].NullableAnnotation != NullableAnnotation.Annotated) {
+                    RequireNonNull(write.Value);
+                }
+                if (operation is ICompoundAssignmentOperation compound && flow.NeedsStorage(compound) && !flow.LocalHolder(compound.Target)) {
+                    throw CompilationError.At(compound.Syntax, "Cannot publish a fresh compound result through a borrowed target.", "CCSC1002");
                 }
                 if (operation is ISimpleAssignmentOperation { Target: IPropertyReferenceOperation { Instance: { } instance } } assignmentOp &&
                     (SourceCompiler.IsObject(assignmentOp.Type) || SourceCompiler.HasReferences(assignmentOp.Type)) &&
                     instance is not IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver } &&
+                    !(instance is IInstanceReferenceOperation && SourceCompiler.IsStruct(instance.Type) && !mayAllocate && assignmentOp.Value is IParameterReferenceOperation) &&
                     !(instance is IInstanceReferenceOperation && (flow.ClassConstructor || flow.IsStructConstructor)) &&
+                    !(flow.AutoStore(assignmentOp) is { } backing && flow.Publish(instance, backing, assignmentOp.Value)) &&
                     (SourceCompiler.IsObject(instance.Type) ? flow.Value(instance).Arguments.Count != 0 || flow.Value(instance).Interior || flow.Value(instance).Static : !flow.LocalHolder(instance))) {
                     throw CompilationError.At(operation.Syntax, "Cannot establish the lifetime of a reference published through a borrowed property.", "CCSC1002");
                 }
@@ -1823,7 +1916,7 @@ namespace Catalyst.CCSC.Frontend {
                 if (op is IVariableDeclaratorOperation variable && SourceCompiler.IsObject(variable.Symbol.Type) && variable.Symbol.RefKind != RefKind.None) {
                     throw CompilationError.At(op.Syntax, "By-reference object bindings are unsupported.");
                 }
-                if ((SourceCompiler.IsStruct(op.Type) || SourceCompiler.MemberTarget(op) != null) && flow.NeedsStorage(op)) {
+                if ((op is ICompoundAssignmentOperation || SourceCompiler.IsStruct(op.Type) || SourceCompiler.MemberTarget(op) != null) && flow.NeedsStorage(op)) {
                     if (!plan.CallerSites.Contains(op)) {
                         plan.FrameSites.Add(op);
                     }
@@ -2169,6 +2262,9 @@ namespace Catalyst.CCSC.Frontend {
                 // Interior aliases and copied values need stable generations.
                 // Use the same scope-owned region as a retained object chain.
                 foreach ((IOperation site, ILoopOperation loop) in repeated) {
+                    if (flow.ScalarScratch(site)) {
+                        continue;
+                    }
                     if (plan.CallerSites.Contains(site)) {
                         throw CompilationError.At(site.Syntax, "Cannot bound repeated embedded caller storage.", "CCSC1002");
                     }
@@ -3850,14 +3946,51 @@ namespace Catalyst.CCSC.Frontend {
         }
 
         private static void ValidateInteriorReturn(IMethodSymbol symbol, IBlockOperation block, SyntaxNode method) {
-            if ((symbol.RefKind != RefKind.None || symbol.ReturnType is IPointerTypeSymbol) &&
-                block.Descendants().OfType<IPropertyReferenceOperation>().Any(p => p.Property.RefKind != RefKind.None && IsObject(p.Instance?.Type))) {
-                throw CompilationError.At(method, "Cannot return an interior address through an object property.", "CCSC1002");
+            // A ref may cross a helper boundary when its object is borrowed for
+            // the whole call. Rebinding a parameter invalidates this proof.
+            bool Borrowed(IOperation? receiver) {
+                if (symbol.RefKind == RefKind.None) {
+                    return false;
+                }
+                if (receiver is IInstanceReferenceOperation) {
+                    return true;
+                }
+                if (receiver is not IParameterReferenceOperation parameter) {
+                    return false;
+                }
+                foreach (IOperation operation in block.Descendants()) {
+                    IOperation? written = operation switch {
+                        IAssignmentOperation assignment => assignment.Target,
+                        IIncrementOrDecrementOperation update => update.Target,
+                        _ => null
+                    };
+                    if (written is IParameterReferenceOperation target && SymbolEqualityComparer.Default.Equals(target.Parameter, parameter.Parameter)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            bool Escapes(IOperation? operand) => IsObject(operand?.Type) && !Borrowed(operand);
+            if (symbol.RefKind != RefKind.None || symbol.ReturnType is IPointerTypeSymbol) {
+                foreach (IOperation operation in block.Descendants()) {
+                    // An index argument can own the returned field just as the receiver can.
+                    bool escapes = operation switch {
+                        IPropertyReferenceOperation property when property.Property.RefKind != RefKind.None =>
+                            Escapes(property.Instance) || property.Arguments.Any(a => Escapes(a.Value)),
+                        IInvocationOperation call when call.TargetMethod.RefKind != RefKind.None =>
+                            Escapes(call.Instance) || call.Arguments.Any(a => Escapes(a.Value)),
+                        _ => false
+                    };
+                    if (escapes) {
+                        throw CompilationError.At(operation.Syntax, "Cannot return an interior address through a locally owned receiver or argument.", "CCSC1002");
+                    }
+                }
             }
             // Roslyn permits returning an interior of a managed class. CCSC
             // can back that class with this activation's frame or region.
             if ((symbol.RefKind != RefKind.None || symbol.ReturnType is IPointerTypeSymbol) &&
-                block.Descendants().OfType<IFieldReferenceOperation>().Any(f => IsObject(f.Instance?.Type) && IsStruct(f.Type))) {
+                block.Descendants().OfType<IFieldReferenceOperation>().Any(f => IsObject(f.Instance?.Type) && IsStruct(f.Type) && !Borrowed(f.Instance))) {
                 throw CompilationError.At(method, "Cannot return an interior address of a structure stored in a class.", "CCSC1002");
             }
             if (block.Descendants().OfType<IAddressOfOperation>().Any(a =>
@@ -3866,6 +3999,39 @@ namespace Catalyst.CCSC.Frontend {
                  symbol.Parameters.Any(p => p.Type is IPointerTypeSymbol && p.RefKind != RefKind.None))) {
                 throw CompilationError.At(method, "Cannot prove that a structure interior address remains within its activation.", "CCSC1002");
             }
+        }
+
+        // A compound operation can have three distinct caller-owned results.
+        // Keep this order identical to the evaluation order in the emitter.
+        internal static IEnumerable<IMethodSymbol> CompoundTargets(ICompoundAssignmentOperation update) {
+            if (update.InConversion.MethodSymbol is { } input) {
+                yield return input;
+            }
+            if (update.OperatorMethod is { } op) {
+                yield return op;
+            }
+            if (update.OutConversion.MethodSymbol is { } output) {
+                yield return output;
+            }
+        }
+
+        internal static IOperation Actual(IOperation operation, int ordinal) {
+            if (operation is ISimpleAssignmentOperation { Target: IPropertyReferenceOperation target } assignment) {
+                if (ordinal == target.Property.Parameters.Length) {
+                    return assignment.Value;
+                }
+                operation = target;
+            }
+            return operation switch {
+                IInvocationOperation call when ordinal < 0 => call.Instance!,
+                IObjectCreationOperation when ordinal < 0 => operation,
+                IPropertyReferenceOperation property when ordinal < 0 => property.Instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ImplicitReceiver }
+                    ? property.Parent!.Parent!.Parent! : property.Instance!,
+                IBinaryOperation binary => ordinal == 0 ? binary.LeftOperand : binary.RightOperand,
+                IConversionOperation conversion => conversion.Operand,
+                IUnaryOperation unary => unary.Operand,
+                _ => operation.ChildOperations.OfType<IArgumentOperation>().Single(a => a.Parameter!.Ordinal == ordinal).Value
+            };
         }
 
         internal static IMethodSymbol? MemberTarget(IOperation op) => op switch {

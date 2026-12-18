@@ -181,3 +181,25 @@ public static class Geometry {
 ```
 
 For `(0, 1)`, the translated point is `(3, 4)` and the result is `25`.
+
+## Forwarding a borrowed field
+
+```csharp
+internal class Gauge {
+    private int reading;
+    public ref int Reading => ref reading;
+}
+
+public static class Measurements {
+    private static ref int Access(Gauge gauge) => ref gauge.Reading;
+
+    public static int Adjust(int delta) {
+        Gauge gauge = new();
+        ref int slot = ref Access(gauge);
+        slot += delta;
+        return gauge.Reading;
+    }
+}
+```
+
+The caller owns the gauge throughout the update. Returning a reference to a gauge constructed inside `Access` would outlive its storage.

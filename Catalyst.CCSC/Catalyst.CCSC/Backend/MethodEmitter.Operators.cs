@@ -106,7 +106,10 @@ namespace Catalyst.CCSC.Backend {
             return to.SpecialType == SpecialType.System_Double ? builder.BuildFPExt(value, type) : builder.BuildFPTrunc(value, type);
         }
         
-        private LLVMValueRef OperatorCall(IOperation site, IMethodSymbol method, params LLVMValueRef[] values) {
+        private LLVMValueRef OperatorCall(IOperation site, IMethodSymbol method, params LLVMValueRef[] values) =>
+            InvokeOperator(site, method, values, NeedsResultStorage(method) ? Destination(site) : default);
+
+        private LLVMValueRef InvokeOperator(IOperation site, IMethodSymbol method, LLVMValueRef[] values, LLVMValueRef destination) {
             for (int i = 0; i < values.Length; i++) {
                 if (method.Parameters[i].RefKind != RefKind.None) {
                     LLVMValueRef copy = Temporary(values[i].TypeOf);
@@ -114,16 +117,7 @@ namespace Catalyst.CCSC.Backend {
                     values[i] = copy;
                 }
             }
-            return MemberCall(site, method, values);
-        }
-
-        private LLVMValueRef CompoundConversion(ICompoundAssignmentOperation op, LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, CommonConversion conversion) {
-            if (conversion.MethodSymbol is not { } method) {
-                return ConvertValue(value, from, to, op.Syntax);
-            }
-            LLVMValueRef input = ConvertValue(value, from, method.Parameters[0].Type, op.Syntax);
-            LLVMValueRef result = OperatorCall(op, method, input);
-            return ConvertValue(result, method.ReturnType, to, op.Syntax);
+            return InvokeValues(method, values, default, destination, site.Syntax);
         }
 
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
@@ -144,12 +138,34 @@ namespace Catalyst.CCSC.Backend {
             }
             ITypeSymbol storageType = op.Target.Type!;
             ITypeSymbol promoted = symbol.Parameters[0].Type;
-            LLVMValueRef left = CompoundConversion(op, old, storageType, promoted, op.InConversion);
+            LLVMValueRef storage = default;
+            int stage = 0;
+            LLVMValueRef left = ConvertOperand(old, storageType, promoted, op.InConversion);
             LLVMValueRef right = Expression(op.Value);
-            LLVMValueRef result = op.OperatorMethod == null ? Binary(op.OperatorKind, left, right, promoted, op.Syntax) : OperatorCall(op, symbol, left, right);
-            LLVMValueRef assigned = CompoundConversion(op, result, symbol.ReturnType, storageType, op.OutConversion);
+            LLVMValueRef result = op.OperatorMethod == null ? Binary(op.OperatorKind, left, right, promoted, op.Syntax) : Apply(symbol, [left, right]);
+            LLVMValueRef assigned = ConvertOperand(result, symbol.ReturnType, storageType, op.OutConversion);
             Write(target, assigned);
             return assigned;
+
+            LLVMValueRef Apply(IMethodSymbol method, LLVMValueRef[] arguments) {
+                LLVMValueRef destination = default;
+                if (NeedsResultStorage(method)) {
+                    if (storage.Handle == 0) {
+                        storage = Destination(op);
+                    }
+                    destination = MemberAddress(SiteLayout(op), storage, stage++);
+                }
+                return InvokeOperator(op, method, arguments, destination);
+            }
+
+            LLVMValueRef ConvertOperand(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, CommonConversion conversion) {
+                if (conversion.MethodSymbol is not { } method) {
+                    return ConvertValue(value, from, to, op.Syntax);
+                }
+                LLVMValueRef input = ConvertValue(value, from, method.Parameters[0].Type, op.Syntax);
+                LLVMValueRef converted = Apply(method, [input]);
+                return ConvertValue(converted, method.ReturnType, to, op.Syntax);
+            }
         }
 
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
