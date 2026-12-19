@@ -112,13 +112,15 @@ public static class Dispatch {
 
     public static int Pump(int n) {
         Channel c = new Channel();
-        Thread worker = new(c.Consume);
+        Channel alias = c;
+        Channel receiver = alias;
+        Thread worker = new(receiver.Consume);
         worker.Start();
         int i = 0;
         while (i <= n) {
-            lock (c) {
+            lock (alias) {
                 while (c.State != 0) {
-                    Monitor.Wait(c);
+                    Monitor.Wait(receiver);
                 }
                 c.Payload = i & 7;
                 c.State = i == n ? 2 : 1;

@@ -151,7 +151,7 @@ namespace Catalyst.CCSC.Backend {
                                     continue;
                                 }
                                 if (_scalarFields.TryGetValue(variable.Symbol, out Dictionary<IFieldSymbol, LLVMValueRef>? fields)) {
-                                    InitializeObject((IObjectCreationOperation) initializer.Value, default, fields);
+                                    InitializeObject((IObjectCreationOperation) ObjectPlan.ConstructionValue(initializer.Value), default, fields);
                                     continue;
                                 }
                                 StoreBinding(variable.Symbol, variable.Symbol.RefKind == RefKind.None ? Expression(initializer.Value) : Address(initializer.Value), slots[variable.Symbol]);
@@ -418,6 +418,9 @@ namespace Catalyst.CCSC.Backend {
                         UnaryOperatorKind.Minus => Floating(kind) ? builder.BuildFNeg(arg) : builder.BuildNeg(arg),
                         _ => throw CompilationError.At(op.Syntax, $"Unsupported unary operator '{unary.OperatorKind}'.")
                     };
+                case IIsPatternOperation pattern when ObjectPlan.NullPattern(pattern) is bool nonNull:
+                    LLVMValueRef testedReference = Expression(pattern.Value);
+                    return builder.BuildICmp(nonNull ? LLVMIntPredicate.LLVMIntNE : LLVMIntPredicate.LLVMIntEQ, testedReference, LLVMValueRef.CreateConstNull(Pointer));
                 case IBinaryOperation binary when !binary.IsChecked && binary.OperatorMethod == null:
                     if (_plan.IdentityResults.TryGetValue(binary, out bool equal)) {
                         return Index(context.Int1Type, equal ? 1 : 0);

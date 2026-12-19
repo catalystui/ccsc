@@ -1106,3 +1106,74 @@ Compare-Object (Get-Content "$base/hashes.txt") (Get-Content "$final/hashes.txt"
 ### Acceptance boundary
 
 Ready for Phase 9 design and implementation within the approved closed borrowing model. Shared destruction, publication of independently retiring references, mutable cross-thread graphs, arbitrary monitor aliases, permanent native failure policy and post-release alias semantics still need owner decisions. Escaping handles, detached threads, general join helpers, timed source waits and arbitrary recursive monitors remain unsupported. The next phase must preserve synchronization identity across surviving class aliases. Future async lowering can reuse direct invocation, merged lifetimes and selection versus retirement. Suspension beyond a frame still needs durable storage and an approved continuation and failure model. The measurements do not establish Windows or Linux speed or correctness, long-term energy use, all producer/consumer ratios or kernel resource retention.
+
+## Phase 9 — ordinary classes and storage optimization
+
+### Scope and audit
+
+At `2b3894d` CCSC already bound ordinary and sealed classes, overloaded and delegating constructors, declaration and object initializers, properties, indexers and operators. The existing planner tracked aliases, borrowed inputs, fresh results, reachable fields, writes and lifetime intervals. LLVM used private target-derived aggregates, with distinct addresses for simultaneously observable empty objects. Scalar fields, frame reuse, hidden caller destinations, immutable static graphs, invocation regions, bounded node domains, closed cycles and joined publication already worked in selected cases. No layout, allocator, ABI, runtime, failure policy or global optimization pipeline changed.
+
+The remaining restrictions included rejecting null at a guarded unannotated parameter, losing conditional capture facts, losing initialization before a struct copy, missing target-typed scalar candidates and identifying worker roots by local name. This pass propagates possibly null arguments to a fixed point, intersects capture facts on incoming paths, recognizes fresh factory returns and supports built-in class null patterns. It checks direct initialization before a struct copy and simple private nested field initializers. Unproven dereferences still fail. The exact field assignment, copy and mutation example returned 42 at all six levels.
+
+Stable by-value worker aliases resolve to the same original slot for conflict analysis, locking, waiting and notification. Joins still extend reachable lifetimes. Ordinary classes have no monitor field. Rebinding, ambiguous ownership, arbitrary graph publication, independently retiring shared nodes and monitor recovery through arbitrary fields remain unsupported.
+
+Target-typed constructions now share the existing field splitting, identity and snapshot proofs. A split constructor that only assigns by-value parameters to fields evaluates the arguments once in source order and directly initializes the selected fields. Reads through reference parameters follow normal argument lowering. Dead fields and identity comparisons cannot discard argument effects. LLVM handles promotion, call inlining, loop simplification and final dead storage elimination.
+
+### Verification and measurements
+
+Native host was an Apple M4 Max running macOS 27.2.1 arm64, .NET SDK 11.0.101, LLVM 23.1.6 and Apple Clang 21.0.0. Release build was clean. NativeAOT publish succeeded with the existing Roslyn trimming and Apple debug-map warnings. Baseline passed 244 tests. Final passed 258 with zero failures. Both skipped three Windows x64 executable tests. The class differential ran 14 methods on 133 input pairs each at six levels against Roslyn, including integer boundaries, seeded inputs, side effects, nulls, identity, nested holders, setters and indexers. Negative cases include unsafe forwarding, reassignment, premature copies, alias races and unstable worker roots.
+
+All 25 portable modules assembled, verified, passed O2 verification with 32- and 64-bit pointer layouts and emitted 75 i386 Linux, x64 Linux and x64 Windows objects. Four bound dispatch modules also emitted objects for Darwin ARM64, Linux ARM64 and x64, and Windows x64. Only macOS ARM64 ran natively. Recompiling the 24 unchanged baseline sources gave identical portable IR and native objects across all six modes. For the revised alias handoff fixture, only the unoptimized object differed, adding 16 bytes of text. Every optimized dispatch object remained byte-identical.
+
+The following size comparison uses the common eight-method subset of Classes.cs. Sizes are bytes. The complete process includes the timing harness and platform alignment. Native linking used `cc -O2 '-Wl,-dead_strip'`. None of these compiler objects had undefined symbols. The harness imports clock, printf and strtoul. The separately linked single-function C reference harness occupied 33,544 bytes.
+
+| Level | Text before / after | Object before / after | Linked before / after |
+| --- | ---: | ---: | ---: |
+| O0 | 1028 / 792 | 2624 / 2312 | 33864 / 33864 |
+| O1, O2, O3, Os each | 96 / 96 | 632 / 632 | 33672 / 33672 |
+| Oz | 68 / 68 | 680 / 680 | 33720 / 33720 |
+
+At O0 the Point addition stack frame shrank from 48 to 16 bytes and lost its constructor call. At O2 before and after, primitive, struct, Point and forwarded factory each emitted an add and return. Alias mutation returned the input directly. Distinct empty instances returned zero. The bounded counter became a mask. A separate signed count probe reduced to a sign mask and return. No allocation, synchronization, constructor or object runtime call survived in those functions. Median published compiler wall time was 0.04 s both ways over seven invocations at O2, measured to 0.01 s.
+
+Seven runs of 50 million runtime iterations gave these median CPU times in ns per call, including loop overhead. Each checksum was 3738928320. The identical O2 object and changing C control indicate machine variation, so the timings establish no compiler speedup.
+
+| Primitive | Struct | Class | Factory | C |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.913 | 0.886 | 0.945 | 0.912 | 0.919 |
+| 0.768 | 0.769 | 0.769 | 0.762 | 0.758 |
+
+The first row is the baseline and the second the final run. For dynamic storage the guarded O0 and O2 runs each verified lengths 1–4096, 152 injected allocation failures and two counter faults. At 4096 nodes the exact region requested 98,304 bytes once and released once. The streaming region requested 196,688 bytes across 13 matched acquisitions and releases. At 1,048,576 iterations unique, shared and cyclic domains made 26, 16 and 7 matched calls respectively with 416, 272 and 224 peak live bytes. The arithmetic probes needed zero provider calls.
+
+Repeated timing after initial variation used five alternating baseline/final runs of HeapBench.c at O2, each taking the median of seven trials of 1,048,576 operations. Median exact and streaming costs at length 32,768 were 1.215 / 1.344 ns per node before and 1.220 / 1.337 after. C measured 1.225 / 1.278. Unique, shared and cyclic costs were 1.410 / 2.025 / 3.492 ns per iteration before and 1.429 / 2.063 / 3.497 after. The benchmarked heap objects were byte-identical.
+
+DispatchGuard joined 387 workers in each of normal O2, AddressSanitizer O1 and ThreadSanitizer O1 runs. Lock and waiter accounting balanced, both injected failure traps fired and no sanitizer issue was reported. Three O2 DispatchBench runs at 1,048,576 messages gave median handoff 183.22 to 186.32 ns, increment 6.89 to 6.29 ns and queued item 108.12 to 113.51 ns. The pthread reference measured 4190.80 to 4167.52 ns per handoff. Five additional alternating runs measured 180.97 to 189.98 ns per handoff. Scheduling differences remain visible even with identical optimized code. The dispatch object and linked benchmark stayed at 5840 and 34664 bytes.
+
+### Reproduction
+
+From the repository root with LLVM 23 on PATH, use the Release build and publish commands above. The comparison removes newer differential-only cases so the same probe can run on both published compilers. Use the same source and change the compiler path for the baseline.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$c = 'artifacts/publish/Catalyst.CCSC/release/ccsc'
+$d = 'artifacts/phase9/reproduction'
+New-Item -ItemType Directory -Force $d | Out-Null
+$text = (Get-Content -Raw "$p/Programs/Classes.cs").Replace("`r", "")
+$text = $text -replace '(?s)class Snapshot .*?    public static int Primitive', "public static class Classes {`n    public static int Primitive"
+$text = $text -replace '(?s)    public static int SnapshotValue.*?    public static int Different', '    public static int Different'
+[System.IO.File]::WriteAllText("$d/Classes.cs", $text)
+& $c "$d/Classes.cs" -O2 --emit-ir "$d/Classes.ll" -o "$d/Classes.o"
+cc -O2 '-Wl,-dead_strip' "$p/Programs/ClassBench.c" "$d/Classes.o" -o "$d/bench"
+cc -O2 '-Wl,-dead_strip' -DREFERENCE_C "$p/Programs/ClassBench.c" -o "$d/native"
+1..7 | ForEach-Object { & "$d/bench" 50000000; & "$d/native" 50000000 }
+$env:CCSC_DISPATCH_IR = (Resolve-Path $d).Path
+dotnet run --project $p -c Release --no-build
+& "$p/VerifyPortable.ps1" -Compiler (Resolve-Path $c) -OutputDirectory "$d/portable"
+& "$p/VerifyHeap.ps1" -Compiler (Resolve-Path $c) -OutputDirectory "$d/heap"
+& "$p/VerifyDispatch.ps1" -OutputDirectory $d
+```
+
+### Design still requiring approval
+
+A possible first explicit release operation is `CCSC.Memory.Destroy(ref owner)` on a by-value local class root. This is a proposal only. The compiler would require a unique ownership proof, including the complete reachable generation and any embedded copies. A borrow cannot destroy or transfer ownership. A fresh factory result transfers to its receiving owner. Reject outstanding independent aliases, external incoming edges, active workers, held monitors, outstanding waiters, static storage and repeated release. Permit a closed cycle only as one proven private group. Clear the owner, invalidate its previous generation and require assignment before reuse. Reject uncertain cases at compile time. An eligible frame release ends liveness, and an independently releasable owner invokes existing native release machinery once. A shared arena cannot be partially freed. No header, runtime ownership check, finalizer or failure channel is proposed. Keep existing provider failure semantics. Alternatives include retaining scope reclamation alone or specifying explicit resource cleanup methods separately from storage release.
+
+The ordinary subset is ready for Phase 10 design. Virtual layout, dispatch effects, independent destruction and post-release rules need owner decisions. No inheritance, general runtime casts, interface dispatch, suspensions or shared reclamation were introduced. Conservative null, publication and lifetime checks still reject some safe programs. General Phase 9 acceptance remains open.

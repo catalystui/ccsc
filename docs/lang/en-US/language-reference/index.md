@@ -82,7 +82,7 @@ Native imports remain available for explicitly managed raw storage. Supported so
 
 ### Compiler-directed object storage
 
-Source classes can have primitive and nullable source-class fields, instance constructors with optional `this(...)` delegation, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
+Ordinary and sealed source classes can have primitive, struct and nullable source-class fields, instance constructors with optional `this(...)` delegation, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
 
 ```csharp
 internal sealed class Counter {
@@ -104,6 +104,21 @@ public static class Counting {
 
 Here the caller owns the result of `Make`. Both locals refer to the same counter. Mutating either reference changes what the other observes. Each invocation has independent storage, including recursive invocations. Source classes have no public native layout or object header.
 
+Built-in reference equality compares identities. Two fresh objects remain distinct even if empty or initialized with equal values. A user-defined equality operator still calls the selected method. Use `is null` or `is not null` to test a class reference independently of overloaded equality.
+
+```csharp
+private static int Read(Counter value) {
+    if (value is null) {
+        return 0;
+    }
+    return value.Value;
+}
+```
+
+A call such as `Read(null)` can use this guard. CCSC follows possible null inputs through internal calls, including forwarding and recursive calls. A nullable annotation permits null and a non-null annotation alone cannot establish safety. Control-flow analysis follows local guards, assignments and conditional results. Reassigning a guarded local can invalidate the proof. If a dereference remains uncertain, compilation fails with `CCSC1002`.
+
+A struct copy keeps each embedded class reference. For example, after `a.Item = new Counter(); Holder b = a;`, a write to `b.Item.Value` is visible through `a.Item.Value`. Replacing the field in the copy changes only that copy. The compiler recognizes a direct field initialization before a copy in the same block and selected nested field initializers on private objects. Conditional writes, escaping holders or calls that may replace fields can require a guarded local.
+
 Before LLVM lowering, CCSC examines Roslyn's bound operations and symbols across the compilation. It identifies internal calls that can return a borrow, follows local aliases to fresh results, checks for reassignment and loop-carried references, and finds locals whose only uses select fields. For reassigned references, the compiler follows each read back to the last assignment on every incoming path, including loop backedges. An overwritten value can stay local when only its replacement escapes. Missing control-flow mappings retain the broader set of possible origins. These facts establish which execution context owns each object. The emitter then chooses a representation.
 
 | What the compiler can establish | Representation and lifetime |
@@ -118,7 +133,7 @@ Before LLVM lowering, CCSC examines Roslyn's bound operations and symbols across
 
 Materialized objects have distinct addresses while simultaneously live, including empty objects. Roslyn control flow and interprocedural reference summaries distinguish fresh results, borrowed inputs, and references reached through fields. An internal method can conditionally return a fresh object in its caller's destination or return an existing reference. Each recursive invocation owns its frame.
 
-Scalar construction supports implicit constructors and a subset of user constructors with primitive parameters. A user constructor must use its receiver only for primitive field access. Local declarations, explicit returns, loops and pointer operations prevent this optimization. Other supported constructors use materialized storage. Instance methods can use the same primitive field slots across multiple statements when the receiver stays private, there are no local declarations or loops, and any return is a final primitive result. A static helper with one object parameter can read those slots in a single primitive return expression without calls or writes. Other arguments still execute in source order before the helper reads its fields.
+Both `Counter c = new();` and `Counter c = new Counter();` qualify for the same storage analysis. Scalar construction supports implicit constructors and a subset of user constructors with primitive parameters. A user constructor must use its receiver only for primitive field access. Local declarations, explicit returns, loops and pointer operations prevent this optimization. Other supported constructors use materialized storage. Instance methods can use the same primitive field slots across multiple statements when the receiver stays private, there are no local declarations or loops, and any return is a final primitive result. A static helper with one object parameter can read those slots in a single primitive return expression without calls or writes. Other arguments still execute in source order before the helper reads its fields.
 
 The compiler can omit unobserved reference stores between stable locals, even when the stores form a cycle. It follows links from potentially observed objects first. This optimization requires a side-effect-free local or null on the right and keeps primitive field operations, argument evaluation and constructor effects.
 
@@ -206,7 +221,7 @@ Initialization before start is visible to the worker. Its completed writes are v
 | `Monitor.Wait` | Under the matching lock, release it, wait for selection, reacquire and return true. Recheck application state in a loop. |
 | `Monitor.Pulse`, `Monitor.PulseAll` | Under that lock, select one or all current waiters. Notifications without a waiter are lost. |
 
-Use the worker's local receiver on the creating thread and `this` in its parameterless instance procedure. Only direct access through that identity proves protection, including paths through ordinary value fields without embedded references. Exiting a lexical lock releases it. Explicit enter/exit pairs must remain balanced. Calls with unknown effects, multiple lock identities in a critical section, general recursion, timed monitor operations and arbitrary aliases cannot use this proof. Unsupported lifecycle or synchronization patterns generally report `CCSC1004`. An unproven object lifetime can report `CCSC1002`.
+Use the worker's local receiver or a stable local copy on the creating thread and `this` in its parameterless instance procedure. A chain of by-value local declarations can name one fresh receiver if none of the bindings are reassigned. Starting a worker through an alias, locking the original and notifying through a second alias uses one monitor. Two such names cannot establish independent access. Only direct access through that identity proves protection, including paths through ordinary value fields without embedded references. Exiting a lexical lock releases it. Explicit enter/exit pairs must remain balanced. Calls with unknown effects, multiple lock identities in a critical section, general recursion, timed monitor operations and arbitrary aliases cannot use this proof. Unsupported lifecycle or synchronization patterns generally report `CCSC1004`. An unproven object lifetime can report `CCSC1002`.
 
 Atomic storage can be a naturally aligned `sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long` or `ulong` local, by-value parameter or zero-initialized mutable static field declared without an initializer. These static fields require atomic access. Instance cells support these integers through 32 bits. Raw pointers and arbitrary reference arguments cannot supply this alignment and lifetime proof. Roslyn determines the available overloads. See [native linkage and failure behavior](../compiler-reference/index.md#native-workers).
 

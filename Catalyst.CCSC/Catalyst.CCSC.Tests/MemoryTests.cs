@@ -97,7 +97,31 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-Os")]
         [DataRow("-Oz")]
         public async Task MemberValuesMatchRoslyn(string optimization) {
-            string source = ProgramFile("Members.cs");
+            await CompareValues("Members", optimization, [ "Calculate", "Primitive", "Update", "Order", "Condition", "Nested", "Aliases" ]);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task ClassValuesMatchRoslyn(string optimization) {
+            await CompareValues("Classes", optimization, [ "Primitive", "Structure", "Add", "Count", "Factory", "Alias", "SnapshotValue", "Ordered", "Different", "Repeated", "Guard", "Composition", "Copies", "Effects" ]);
+            string ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.DoesNotContain("ccsc.heap", ir);
+            foreach (string name in new[] { "Add", "Alias", "Count", "Different", "Repeated" }) {
+                int start = ir.IndexOf($"define i32 @{name}(", StringComparison.Ordinal);
+                Assert.IsTrue(start >= 0);
+                string body = ir[start..ir.IndexOf("\n}", start, StringComparison.Ordinal)];
+                Assert.DoesNotContain("object.frame", body);
+                Assert.DoesNotContain("call void", body);
+            }
+        }
+
+        private async Task CompareValues(string program, string optimization, string[] names) {
+            string source = ProgramFile(program + ".cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
             string ir = PathInOutput("values.ll");
             Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
@@ -108,17 +132,17 @@ namespace Catalyst.CCSC.Tests {
                 module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
                 Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
             }
-            CSharpCompilation compilation = CSharpCompilation.Create("MemberOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
+            CSharpCompilation compilation = CSharpCompilation.Create(program + "Oracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
                 [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
-            Type oracle = System.Reflection.Assembly.Load(image.ToArray()).GetType("Members")!;
+            Type oracle = System.Reflection.Assembly.Load(image.ToArray()).GetType(program)!;
             string caller = PathInOutput("compare.c");
             using (StreamWriter writer = File.CreateText(caller)) {
                 writer.WriteLine("int main(void) {");
                 Random random = new(817);
-                foreach (string name in new[] { "Calculate", "Primitive", "Update", "Order", "Condition", "Nested", "Aliases" }) {
+                foreach (string name in names) {
                     Func<int, int, int> run = oracle.GetMethod(name)!.CreateDelegate<Func<int, int, int>>();
                     writer.WriteLine($"extern int {name}(int, int);");
                     foreach (int x in new[] { int.MinValue, -1, 0, 1, int.MaxValue }.Concat(Enumerable.Range(0, 128).Select(_ => random.Next(int.MinValue, int.MaxValue)))) {
@@ -740,6 +764,14 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("using System.Threading; class C { static void F(int* p){Interlocked.Increment(ref *p);} }", "alignment", "CCSC1002")]
         [DataRow("using System.Threading; class C { static void F(){int i=0; Thread t=new(()=>i++); t.Start(); t.Join();} }", "closure capture", "CCSC1001")]
         [DataRow("class C { static C F() { C Inner(C p) => p; return new C(); } static C G() => F(); }", "closure capture", "CCSC1001")]
+        [DataRow("using System.Threading; class C { int x; void W(){ x++; } static void F(){ C c=new(); C a=c; Thread t=new(a.W); Thread u=new(c.W); t.Start(); u.Start(); u.Join(); t.Join(); } }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){} static void F(){ C c=new(); C a=c; Thread t=new(a.W); c=new(); t.Start(); t.Join(); } }", "stable", "CCSC1002")]
+        [DataRow("class C { int x; static int Read(C a) => a.x; static int Relay(C b) => Read(b); static int F() => Relay(null); }", "non-null", "CCSC1002")]
+        [DataRow("class C { int x; static int F(C? a){ if(a is not null){a=null;return a.x;} return 0;} }", "non-null", "CCSC1002")]
+        [DataRow("class C { int x; static int F(C? a, bool b){ C c = b ? a : new C(); return c.x; } }", "non-null", "CCSC1002")]
+        [DataRow("struct S { public C item; } class C { int x; static int F(){S a=default; S b=a; a.item=new C(); return b.item.x;} }", "non-null", "CCSC1002")]
+        [DataRow("struct S { public C item; } class C { int x; static int F(bool flag){S a=default; if(flag){a.item=new C();} return a.item.x;} }", "non-null", "CCSC1002")]
+        [DataRow("class C { C child; int x; static int F(){C a=new(){child=new()}; C b=a; b.child=null; return a.child.x;} }", "non-null", "CCSC1002")]
         [DataRow("class C { int value; static int Bad() { C a = null; return a!.value; } }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C a = null; for (int i=0;i<4;i++) { i=n; a=new C {next=a}; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { int x; static int Read() { C a = null; return a.x; } }", "non-null", "CCSC1002")]

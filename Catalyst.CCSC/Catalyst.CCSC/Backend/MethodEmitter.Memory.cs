@@ -1112,19 +1112,43 @@ namespace Catalyst.CCSC.Backend {
             return SourceCompiler.IsObject(operand.Type) || operand.ConstantValue is { HasValue: true, Value: null } ? operand : null;
         }
 
+        // When a split constructor only copies arguments, no receiver field
+        // can be observed until the last write. Evaluate even unused arguments.
+        private bool InitializeFromArguments(IObjectCreationOperation creation, IBlockOperation body, Dictionary<IFieldSymbol, LLVMValueRef> fields) {
+            Dictionary<IFieldSymbol, int> sources = new(SymbolEqualityComparer.Default);
+            foreach (IOperation operation in body.Operations) {
+                if (operation is not IExpressionStatementOperation { Operation: ISimpleAssignmentOperation {
+                    Target: IFieldReferenceOperation { Instance: IInstanceReferenceOperation } target, Value: IParameterReferenceOperation { Parameter.RefKind: RefKind.None } source } }) {
+                    return false;
+                }
+                sources[target.Field] = source.Parameter.Ordinal;
+            }
+            LLVMValueRef[] arguments = new LLVMValueRef[creation.Arguments.Length];
+            EvaluateArguments(creation.Arguments, arguments);
+            foreach ((IFieldSymbol field, LLVMValueRef destination) in fields) {
+                Store(sources.TryGetValue(field, out int index) ? arguments[index] : FieldDefault(field), destination);
+            }
+            return true;
+        }
+
         private void InitializeObject(IObjectCreationOperation creation, LLVMValueRef storage, Dictionary<IFieldSymbol, LLVMValueRef>? scalars) {
             LLVMTypeRef layout = default;
             if (storage.Handle != 0) {
                 layout = Layout(creation.Type!, creation.Syntax);
                 Store(SourceCompiler.IsStruct(creation.Type) ? LLVMValueRef.CreateConstNull(layout) : InitialValue(creation.Type!, layout), storage);
-            } else if (scalars != null) {
-                foreach ((IFieldSymbol field, LLVMValueRef member) in scalars) {
-                    Store(FieldDefault(field), member);
+            } else {
+                _scalarConstructors.TryGetValue(creation, out IBlockOperation? body);
+                Dictionary<IFieldSymbol, LLVMValueRef> fields = scalars ?? new(SymbolEqualityComparer.Default);
+                if (body == null || !InitializeFromArguments(creation, body, fields)) {
+                    foreach ((IFieldSymbol field, LLVMValueRef member) in fields) {
+                        Store(FieldDefault(field), member);
+                    }
+                    if (body != null) {
+                        EmitScalarMember(creation.Constructor!, creation.Arguments, body, fields);
+                    }
                 }
             }
-            if (storage.Handle == 0 && _scalarConstructors.TryGetValue(creation, out IBlockOperation? body)) {
-                EmitScalarMember(creation.Constructor!, creation.Arguments, body, scalars ?? new(SymbolEqualityComparer.Default));
-            } else if (creation.Constructor != null && functions.ContainsKey(creation.Constructor)) {
+            if (storage.Handle != 0 && creation.Constructor != null && functions.ContainsKey(creation.Constructor)) {
                 LLVMValueRef destination = default;
                 if (NeedsResultStorage(creation.Constructor)) {
                     destination = SourceCompiler.IsObject(creation.Type) ? MemberAddress(SiteLayout(creation), storage, 1) : Destination(creation);
@@ -1342,13 +1366,13 @@ namespace Catalyst.CCSC.Backend {
 
         private LLVMValueRef EntryReceiver(ObjectPlan.Callback entry) {
             if (plans[entry.Method].MonitoredEntry) {
-                return slots[((ILocalReferenceOperation) entry.Instance!).Local];
+                return slots[_plan.ReceiverRoot(((ILocalReferenceOperation) entry.Instance!).Local)];
             }
             return entry.Instance == null ? LLVMValueRef.CreateConstNull(Pointer) : Expression(entry.Instance);
         }
 
         private LLVMValueRef MonitorCall(IOperation receiver, string operation) {
-            LLVMValueRef record = receiver is ILocalReferenceOperation local ? slots[local.Local] : _monitorContext;
+            LLVMValueRef record = receiver is ILocalReferenceOperation local ? slots[_plan.ReceiverRoot(local.Local)] : _monitorContext;
             LLVMValueRef gate = MemberAddress(MonitorLayout, record, 1);
             string name = "ccsc.monitor." + operation;
             LLVMValueRef provider = module.GetNamedFunction(name);
@@ -1387,7 +1411,7 @@ namespace Catalyst.CCSC.Backend {
                 return default;
             }
             LLVMValueRef receiver = plans.TryGetValue(callee, out ObjectPlan? targetPlan) && targetPlan.MonitoredEntry
-                ? slots[((ILocalReferenceOperation) invocation.Instance!).Local] : Receiver(invocation.Instance, callee);
+                ? slots[_plan.ReceiverRoot(((ILocalReferenceOperation) invocation.Instance!).Local)] : Receiver(invocation.Instance, callee);
             if (_priorOwners.TryGetValue(invocation, out LLVMValueRef previous)) {
                 LLVMValueRef destination = _objectStorage[invocation];
                 Store(LLVMValueRef.CreateConstNull(Pointer), destination);

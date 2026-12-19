@@ -198,6 +198,14 @@ An exported parameterless `void` entry has no specified process exit code. The W
 
 For an unresolved `__chkstk` on Windows, a compatible static support library can be supplied explicitly with `--lib libcmt.lib`. This does not imply full CRT initialization, and the exact dependency depends on the emitted code and toolchain. Do not disable stack probing.
 
+## Class lowering
+
+The compiler propagates possible null arguments to internal class parameters until the input sets stabilize. Branch facts intersect at merges. Conditional captures preserve the state at evaluation, so later rebinding cannot retroactively change a captured value. A null pattern lowers to a pointer comparison without type metadata.
+
+Target-typed construction uses the resolved constructor and the same storage analysis as explicit construction. When a scalar constructor contains only direct copies from by-value parameters to instance fields, the emitter evaluates all arguments in source order and stores the last value for each observed field. Other fields retain their defaults. This removes redundant zero stores and parameter slots. A constructor that reads a field, takes a value through a reference or performs other work follows ordinary member lowering.
+
+Stable worker aliases use the original receiver slot for lock, wait and notification operations. Conflict analysis uses that same identity when distinguishing independent workers. The private layout of an ordinary class gains no synchronization fields.
+
 ## Member lowering
 
 Computed accessors, operators and conversions are private functions. Conversion names encode the result type as well as the input. Auto-accessors use the associated field in the target aggregate. A constructor that supplies fresh embedded objects can use additional caller storage next to its receiver. These layouts remain private to CCSC. No composite native ABI or property metadata is required.
