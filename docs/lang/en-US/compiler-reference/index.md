@@ -105,6 +105,8 @@ Portable `ccsc.monitor.*` operations use the same target-binding step. A monitor
 | macOS | libSystem unfair lock | `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any` require macOS 14.4 or later |
 | GNU Linux LP64 | Atomic acquire and release with a contended state | libc `syscall` for private futex waits and wakes on x86-64 or AArch64 |
 
+On macOS ARM64 only, after releasing the lock a waiting thread checks its selection word up to 8,192 times. If still unselected it atomically requests parking. A pulse needs a kernel wake only when the waiter requested parking first. This budget is an implementation choice measured on Apple Silicon, without a timing or fairness guarantee. Other targets retain immediate blocking. See [the wait protocol](../assumptions/index.md#execution-publication-and-retirement).
+
 Only reachable operations select providers. A Linux deployment must permit private futex operations. The compiler emits no kernel object creation or destruction for these lock records. A waiter checks its private selection flag under the lock after every wake. On Darwin and Linux a one-second native retry interval also handles missed native wakes. An interruption, retry or spurious wake cannot complete the source wait. Persistent OS errors can prevent progress or cause repeated retries. There is no source timeout or new synchronization failure trap.
 
 Native binding uses the target triple and pointer width. Other worker targets are diagnosed. Atomic operations alone require no worker provider. Inspect undefined symbols for target-specific LLVM helpers before linking. Only macOS ARM64 was executed in the phase verification.

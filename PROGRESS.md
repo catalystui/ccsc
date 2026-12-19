@@ -951,19 +951,8 @@ foreach ($file in Get-ChildItem "$p/Programs/*.cs") {
 foreach ($target in 'arm64-apple-darwin','x86_64-pc-windows-msvc','x86_64-unknown-linux-gnu','aarch64-unknown-linux-gnu') {
     llc -filetype=obj "$d/$target.ll" -o "$d/$target.o"
 }
-$ir = Get-Content -Raw "$d/arm64-apple-darwin.ll"
-foreach ($kind in 'address','thread') {
-    ($ir -replace '(?m)^(define .*)\{$',('$1 sanitize_' + $kind + ' {')) | Set-Content "$d/$kind.ll"
-    /usr/bin/clang -O1 "-fsanitize=$kind" "$d/$kind.ll" "$p/Programs/DispatchBench.c" -o "$d/$kind"
-    & "$d/$kind"
-}
-$guard = $ir.Replace('pthread_create','checked_create').Replace('pthread_join','checked_join').Replace('os_unfair_lock_','checked_').Replace('os_sync_wake_by_address_any','checked_signal').Replace('os_sync_wait_on_address_with_timeout','checked_wait')
-Set-Content "$d/guard.ll" $guard
-cc -O2 -mmacosx-version-min=14.4 "$p/Programs/DispatchGuard.c" "$d/guard.ll" -o "$d/guard"
-& "$d/guard"
-# Each of the next two commands intentionally traps.
-& "$d/guard" 1
-& "$d/guard" 2
+# Current checkout only. Runs two intentional SIGTRAP probes in child processes.
+& "$p/VerifyDispatch.ps1" -OutputDirectory $d
 cc -O2 '-Wl,-dead_strip' "$p/Programs/DispatchBench.c" "$d/Dispatch-O2.o" -o "$d/dispatch"
 cc -O2 '-Wl,-dead_strip' -DREFERENCE_C "$p/Programs/DispatchBench.c" -o "$d/reference"
 1..3 | ForEach-Object {
@@ -1015,3 +1004,105 @@ dotnet publish "$net/Bench.csproj" -c Release -o "$net/bin/aot"
 ### Remaining design decisions
 
 Phase 9 design can use stable identity, value paths and joined publication. General ownership still needs rules for shared resource release, aliases surviving release, reference acquisition during replacement, reclamation of mutable graphs and the effects of future virtual calls. A public dispatcher needs decisions on admission, affinity, cancellation, timeout and completion ownership. Future async optimization can reuse direct calls, effect summaries and bounded storage. Real suspension requires durable continuation state and an approved completion, failure and resumption contract. This work adds no Task layout, asynchronous runtime or Phase 9 object ABI.
+
+## Phase 6.75B stabilization
+
+The accepted scope is a closed group of joined workers. The [language reference](docs/lang/en-US/language-reference/index.md#joined-workers) describes supported syntax and the [execution notes](docs/lang/en-US/assumptions/index.md#execution-publication-and-retirement) give the lifetime and synchronization arguments.
+
+### Audit and changes
+
+- At clean `57f384a`, an explicit `Monitor.Enter(this)` surrounding `lock (this)` emitted two acquisitions of a nonrecursive native lock. The compiler now processes acquisitions in source order and gives the outer region sole responsibility for the physical lock. The nested body can wait and reacquire without double enrollment. Branches bypassing explicit release remain invalid.
+- A braced early exit could contribute a nonexistent fresh handle to a merge. The planner now visits those blocks, accepts mutually exclusive start sites, and folds private/internal pure join helpers. It checks each incoming state and extends receiver and reachable storage through all joins. Unproven aliases still conflict. Scalar accesses on proven disjoint fresh receivers have a narrower effect check.
+- Eliminate isolated scalar locks outside overlapping worker intervals and notification storage when no waiter exists. When the entire module uses only try-acquisition, a Linux release cannot encounter a parked contender. It needs no futex wake. No class layout, exported signature, global optimization pipeline, runtime library or failure contract changed.
+- NetCoreOLD's dispatcher, delegate queue, static pool and ring separate reservation, execution and completion. CATTRLIB retains awaited records through cancellation and coordinates predicate changes with enrollment. The compiler keeps those lifetimes without importing a dispatcher. Converting arbitrary source monitor operations to an atomic mailbox could change reentrancy, notification order and shutdown, so the optimization applies to the private waiter word only.
+
+### Fresh verification
+
+Apple M4 Max, 14 logical CPUs, macOS 27.2.1 ARM64, .NET SDK 11.0.101, LLVM 23.1.6 and Apple Clang 21.0.0. Release builds had zero warnings and errors. NativeAOT publication succeeded with existing Roslyn trim and native debug information warnings. Baseline 233 passes, final 244 passes, zero failures and three Windows-only skips in each. The original differential verification remained enabled. New checks include nested lock/wait/release, pulse without enrollment, repeated pulses, floating-point fields, disjoint objects, ambiguous aliases, repeated starts, branch bypass and forwarding completion.
+
+SHA-256 comparisons across O0, O1, O2, O3, Os and Oz matched all 144 portable IR files and 138 of 144 native objects. Only the six Dispatch objects changed. Both runs verified 24 modules at both supported integral-pointer layouts and produced 72 portable cross-objects. Target-bound modules also verified and produced objects for Darwin ARM64, Windows x64 and GNU Linux x64 and ARM64. Native execution was limited to macOS ARM64. The i386 objects exercise portable lowering only.
+
+Guarded heap checks at O0 and O2 each exercised 4,096 lengths, two counter faults and 152 allocation failures. The Darwin dispatch guard holds back the consumer through 4,096 injected interruptions, spurious successes, timeouts and unexpected failures. It then forces selection and notification before compare-and-park. One final run balanced 387 starts and joins, 1,299,012 acquisitions and releases and 540,822 enrollments, selections and retirements. It counted 4,856 wait attempts and 657 native signals. Separate create and join faults terminated with SIGTRAP. Windows close failure remains unexecuted. Independent O1 AddressSanitizer and ThreadSanitizer builds instrumented the target-bound IR and both C drivers. All completed without reports. The dispatch driver checks drain and cancellation up to 1,048,576 items. These runs sample schedules and cannot prove all interleavings.
+
+### Wait experiments
+
+[DispatchWait.c](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/DispatchWait.c) redirects only selection and parking in a copy of the baseline Darwin module. Each row reports medians of three runs. The batch distributes 65,536 messages across 1, 2, 4 or 8 independent pairs, including startup and join. Eight pairs oversubscribe this host. The one-pair CPU figure is aggregate process time. A separate one-word publication probe mixes immediate and delayed signals and measures receipt after publication, excluding the intentional delay. It includes a 250 ms idle interval. Tail columns are medians of run percentiles and maxima in microseconds across 1,024 observations. Wait/wake counts come from separate counted runs. Sizes cover the whole experimental driver, including the measurement code.
+
+| Observation limit or strategy | ns/message 1 pair | ns/message 8 pairs | Burst p50/90/95/99/max µs | CPU / idle ms | Involuntary switches | Wait/wake | Code / file bytes |
+| --- | ---: | ---: | --- | --- | ---: | --- | --- |
+| -1 | 4180 | 3221 | 6/10/12/18/52 | 292.1 / 0.017 | 131076 | 131072/131072 | 4528 / 35224 |
+| 0 | 4187 | 3215 | 6/10/11/16/36 | 291.9 / 0.02 | 131065 | 131067/131067 | 4580 / 35224 |
+| 32 | 4178 | 3218 | 6/11/12/19/33 | 291.9 / 0.017 | 131006 | 131072/131072 | 4912 / 35224 |
+| 128 | 4494 | 3190 | 6/11/12/19/35 | 312.1 / 0.017 | 131073 | 131069/131069 | 4632 / 35224 |
+| 512 | 4861 | 2460 | 6/11/13/22/50 | 344.6 / 0.02 | 131068 | 131059/131059 | 4632 / 35224 |
+| 2048 | 3407 | 1472 | 6/11/12/16/32 | 251.3 / 0.019 | 98038 | 131049/131049 | 4632 / 35224 |
+| 8192 | 145 | 85 | 6/11/12/18/33 | 19.0 / 0.02 | 17 | 20/20 | 4632 / 35224 |
+| RELAX | 2914 | 2435 | 6/10/12/18/34 | 209.2 / 0.014 | 73063 | 131070/131070 | 4640 / 35224 |
+| BACKOFF | 249 | 63 | 6/11/13/18/31 | 32.6 / 0.023 | 19 | 14/14 | 4728 / 35232 |
+| ADAPT | 4336 | 3210 | 7/11/12/19/40 | 302.1 / 0.017 | 131072 | 131039/131039 | 4772 / 51864 |
+
+Minus one blocks immediately. Zero only checks for selection before parking. Positive budgets observe the flag before requesting a wake. RELAX adds an ARM yield, BACKOFF progressively increases yields, and ADAPT adjusts a per-thread budget from 32 to 2,048 based on observed success. Only ADAPT adds a thread-local word. No variant adds waiter storage. All completed checksum, FIFO and broadcast checks. Counter instrumentation can alter scheduling substantially, particularly near the parking threshold. The worst single observed immediate-blocking burst sample in this series was 6,544 µs.
+
+On this machine 8,192 relaxed observations avoided most kernel transitions in sustained work without continual idle polling. Short budgets often paid both costs. Backoff was competitive at eight pairs but slower at one pair. The history-based rule could get stuck at a short budget and increased file size. The earlier polling prototype binary measured 497.55 ns/message across three reruns at 1,048,576 messages (median). Its repeated lock acquisition while idle rules it out. No target-independent spin policy follows from these data. Thread affinity, background load, heterogeneous cores and long gaps can change the tradeoff.
+
+### Production results
+
+Median of three full driver runs, O2 native objects with Apple Clang O2 and dead stripping. The final batch contains 1,048,576 messages or items and three participants for increments. Thread creation, normal shutdown and joins are included.
+
+| Measurement | Baseline | Final |
+| --- | ---: | ---: |
+| One-slot ns/message | 4,230.95 | 165.78 |
+| One-slot messages/s | 236,354 | 6,032,091 |
+| FIFO ns/item | 2,122.39 | 96.26 |
+| Contended ns/increment | 6.00 | 6.74 |
+| Whole driver wall / user / system seconds | 9.52 / 1.34 / 8.84 | 0.46 / 0.79 / 0.06 |
+| Involuntary context switches | 4,474,676 | 18,883 |
+| Retired instructions | 68.73 billion | 6.05 billion |
+| Peak resident bytes | 1,851,392 | 1,835,008 |
+
+The increment measurement varied. Alternating 15 isolated runs after a 4,096-iteration warmup yielded 6.725 and 6.448 ns/increment respectively. The waiting change does not apply to the increment loop. No contention speedup is claimed. The pthread condition-variable control measured 4,033.71 ns/message in the final series. Single reruns of the same managed fixture measured 6,363.86 ns/message on .NET and 6,281.75 on NativeAOT. The adjacent release CATTRLIB benchmark verified its callbacks and measured 4,960.45 ns for its more general synchronous round trip. Those controls have different coordination and accounting costs.
+
+### Native size and dependencies
+
+Each cell gives baseline → final bytes. Code means the Mach-O object `__text` section alone. Linked drivers use the matching Clang optimization and dead stripping.
+
+| Level | Code | Object | Linked |
+| --- | ---: | ---: | ---: |
+| O2 | 3000 → 2652 | 6160 → 5840 | 34632 → 34664 |
+| O3 | 3024 → 2764 | 6184 → 5968 | 34632 → 34664 |
+| Os | 2288 → 2356 | 5704 → 5776 | 34744 → 34744 |
+| Oz | 1940 → 2012 | 6928 → 7000 | 35384 → 35384 |
+
+Sharing a multiply used Darwin ARM64 wait reduced trial O2 object text from 3,376 to 2,652 bytes with similar handoff times. It added 32 linked bytes. The O2 disassembly shows a bounded load loop, an ARM64 CAS and a conditional call to the address wait. Relative to final O2, Oz outlined more helpers, with 44 versus 25 symbols and 164 versus 117 relocations. Compact unwind rose from 384 to 992 bytes and object exception-frame data from 512 to 640 bytes. Linked stubs remained 120 bytes. Both text segments occupy 16 KiB, so the instruction savings do not release an aligned page. Link metadata and additional records account for the larger file. Unwind and security requirements remain intact.
+
+Separate O0/O2/Oz import probes found no native dependencies for primitive arithmetic, direct Action, private lock, integer atomic and fence-only modules. One or two plain workers imported only pthread creation and join. Shared locking added lock and unlock, try-only added trylock and unlock. Notification without any wait added no wake provider. The full Dispatch object adds compare-and-park and wake with no heap, TLS or scheduler dependency.
+
+### Repeating the comparison
+
+Run the [macOS reproduction commands](#reproduction-on-macos-arm64) once on `57f384a` with output in `artifacts/stabilize/base` and once on the current revision in `artifacts/stabilize/final`. Keep the baseline target-bound IR. The current verification script invokes the two expected fault traps in subprocesses. The managed driver is unchanged.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$base = Join-Path $PWD 'artifacts/stabilize/base'
+$final = Join-Path $PWD 'artifacts/stabilize/final'
+& "$p/VerifyDispatch.ps1" -OutputDirectory $base -CompareWaits
+& "$p/VerifyDispatch.ps1" -OutputDirectory $final
+foreach ($dir in $base,$final) {
+    Get-ChildItem $dir -File | Where-Object Name -Match '-O[0123sz]\.(ll|o)$' |
+        Sort-Object Name | ForEach-Object { $_.Name + ' ' + (Get-FileHash $_.FullName).Hash } |
+        Set-Content "$dir/hashes.txt"
+    foreach ($level in 'O2','O3','Os','Oz') {
+        $obj = "$dir/Dispatch-$level.o"
+        cc "-$level" '-Wl,-dead_strip' "$p/Programs/DispatchBench.c" $obj -o "$dir/$level"
+        llvm-size -m $obj "$dir/$level"
+        llvm-objdump -r $obj
+        nm $obj
+        Get-Item $obj,"$dir/$level" | Select-Object Name, Length
+    }
+}
+Compare-Object (Get-Content "$base/hashes.txt") (Get-Content "$final/hashes.txt")
+```
+
+### Acceptance boundary
+
+Ready for Phase 9 design and implementation within the approved closed borrowing model. Shared destruction, publication of independently retiring references, mutable cross-thread graphs, arbitrary monitor aliases, permanent native failure policy and post-release alias semantics still need owner decisions. Escaping handles, detached threads, general join helpers, timed source waits and arbitrary recursive monitors remain unsupported. The next phase must preserve synchronization identity across surviving class aliases. Future async lowering can reuse direct invocation, merged lifetimes and selection versus retirement. Suspension beyond a frame still needs durable storage and an approved continuation and failure model. The measurements do not establish Windows or Linux speed or correctness, long-term energy use, all producer/consumer ratios or kernel resource retention.

@@ -1309,7 +1309,7 @@ namespace Catalyst.CCSC.Backend {
         private readonly Dictionary<ObjectPlan.Worker, LLVMValueRef> _handles = [];
 
         private LLVMValueRef RunWorker(ObjectPlan.Worker worker, IInvocationOperation call) {
-            bool starting = worker.Start == call;
+            bool starting = worker.Starts.Contains(call);
             string name = starting ? "ccsc.thread.start" : "ccsc.thread.join";
             LLVMValueRef provider = module.GetNamedFunction(name);
             if (provider.Handle == 0) {
@@ -1317,12 +1317,23 @@ namespace Catalyst.CCSC.Backend {
                     LLVMTypeRef.CreateFunction(context.VoidType, [ Pointer ]));
             }
             if (!starting) {
-                return builder.BuildCall2(provider.GlobalValueType, provider, [ _handles[worker] ]);
+                LLVMValueRef joined = _handles[worker];
+                return builder.BuildCall2(provider.GlobalValueType, provider, [ worker.Starts.Count == 1 ? joined : Load(Pointer, joined) ]);
             }
             // The receiver binding is stable from construction through Join.
             LLVMValueRef state = EntryReceiver(worker.Entry);
             LLVMValueRef handle = builder.BuildCall2(provider.GlobalValueType, provider, [ functions[worker.Entry.Method], state ]);
-            _handles.Add(worker, handle);
+            if (worker.Starts.Count == 1) {
+                _handles.Add(worker, handle);
+            } else {
+                // Mutually exclusive start sites merge through one promotable
+                // slot. The planner proves it is assigned on every join path.
+                if (!_handles.TryGetValue(worker, out LLVMValueRef slot)) {
+                    slot = Temporary(Pointer);
+                    _handles.Add(worker, slot);
+                }
+                Store(handle, slot);
+            }
             return handle;
         }
 
@@ -1349,6 +1360,9 @@ namespace Catalyst.CCSC.Backend {
 
         private LLVMValueRef Call(IInvocationOperation invocation) {
             if (_plan.Monitors.TryGetValue(invocation, out IOperation? gate)) {
+                if (_plan.ElideNotifications && invocation.TargetMethod.Name is "Pulse" or "PulseAll") {
+                    return default;
+                }
                 return MonitorCall(gate, invocation.TargetMethod.Name);
             }
             if (_plan.DirectCalls.TryGetValue(invocation, out ObjectPlan.Callback? direct)) {

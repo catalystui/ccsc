@@ -287,6 +287,109 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task AlternativeStartsAndNestedAcquisition(string optimization) {
+            string source = PathInOutput("choices.cs"), ir = PathInOutput("choices.ll");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "choices.obj" : "choices.o");
+            File.WriteAllText(source, """
+                using System.Threading;
+                class Box {
+                    internal double Value;
+                    internal void Add() { Value++; }
+                    internal void Work() {
+                        Monitor.Enter(this);
+                        lock (this) {
+                            Value++;
+                            Monitor.Pulse(this);
+                        }
+                        Monitor.Exit(this);
+                    }
+                }
+                public class Example {
+                    private static void Finish(Thread worker) => worker.Join();
+                    public static int Run(int n) {
+                        Box a = new Box();
+                        Box b = new Box();
+                        Thread t = new(a.Add);
+                        lock (a) { a.Value = 1; }
+                        if (n < 0) {
+                            if (n == -1) { return 7; }
+                            t.Start();
+                        } else {
+                            t.Start();
+                        }
+                        b.Value++;
+                        Finish(t);
+                        lock (a) { a.Value++; }
+                        Thread u = new(a.Work);
+                        u.Start();
+                        u.Join();
+                        return a.Value == 4 && b.Value == 1 ? 1 : 0;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
+            string text = File.ReadAllText(ir);
+            Assert.AreEqual(2, text.Split("call void @ccsc.monitor.Enter(").Length);
+            Assert.DoesNotContain("ccsc.monitor.Pulse", text);
+            Assert.DoesNotContain("ccsc.heap", text);
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, "extern int Run(int); int main(void) { return Run(-1)!=7 || Run(-2)!=1 || Run(0)!=1; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        public async Task NestedWaitReacquiresBeforeRelease() {
+            string source = PathInOutput("nested.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "nested.obj" : "nested.o");
+            if (OperatingSystem.IsMacOS() && !OperatingSystem.IsMacOSVersionAtLeast(14, 4)) {
+                Assert.Inconclusive("Address waits require macOS 14.4.");
+            }
+            File.WriteAllText(source, """
+                using System.Threading;
+                class Box {
+                    internal int Phase;
+                    internal void Wake() {
+                        lock (this) {
+                            while (Phase == 0) Monitor.Wait(this);
+                            Phase = 2;
+                            Monitor.Pulse(this);
+                            Monitor.Pulse(this);
+                            Phase = 3;
+                        }
+                    }
+                }
+                public class Example {
+                    public static int Run() {
+                        Box a = new Box();
+                        Thread t = new(a.Wake);
+                        lock (a) { Monitor.PulseAll(a); }
+                        t.Start();
+                        Monitor.Enter(a);
+                        lock (a) {
+                            a.Phase = 1;
+                            Monitor.Pulse(a);
+                            while (a.Phase == 1) Monitor.Wait(a);
+                        }
+                        int result = a.Phase;
+                        Monitor.Exit(a);
+                        t.Join();
+                        return result;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, "extern int Run(void); int main(void) { for(int i=0;i<256;i++) if(Run()!=3)return 1; return 0; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         public async Task LocalDispatchDoesNotPullInProviders() {
             string source = PathInOutput("local.cs"), ir = PathInOutput("local.ll");
             File.WriteAllText(source, """
@@ -610,6 +713,10 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
         [DataRow("class C {} struct S { C value; static void F(S* p) {} }", "embedded object", "CCSC1002")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){Thread t=new(W); if(b)t.Start(); t.Start(); t.Join();} }", "fresh thread", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.Enter(this); lock(this){return;} Monitor.Exit(this);} }", "balanced release", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){while(true){Monitor.Enter(this); break; Monitor.Exit(this);}} }", "balanced release", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; void W(){x++;} static void F(bool b){C c=new C(); C d=new C(); C alias=b?d:c; Thread t=new(c.W); t.Start(); alias.x++; t.Join();} }", "unsynchronized", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){Thread t=new(W); t.Start(); if(b)t.Join();} }", "without Join", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){Thread t=new(W); if(b)t.Start(); t.Join();} }", "preceding Start", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(){Thread t=new(W); t.Start(); t.Join(); t.Join();} }", "preceding Start", "CCSC1004")]

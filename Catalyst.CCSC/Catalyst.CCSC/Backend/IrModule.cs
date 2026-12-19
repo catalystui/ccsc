@@ -58,6 +58,9 @@ namespace Catalyst.CCSC.Backend {
                 foreach (SourceMethod method in methods) {
                     token.ThrowIfCancellationRequested();
                     IMethodSymbol symbol = method.Symbol;
+                    if (plans[symbol].JoinForwarder) {
+                        continue;
+                    }
                     // Keep the original C ABI for unique public entry points in global public classes.
                     bool legacy = symbol.MethodKind == MethodKind.Ordinary && symbol.IsStatic && symbol.DeclaredAccessibility == Accessibility.Public &&
                                   symbol.ContainingType.DeclaredAccessibility == Accessibility.Public &&
@@ -72,7 +75,7 @@ namespace Catalyst.CCSC.Backend {
                 for (int i = 0; i < methods.Count; i++) {
                     SourceMethod method = methods[i];
                     token.ThrowIfCancellationRequested();
-                    if (method.Defined) {
+                    if (method.Defined && !plans[method.Symbol].JoinForwarder) {
                         emitter.EmitBody(method, plans[method.Symbol]);
                     }
                 }

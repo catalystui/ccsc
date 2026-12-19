@@ -146,6 +146,7 @@ namespace Catalyst.CCSC.Backend {
             LLVMValueRef enter = module.GetNamedFunction("ccsc.monitor.Enter");
             LLVMValueRef attempt = module.GetNamedFunction("ccsc.monitor.TryEnter");
             LLVMValueRef exit = module.GetNamedFunction("ccsc.monitor.Exit");
+            LLVMValueRef waitHook = module.GetNamedFunction("ccsc.monitor.Wait");
             bool monitors = enter.Handle != 0 || attempt.Handle != 0 || exit.Handle != 0;
             if (start.Handle == 0 && !monitors) {
                 return;
@@ -161,8 +162,9 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef identity = linux ? context.Int64Type : pointer;
             LLVMValueRef nil = LLVMValueRef.CreateConstNull(pointer), zero = LLVMValueRef.CreateConstNull(word);
             using LLVMBuilderRef builder = context.CreateBuilder();
+            bool observe = waitHook.Handle != 0 && !windows && !linux && (triple.StartsWith("arm64") || triple.StartsWith("aarch64"));
+            LLVMValueRef selected = LLVMValueRef.CreateConstInt(word, 1), parking = LLVMValueRef.CreateConstInt(word, 2);
             if (monitors) {
-                LLVMValueRef waitHook = module.GetNamedFunction("ccsc.monitor.Wait");
                 if (waitHook.Handle != 0 && enter.Handle == 0 && !windows) {
                     enter = module.AddFunction("ccsc.monitor.Enter", LLVMTypeRef.CreateFunction(context.VoidType, [ pointer ]));
                 }
@@ -259,6 +261,16 @@ namespace Catalyst.CCSC.Backend {
                 LLVMValueRef one = LLVMValueRef.CreateConstInt(word, 1), two = LLVMValueRef.CreateConstInt(word, 2);
                 LLVMBasicBlockRef done = context.AppendBasicBlock(hook, "done");
                 if (hook == exit) {
+                    if (enter.Handle == 0) {
+                        // TryEnter alone cannot install the contended state.
+                        LLVMValueRef release = builder.BuildStore(zero, gate);
+                        release.Alignment = 4;
+                        release.Ordering = LLVMAtomicOrdering.LLVMAtomicOrderingRelease;
+                        builder.BuildBr(done);
+                        builder.PositionAtEnd(done);
+                        builder.BuildRetVoid();
+                        return;
+                    }
                     LLVMValueRef old = LLVM.BuildAtomicRMW(builder, LLVMAtomicRMWBinOp.LLVMAtomicRMWBinOpXchg, gate, zero, LLVMAtomicOrdering.LLVMAtomicOrderingRelease, 0);
                     LLVMBasicBlockRef wake = context.AppendBasicBlock(hook, "wake");
                     builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, old, two), wake, done);
@@ -319,9 +331,39 @@ namespace Catalyst.CCSC.Backend {
             // Windows) condition variable. The gate protects every link.
             LLVMValueRef Slot(LLVMValueRef address, uint index) => builder.BuildGEP2(pointer, address, [ LLVMValueRef.CreateConstInt(word, index) ]);
 
+            // Darwin ARM64 only. The existing flag doubles as a park request.
+            // The monitor, not the relaxed observations, publishes user data.
+            void Observe(LLVMValueRef hook, LLVMValueRef ready, LLVMBasicBlockRef reacquire) {
+                LLVMBasicBlockRef start = builder.InsertBlock;
+                LLVMBasicBlockRef poll = context.AppendBasicBlock(hook, "observe");
+                LLVMBasicBlockRef next = context.AppendBasicBlock(hook, "next");
+                LLVMBasicBlockRef request = context.AppendBasicBlock(hook, "request");
+                LLVMBasicBlockRef park = context.AppendBasicBlock(hook, "park");
+                builder.BuildBr(poll);
+                builder.PositionAtEnd(poll);
+                LLVMValueRef remaining = builder.BuildPhi(word);
+                LLVMValueRef state = builder.BuildLoad2(word, ready);
+                state.Alignment = 4;
+                state.Ordering = LLVMAtomicOrdering.LLVMAtomicOrderingMonotonic;
+                builder.BuildCondBr(builder.BuildIsNull(state), next, reacquire);
+                builder.PositionAtEnd(next);
+                LLVMValueRef count = builder.BuildSub(remaining, LLVMValueRef.CreateConstInt(word, 1));
+                remaining.AddIncoming([ LLVMValueRef.CreateConstInt(word, 8192), count ], [ start, next ], 2);
+                builder.BuildCondBr(builder.BuildIsNull(count), request, poll);
+                builder.PositionAtEnd(request);
+                // Selection wins immediately or observes the park request and
+                // issues a wake. Never overwrite an already selected waiter.
+                LLVMValueRef pair = LLVM.BuildAtomicCmpXchg(builder, ready, zero, parking, LLVMAtomicOrdering.LLVMAtomicOrderingMonotonic, LLVMAtomicOrdering.LLVMAtomicOrderingMonotonic, 0);
+                builder.BuildCondBr(builder.BuildExtractValue(pair, 1), park, reacquire);
+                builder.PositionAtEnd(park);
+            }
+
             void BindWait(LLVMValueRef hook) {
                 if (hook.Handle == 0) {
                     return;
+                }
+                if (observe && hook.FirstUse.Handle != 0 && hook.FirstUse.NextUse.Handle != 0) {
+                    hook.AddAttributeAtIndex(LLVMAttributeIndex.LLVMAttributeFunctionIndex, context.CreateEnumAttribute("noinline", 0));
                 }
                 hook.Linkage = LLVMLinkage.LLVMInternalLinkage;
                 builder.PositionAtEnd(context.AppendBasicBlock(hook, "entry"));
@@ -331,7 +373,9 @@ namespace Catalyst.CCSC.Backend {
                 LLVMValueRef node = builder.BuildAlloca(record);
                 builder.BuildStore(node, node);
                 LLVMValueRef ready = Slot(node, 1);
-                builder.BuildStore(zero, ready);
+                if (!observe) {
+                    builder.BuildStore(zero, ready);
+                }
                 if (windows) {
                     builder.BuildStore(nil, Slot(node, 2));
                 }
@@ -346,6 +390,11 @@ namespace Catalyst.CCSC.Backend {
                 if (windows) {
                     Native("SleepConditionVariableSRW", word, Slot(node, 2), gate, LLVMValueRef.CreateConstInt(word, uint.MaxValue), zero);
                 } else {
+                    // Re-arm only while holding the gate, before publishing
+                    // the record or retrying an unselected wake.
+                    if (observe) {
+                        builder.BuildStore(zero, ready);
+                    }
                     builder.BuildCall2(exit.GlobalValueType, exit, [ gate ]);
                     // Compare and park closes the unlock/notification race.
                     // A bounded kernel wait allows recovery even on a missed
@@ -353,11 +402,21 @@ namespace Catalyst.CCSC.Backend {
                     if (linux) {
                         Futex(ready, false, 0);
                     } else {
-                        Native("os_sync_wait_on_address_with_timeout", word, ready, LLVMValueRef.CreateConstNull(context.Int64Type), LLVMValueRef.CreateConstInt(context.Int64Type, 4), zero, LLVMValueRef.CreateConstInt(word, 32), LLVMValueRef.CreateConstInt(context.Int64Type, 1000000000));
+                        LLVMBasicBlockRef reacquire = default;
+                        if (observe) {
+                            reacquire = context.AppendBasicBlock(hook, "reacquire");
+                            Observe(hook, ready, reacquire);
+                        }
+                        LLVMValueRef expected = LLVMValueRef.CreateConstInt(context.Int64Type, observe ? 2u : 0u);
+                        Native("os_sync_wait_on_address_with_timeout", word, ready, expected, LLVMValueRef.CreateConstInt(context.Int64Type, 4), zero, LLVMValueRef.CreateConstInt(word, 32), LLVMValueRef.CreateConstInt(context.Int64Type, 1000000000));
+                        if (observe) {
+                            builder.BuildBr(reacquire);
+                            builder.PositionAtEnd(reacquire);
+                        }
                     }
                     builder.BuildCall2(enter.GlobalValueType, enter, [ gate ]);
                 }
-                builder.BuildCondBr(builder.BuildIsNull(builder.BuildLoad2(word, ready)), sleep, done);
+                builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, builder.BuildLoad2(word, ready), selected), done, sleep);
                 builder.PositionAtEnd(done);
                 builder.BuildRet(LLVMValueRef.CreateConstInt(context.Int1Type, 1));
             }
@@ -368,6 +427,11 @@ namespace Catalyst.CCSC.Backend {
                 }
                 hook.Linkage = LLVMLinkage.LLVMInternalLinkage;
                 builder.PositionAtEnd(context.AppendBasicBlock(hook, "entry"));
+                if (waitHook.Handle == 0) {
+                    // The only waits may have been in dead internal methods.
+                    builder.BuildRetVoid();
+                    return;
+                }
                 LLVMValueRef queue = Slot(hook.GetParam(0), 1);
                 LLVMBasicBlockRef check = context.AppendBasicBlock(hook, "check");
                 LLVMBasicBlockRef wake = context.AppendBasicBlock(hook, "wake");
@@ -381,9 +445,16 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildStore(builder.BuildLoad2(pointer, head), tail);
                 builder.BuildStore(builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, head, tail), nil, tail), queue);
                 LLVMValueRef ready = Slot(head, 1);
-                LLVMValueRef selected = builder.BuildStore(LLVMValueRef.CreateConstInt(word, 1), ready);
-                selected.Alignment = 4;
-                selected.Ordering = LLVMAtomicOrdering.LLVMAtomicOrderingRelease;
+                if (observe) {
+                    LLVMBasicBlockRef notify = context.AppendBasicBlock(hook, "notify");
+                    LLVMValueRef old = LLVM.BuildAtomicRMW(builder, LLVMAtomicRMWBinOp.LLVMAtomicRMWBinOpXchg, ready, selected, LLVMAtomicOrdering.LLVMAtomicOrderingRelease, 0);
+                    builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, old, parking), notify, all ? check : done);
+                    builder.PositionAtEnd(notify);
+                } else {
+                    LLVMValueRef store = builder.BuildStore(selected, ready);
+                    store.Alignment = 4;
+                    store.Ordering = LLVMAtomicOrdering.LLVMAtomicOrderingRelease;
+                }
                 if (windows) {
                     Native("WakeConditionVariable", context.VoidType, Slot(head, 2));
                 } else if (linux) {
