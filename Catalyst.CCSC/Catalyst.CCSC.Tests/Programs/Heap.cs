@@ -32,6 +32,69 @@ public static class Heap {
         return head;
     }
 
+    [CCSC.NativeExport("heap_local_pair")]
+    public static int LocalPair(int n) {
+        HeapNode? first = null;
+        for (int i = 0; i < n; i++) {
+            first = new HeapNode { Next = first, Value = i };
+        }
+        int sum = Sum(first);
+        HeapNode? second = null;
+        for (int j = 0; j < n; j++) {
+            second = new HeapNode { Next = second, Value = j };
+        }
+        return sum + Sum(second);
+    }
+
+    [CCSC.NativeExport("heap_sequence")]
+    public static int Sequence(int n, int mode) {
+        HeapNode? first = BuildExact(n);
+        HeapNode? alias = first;
+        if (mode < 0) {
+            return Sum(alias);
+        }
+        if (alias != null && mode != 0) {
+            alias = alias.Next;
+        }
+        first = null;
+        int sum = Sum(alias);
+        HeapNode? second = BuildExact(n);
+        sum += Sum(second);
+        return sum + Sum(BuildExact(n));
+    }
+
+    [CCSC.NativeExport("heap_overlap")]
+    public static int Overlap(int n) {
+        HeapNode? first = BuildExact(n);
+        HeapNode? alias = first;
+        first = BuildExact(n);
+        return Sum(alias) + Sum(first);
+    }
+
+    [CCSC.NativeExport("heap_stream_pair")]
+    public static int StreamPair(int n) {
+        int sum = Sum(Build(n));
+        return sum + Sum(Build(n));
+    }
+
+    [CCSC.NativeExport("heap_batches")]
+    public static int Batches(int n, int rounds) {
+        HeapNode? saved = BuildExact(n);
+        int sum = 0;
+        while (rounds-- > 0) {
+            HeapNode? current = BuildExact(n);
+            HeapNode? view = current;
+            if ((rounds & 3) == 1) {
+                continue;
+            }
+            if (view != null && rounds == 2) {
+                break;
+            }
+            sum += Sum(view);
+        }
+        return sum + Sum(saved);
+    }
+
     [CCSC.NativeExport("heap_received")]
     public static int Received(int n) {
         HeapNode? left = Build(n);

@@ -1172,8 +1172,74 @@ dotnet run --project $p -c Release --no-build
 & "$p/VerifyDispatch.ps1" -OutputDirectory $d
 ```
 
-### Design still requiring approval
+### Ownership decision
 
-A possible first explicit release operation is `CCSC.Memory.Destroy(ref owner)` on a by-value local class root. This is a proposal only. The compiler would require a unique ownership proof, including the complete reachable generation and any embedded copies. A borrow cannot destroy or transfer ownership. A fresh factory result transfers to its receiving owner. Reject outstanding independent aliases, external incoming edges, active workers, held monitors, outstanding waiters, static storage and repeated release. Permit a closed cycle only as one proven private group. Clear the owner, invalidate its previous generation and require assignment before reuse. Reject uncertain cases at compile time. An eligible frame release ends liveness, and an independently releasable owner invokes existing native release machinery once. A shared arena cannot be partially freed. No header, runtime ownership check, finalizer or failure channel is proposed. Keep existing provider failure semantics. Alternatives include retaining scope reclamation alone or specifying explicit resource cleanup methods separately from storage release.
+Phase 9B supersedes the proposed explicit destruction API. Ordinary object storage is reclaimed automatically within the supported ownership model. External resources have separate cleanup semantics.
 
-The ordinary subset is ready for Phase 10 design. Virtual layout, dispatch effects, independent destruction and post-release rules need owner decisions. No inheritance, general runtime casts, interface dispatch, suspensions or shared reclamation were introduced. Conservative null, publication and lifetime checks still reject some safe programs. General Phase 9 acceptance remains open.
+## Phase 9B — compiler-directed automatic reclamation
+
+### Design and audit
+
+The owner approved automatic storage reclamation for supported ordinary objects. Programmers construct and share objects with C# expressions. The compiler keeps an explicit owner for each materialized allocation group. It can assign that responsibility to an invocation, a caller destination, a receiving loop iteration or a local region. No release syntax, ownership annotations, global bookkeeping, runtime object headers, general reference counting, new provider or tracing collector were added.
+
+The baseline at `d67fb80` already used fixed-point reference and write summaries, scalar replacement, frame slot reuse, hidden result destinations, collective dynamic regions, independent node domains and joined worker contexts. Three conservative restrictions stood out. Extracting a known fresh child lost its precise origin. Unrelated outer references prevented iteration-local factory calls. Independent chains could all remain allocated until exit despite disjoint live intervals.
+
+A private object initializer with a proven fresh field can now forward the child directly to the caller. Replacing or exposing the parent invalidates the proof. Returning a borrowed input or a fresh object on different branches retains the existing selected-pointer convention. The planner follows each eligible dynamic group through reference copies, reassignments, conditional expressions, interior links and calls to its last complete consuming statement. An internal link created within the same group does not extend the group's lifetime. A visited binding set terminates cyclic alias exploration. Rebinding alone does not retire an owner.
+
+An early end is scheduled only at an outermost statement boundary with subsequent calls or loops. Prior returns still release their own active groups after evaluating results. Later returns omit the retired group. Exact storage uses a single conditional release without an extra loop block. Growing regions release their blocks iteratively. A loop can now consume a fresh transferred result alongside an unrelated outer graph when all derived aliases stay inside the iteration. Break, continue, fallthrough and return use existing cleanup edges. Unknown escapes still require a broader valid lifetime or a diagnostic.
+
+### Verification
+
+Apple M4 Max, macOS 27.2.1 ARM64, .NET SDK 11.0.101, LLVM 23.1.6, Apple Clang 21.0.0. Release builds passed cleanly. NativeAOT published with the existing trimming and debug-map warnings. Baseline 258 passed, final 266 passed, zero failures, three Windows executable skips in both. Six optimization levels ran the new six-method Roslyn differential with 133 input pairs per method. The dynamic differential included four more operations on 4096 seeded inputs per level. A changed initializer and a surviving loop interior are negative cases.
+
+All 26 portable modules assembled and verified, including O2 verification with 32- and 64-bit pointer layouts and 78 objects across i386 Linux, x64 Linux and x64 Windows. Target-bound dispatch also emitted Darwin ARM64, Linux ARM64, Linux x64 and Windows x64 objects. Only Darwin ARM64 ran natively.
+
+Guarded O0 and O2 heap runs covered lengths 1–4096, two counter faults and 155 deterministic allocation failures each. Three new faults interrupted successive acquisitions and checked that prior groups were already released. The normal-path checks match every release to a live allocation, verify guard bytes, poison the retiring payload and require zero retained bytes. A separate Clang O1 AddressSanitizer run instrumented all 102 generated heap verification definitions and the C provider. Dispatch passed normal O2, AddressSanitizer O1 and ThreadSanitizer O1 checks with 387 joins each, balanced lock and waiter accounting and both expected fault traps. No sanitizer findings were reported. These checks cover the exercised paths. The existing non-returning failure policy does not unwind normal owners.
+
+### Reclamation measurements
+
+Payload bytes exclude allocator overhead and instrumentation. At 4096 nodes per chain, the following cases kept the same total allocations and releases before and after. The overlapping case deliberately reads the earlier chain through an alias after replacement.
+
+| Case | Logical nodes | Acquires / releases | Total bytes | Peak before | Peak after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three successive exact factory results | 12288 | 3 / 3 | 294912 | 294912 | 98304 |
+| Two overlapping exact results | 8192 | 2 / 2 | 196608 | 196608 | 196608 |
+| Two successive growing results | 8192 | 26 / 26 | 393376 | 393376 | 196688 |
+
+Two local exact chains also peaked at one 98304-byte block. The new loop case retains one outer graph across break and continue. From 16 to 65536 requested rounds, peak live storage stayed at two blocks and 768 bytes. At the longest run it constructed 1048560 logical nodes, requested 25165440 bytes across 65535 acquisitions and released all 65535. At 1048576 iterations the original unique, shared and cyclic domains still peaked at 416, 272 and 224 bytes with 26, 16 and 7 matched calls respectively.
+
+### Native results
+
+The common sequential graph benchmark used published O2 objects and `cc -O2 '-Wl,-dead_strip'`. Five alternating runs per compiler, each with one warmup and seven measured CPU-time trials of 256 calls constructing three 4096-node chains, gave medians of 1.475 and 1.104 ns/node. Checksums matched. This improvement is specific to the measured sequential workload. The O2 probe module shrank from 3372 to 3320 bytes of text and 4328 to 4272 object bytes. Its sequence function's stack frame shrank from 80 to 64 bytes. Both linked executables occupied 33752 bytes. Only malloc and free were imported by the object, with atoi, clock and printf added by the harness.
+
+Recompiling the original 25 programs gave identical native objects at O1, O2, O3, Os and Oz. At O0 only Heap, HeapExtent and MemberHistory changed, reducing text by 28, 4 and 4 bytes respectively. Classes.cs retained 220 bytes of O2 text and zero undefined symbols. Primitive, struct, class and forwarded factory additions still use an add and return, alias return uses four bytes, and distinct empty identities use eight bytes. Automatic.cs had 164 bytes of O2 text and zero imports. Two extracted children with an increment reduced to two adds and a return. The mixed borrowed/fresh mutation still used a 16-byte frame.
+
+The Phase 9 arithmetic harness gave final medians of 0.771, 0.772, 0.770, 0.772 and 0.775 ns/call for primitive, struct, class, factory and C respectively. Median cold process invocation time for the published compiler remained 0.04 seconds at 0.01-second resolution. Five repeated HeapBench runs at length 32768 gave exact/streaming medians of 1.240/1.336 before, 1.213/1.347 after and 1.243/1.271 ns/node in C. Unique/shared/cyclic medians were 1.410/2.000/3.507 before and 1.441/2.002/3.509 ns per iteration after. Five repeated 1048576-message dispatch runs measured 182.21 to 189.85 ns per handoff, 7.24 to 6.65 ns per increment and 113.38 to 118.35 ns per queued item. The optimized code for these controls was identical. Timing variation does not establish a change in compiler performance or synchronization cost.
+
+### Reproducing the sequential comparison
+
+Use the Phase 9 Release verification commands above with the current test sources. For the comparison use the same probe with both published compilers. The two omitted methods are additional verification cases, including the batch lifetime that the baseline rejects. The complete suite uses the full file.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$c = 'artifacts/publish/Catalyst.CCSC/release/ccsc'
+$d = 'artifacts/phase9b/reproduce'
+New-Item -ItemType Directory -Force $d | Out-Null
+$heap = (Get-Content -Raw "$p/Programs/Heap.cs").Replace("`r", "")
+$heap = $heap -replace '(?s)    \[CCSC.NativeExport\("heap_local_pair"\).*?(?=    \[CCSC.NativeExport\("heap_sequence"\))', ''
+$heap = $heap -replace '(?s)    \[CCSC.NativeExport\("heap_batches"\).*?(?=    \[CCSC.NativeExport\("heap_received"\))', ''
+[System.IO.File]::WriteAllText("$d/Heap.cs", $heap)
+& $c "$d/Heap.cs" -O2 --emit-ir "$d/probe.ll" -o "$d/probe.o"
+cc -O2 '-Wl,-dead_strip' -DAUTOMATIC "$p/Programs/HeapBench.c" "$d/probe.o" -o "$d/sequential"
+& "$d/sequential" 4096
+```
+
+### Remaining boundaries
+
+A non-replayable chain with unbounded retained input genuinely needs growing storage. Arbitrary pointer retention and concurrent mutation cannot be inferred from an opaque call. The outermost-statement restriction, conservative handling of embedded holders, unresolved alias merges and limited dynamic factory transfers are implementation limits. Richer field summaries, path-specific liveness and tighter bounds on surviving generations could remove more diagnostics. Some safe programs still need a guarded local or a clearer borrowing boundary. No supported ordinary object requires programmer-written release.
+
+A join ends one worker's access, while other workers, aliases and waiters may still observe the object. Keep shared storage stable through every required completion. Early group release excludes worker participation. General cross-thread retirement and mutable publication remain unsupported. A future suspension would need a separate live set and durable ownership until completion, without burdening synchronous paths.
+
+For native resources, a future approved `using` statement or declaration could bind a supported Dispose pattern through Roslyn, evaluate the resource once and emit reverse-order cleanup at lexical exits including returns and loop branches. Resource sharing, failure semantics and any interface or unwinding requirements need separate decisions. Last memory use cannot determine when to close an external handle.
+
+Ready for Phase 10 design within the existing ordinary class subset. Stabilize broader escape and publication proofs before allowing virtual calls to participate in early release. Virtual layout, dispatch effects, resource cleanup, shared reclamation and permanent exhaustion behavior remain owner decisions.

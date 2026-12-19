@@ -515,6 +515,17 @@ namespace Catalyst.CCSC.Backend {
             }
         }
 
+        private void EndRegion(IOperation site) {
+            // The planner only schedules outermost statements. Earlier returns
+            // already emitted cleanup, and later paths cannot revisit this site.
+            (LLVMValueRef head, ObjectPlan.Backing storage) = _dynamic.TryGetValue(site, out DynamicStorage? region)
+                ? (region.Head, region.Plan.Storage) : (_objectStorage[site], _plan.Received[site]);
+            if (builder.InsertBlock.Terminator.Handle == 0) {
+                ReleaseBlocks(head, storage);
+            }
+            _ownedBlocks.Remove((head, storage));
+        }
+
         private void ReleaseRegions() {
             foreach ((LLVMValueRef head, ObjectPlan.Backing storage) in _ownedBlocks) {
                 ReleaseBlocks(head, storage);
@@ -532,9 +543,12 @@ namespace Catalyst.CCSC.Backend {
         private void ReleaseBlocks(LLVMValueRef head, ObjectPlan.Backing storage) {
             bool growing = storage == ObjectPlan.Backing.Growing;
             LLVMValueRef empty = LLVMValueRef.CreateConstNull(Pointer);
-            LLVMBasicBlockRef test = Block("heap.test"), release = Block("heap.release"), done = Block("heap.done");
-            builder.BuildBr(test);
-            builder.PositionAtEnd(test);
+            LLVMBasicBlockRef test = growing ? Block("heap.test") : builder.InsertBlock;
+            LLVMBasicBlockRef release = Block("heap.release"), done = Block("heap.done");
+            if (growing) {
+                builder.BuildBr(test);
+                builder.PositionAtEnd(test);
+            }
             LLVMValueRef block = Load(Pointer, head);
             builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, block, empty), done, release);
             builder.PositionAtEnd(release);

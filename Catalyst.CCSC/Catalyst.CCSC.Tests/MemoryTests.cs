@@ -120,6 +120,21 @@ namespace Catalyst.CCSC.Tests {
             }
         }
 
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task InferredLifetimesMatchRoslyn(string optimization) {
+            await CompareValues("Automatic", optimization, [ "Extract", "Select", "Replace", "Share", "Recurse", "Cycle" ]);
+            string ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.DoesNotContain("ccsc.heap", ir);
+            Assert.DoesNotContain("ccsc.monitor", ir);
+            Assert.Contains("define internal void @\"ccsc.Automatic.Child$", ir);
+        }
+
         private async Task CompareValues(string program, string optimization, string[] names) {
             string source = ProgramFile(program + ".cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
@@ -772,6 +787,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { public C item; } class C { int x; static int F(){S a=default; S b=a; a.item=new C(); return b.item.x;} }", "non-null", "CCSC1002")]
         [DataRow("struct S { public C item; } class C { int x; static int F(bool flag){S a=default; if(flag){a.item=new C();} return a.item.x;} }", "non-null", "CCSC1002")]
         [DataRow("class C { C child; int x; static int F(){C a=new(){child=new()}; C b=a; b.child=null; return a.child.x;} }", "non-null", "CCSC1002")]
+        [DataRow("class C { C next; int n; static C Child(bool b){C p=new(){next=new()};if(b)p.next=null;return p.next;} static int F()=>Child(true).n; }", "non-null", "CCSC1002")]
+        [DataRow("class C { C next; static C Build(int n){C h=null;while(n-->0)h=new C{next=h};return h;} static bool F(int n){C saved=null;while(n-->0){C x=Build(n);if(x!=null)saved=x.next;}return saved==null;} }", "single receiving lifetime", "CCSC1002")]
         [DataRow("class C { int value; static int Bad() { C a = null; return a!.value; } }", "non-null", "CCSC1002")]
         [DataRow("class C { C next; static void Bad(int n) { C a = null; for (int i=0;i<4;i++) { i=n; a=new C {next=a}; } } }", "Cannot bound", "CCSC1002")]
         [DataRow("class C { int x; static int Read() { C a = null; return a.x; } }", "non-null", "CCSC1002")]
@@ -1151,6 +1168,7 @@ namespace Catalyst.CCSC.Tests {
                 public static class HeapOracle {
                     public static int[] Run(int n, uint seed) => [
                         Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n),
+                        Heap.Sequence(n, (int)(seed % 3) - 1), Heap.Overlap(n), Heap.StreamPair(n), Heap.Batches(n, (int)(seed & 7)),
                         Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed),
                         Integration.Many(n, seed), Integration.Dag(n, seed), Integration.Graph(n, seed), Integration.Mixed(n, seed),
                         Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed)
@@ -1176,6 +1194,7 @@ namespace Catalyst.CCSC.Tests {
                 #include <pthread.h>
                 #define WORKER void *
                 #endif
+                extern int heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
                 extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
                 extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
                 extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
@@ -1193,7 +1212,7 @@ namespace Catalyst.CCSC.Tests {
                     for (int i=0;i<4096;i++) {
                         seed = seed * 1664525u + 1013904223u;
                         int n = (int)((seed >> 8) % 524) - 8;
-                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed));
+                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed));
                     }
                 #ifdef _WIN32
                     HANDLE threads[4];

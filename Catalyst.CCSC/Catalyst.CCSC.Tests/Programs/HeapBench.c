@@ -142,7 +142,26 @@ extern int heap_exact(int), heap_stream(int);
 extern int heap_exact(int);
 #endif
 
-#if defined(INTEGRATION) || defined(INDEPENDENT)
+#if defined(AUTOMATIC)
+extern int heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int);
+
+int main(int argc, char **argv) {
+    int n = argc == 2 ? atoi(argv[1]) : 4096;
+    if (n < 1 || n > 32768) return 1;
+    unsigned sum = (unsigned)n * (n - 1) / 2;
+    for (int trial = 0; trial <= 7; trial++) {
+        unsigned result = 0;
+        clock_t start = clock();
+        for (int i = 0; i < 256; i++) {
+            result += (unsigned)heap_sequence(n, i & 1);
+        }
+        double ns = 1e9 * (clock() - start) / CLOCKS_PER_SEC / (768.0 * n);
+        if (result != 768u * sum - 128u * (n - 1)) return 2;
+        if (trial) printf("sequence %.3f ns/node %u\n", ns, result);
+    }
+    return (unsigned)heap_overlap(n) != 2 * sum || (unsigned)heap_stream_pair(n) != 2 * sum;
+}
+#elif defined(INTEGRATION) || defined(INDEPENDENT)
 #if defined(INTEGRATION) && !defined(REFERENCE_C)
 extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
 #endif

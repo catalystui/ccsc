@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <time.h>
 
+extern int heap_local_pair(int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
 extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
 
@@ -21,7 +22,8 @@ typedef struct {
 
 static Block live[256];
 static int acquired, released, fail_at, counter_fault;
-static size_t requested, peak;
+static size_t requested, peak, total;
+static int peak_blocks;
 static jmp_buf failure;
 static unsigned events[7], visited, kept, dropped, expected[4096][2];
 static int model, sweeping;
@@ -103,6 +105,8 @@ void *test_acquire(uint64_t bytes) {
         live[i].data = base + 16;
         live[i].bytes = (size_t)bytes;
         requested += (size_t)bytes;
+        total += (size_t)bytes;
+        if (acquired - released > peak_blocks) peak_blocks = acquired - released;
         if (requested > peak) peak = requested;
         return live[i].data;
     }
@@ -118,6 +122,8 @@ void test_release(void *address) {
             assert(base[j] == 0xa5 && base[16 + live[i].bytes + j] == 0xa5);
         }
         requested -= live[i].bytes;
+        volatile unsigned char *retired = live[i].data;
+        for (size_t j = 0; j < live[i].bytes; j++) retired[j] = 0xdd;
         live[i].data = NULL;
         released++;
         free(base);
@@ -134,7 +140,8 @@ void test_failure(void) {
 static void check(int count) {
     assert(!requested && acquired == released && acquired == count);
     acquired = released = 0;
-    peak = 0;
+    peak = total = 0;
+    peak_blocks = 0;
 }
 
 extern int Stress(int, int), HistorySum(int);
@@ -164,6 +171,18 @@ int main(void) {
         check(1);
         assert(heap_exact(n) == sum && peak == 24u * n);
         check(1);
+        assert(heap_local_pair(n) == 2 * sum && peak == 24u * n && total == 48u * n);
+        check(2);
+        assert(heap_sequence(n, -1) == sum && peak == 24u * n);
+        check(1);
+        assert(heap_sequence(n, 1) == 3 * sum - (n - 1));
+        assert(peak == 24u * n && total == 72u * n && peak_blocks == 1);
+        check(3);
+        assert(heap_overlap(n) == 2 * sum && peak == 48u * n && peak_blocks == 2);
+        check(2);
+        assert(heap_stream_pair(n) == 2 * sum && peak == 24u * ((1u << blocks) - 1) + 8u * blocks);
+        assert(total == 2 * peak && peak_blocks == blocks);
+        check(2 * blocks);
         assert(heap_shared(n) == sum + 7);
         check(1);
         assert(heap_stream(n) == sum);
@@ -176,6 +195,16 @@ int main(void) {
         (void) heap_graph(n, n);
         assert(acquired > 0 && acquired <= blocks);
         check(acquired);
+    }
+    for (int rounds = 16; rounds <= 65536; rounds *= 16) {
+        int consumed = 1;
+        for (int i = rounds - 1; i > 2; i--) {
+            if ((i & 3) != 1) consumed++;
+        }
+        assert(heap_batches(16, rounds) == 120 * consumed);
+        printf("batches %d: %d calls, %d releases, %zu allocated, %zu peak bytes\n", rounds, acquired, released, total, peak);
+        assert(peak_blocks == 2 && peak == 768 && total == 384u * (rounds - 1));
+        check(rounds - 1);
     }
     /* Sample live requests inside every acquisition, before any exit cleanup.
        A million iterations must fit the same envelopes as a short run. */
@@ -247,6 +276,15 @@ int main(void) {
     assert(acquired == 1 && !released && !requested);
     acquired = 0;
     int failures = 1;
+    for (fail_at = 1; fail_at <= 3; fail_at++) {
+        if (setjmp(failure) == 0) {
+            (void)heap_sequence(32, 1);
+            abort();
+        }
+        assert(!requested && released == acquired - 1);
+        acquired = released = 0;
+        failures++;
+    }
     for (size_t scenario = 0; scenario <= sizeof(cases)/sizeof(*cases); scenario++) {
         for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++) {
             if (setjmp(failure) == 0) {

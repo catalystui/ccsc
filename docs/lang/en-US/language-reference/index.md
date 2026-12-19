@@ -82,6 +82,10 @@ Native imports remain available for explicitly managed raw storage. Supported so
 
 ### Compiler-directed object storage
 
+Write ordinary C# construction and assignment. CCSC infers when supported object storage can be eliminated, reused or released. A variable can remain in scope after its last use. Conversely, a copied reference can keep an object live after its first variable has been reassigned. Ordinary object storage needs no manual release.
+
+This rule covers storage created by the compiler. Applications remain responsible for native resources, including handles and memory acquired through explicit imports. Last use never calls a method named `Dispose`. Raw pointers still require valid storage and caller-established lifetimes.
+
 Ordinary and sealed source classes can have primitive, struct and nullable source-class fields, instance constructors with optional `this(...)` delegation, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
 
 ```csharp
@@ -185,6 +189,10 @@ The reverse-stream example above can use a growing region when the chain stays w
 - A zero-based unit-step loop with a proven invariant runtime count can acquire one contiguous range on the first construction. Its induction variable indexes the slots. A skipped loop acquires nothing. A conditional construction or early exit can leave reserved slots unused.
 - An incrementally constructed chain can acquire additional blocks as it grows. Existing nodes retain their addresses. Objects with several aliases or cyclic links share the owning region's lifetime. Dropping the last alias does not immediately return a slot.
 - An internal factory can transfer a supported single-site chain to a caller. The factory prepends to one local and the caller receives a distinct owner for each supported call site. Interior references may remain live after a root is reassigned. Direct return chains can forward compatible destinations, including recursive forwarding with a concrete factory. A loop may receive fresh results when all aliases are confined to an iteration. It may also replace a single surviving owner with the result of a static factory taking scalar arguments. The old graph remains valid during argument evaluation and construction. A second surviving alias can prevent this optimization and cause a diagnostic.
+
+For example, a factory can return `parent.Item` directly when a private parent initializes that field with a fresh child and the field cannot be replaced. The caller can supply storage for just the child. An alias that could replace the field prevents this proof.
+
+A local or received region can end after the last outermost statement that uses its graph. For example, after `int total = Sum(first);`, CCSC can release the first chain before building the next one if no surviving reference can observe it. Keeping an interior link for later use keeps the whole group alive. A loop can consume a new graph each iteration while an unrelated graph stays live outside the loop.
 
 A receiving iteration releases its blocks on fallthrough, continue or break. Normal method exit releases any remaining owned blocks after evaluating the return expression. It can borrow objects backed by longer-lived storage. No per-node retain or release is needed. Recursive calls and independent threads use separate ownership state. The implementation does not support arbitrary independent lifetimes, mutable publication to other threads or tracing of general growing graphs. Long-lived invocations may retain disconnected nodes until exit.
 

@@ -101,6 +101,7 @@ namespace Catalyst.CCSC.Frontend {
         // for its owner cell. The normal result is the selected object pointer.
         internal Region? Transferred;
         internal readonly HashSet<IInvocationOperation> Replacements = [];
+        internal readonly Dictionary<IOperation, List<IOperation>> ReleaseAfter = [];
         internal readonly Dictionary<ILoopOperation, List<IInvocationOperation>> RepeatedReceivers = [];
 
         internal enum Retirement { Unique, Counted, Trace }
@@ -657,6 +658,12 @@ namespace Catalyst.CCSC.Frontend {
                         if (field.Field.IsStatic) {
                             return new() { Static = true };
                         }
+                        // An exclusively initialized field can name a fresh child
+                        // directly. Preserve the child's origin across factory calls.
+                        if (SourceCompiler.IsObject(field.Instance?.Type) && SourceCompiler.IsObject(field.Type) &&
+                            InitialSource(field) is { } source && ConstructionValue(source) is IObjectCreationOperation child) {
+                            return new() { Sites = { child } };
+                        }
                         return ReadMember(Value(Receiver(field)), field);
                     case ILocalReferenceOperation l:
                         return _reads.TryGetValue(l.Syntax, out Origins? local) ? local : Binding(l.Local);
@@ -747,7 +754,7 @@ namespace Catalyst.CCSC.Frontend {
             // A complete value copy preserves a definitely initialized field.
             // Walk back through value copies to the write that initialized this
             // field. A class holder also requires exclusive access to its fields.
-            private bool InitializedField(IFieldReferenceOperation read) {
+            private IOperation? InitialSource(IFieldReferenceOperation read) {
                 IOperation? value = read.Instance;
                 bool reference = SourceCompiler.IsObject(value?.Type);
                 HashSet<ILocalSymbol> visited = new(SymbolEqualityComparer.Default);
@@ -772,32 +779,27 @@ namespace Catalyst.CCSC.Frontend {
                         }
                         if (use.Parent is not IFieldReferenceOperation field ||
                             field.Parent is IAssignmentOperation assignment && assignment.Target == field ||
+                            field.Parent is IIncrementOrDecrementOperation ||
                             field.Parent is IArgumentOperation { Parameter.RefKind: not RefKind.None } or IAddressOfOperation or IVariableInitializerOperation { Parent: IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } }) {
-                            return false;
+                            return null;
                         }
                     }
                     if (initialization != null) {
-                        return Fresh(initialization.Value);
+                        return initialization.Value;
                     }
                     value = source;
                 }
                 if (value == null || ConstructionValue(value) is not IObjectCreationOperation { Initializer: { } initializer } creation ||
                     reference && (creation.Constructor == null || summaries.ContainsKey(creation.Constructor) ||
                         initializer.Initializers.Any(op => op is not ISimpleAssignmentOperation { Target: IFieldReferenceOperation }))) {
-                    return false;
+                    return null;
                 }
                 foreach (ISimpleAssignmentOperation write in initializer.Initializers.OfType<ISimpleAssignmentOperation>()) {
                     if (write.Target is IFieldReferenceOperation target && SymbolEqualityComparer.Default.Equals(target.Field, read.Field)) {
-                        return Fresh(write.Value);
+                        return write.Value;
                     }
                 }
-                return false;
-
-                bool Fresh(IOperation expression) {
-                    Origins input = Value(expression);
-                    return !input.Unknown && !input.Null && !input.Interior && input.Arguments.Count == 0 &&
-                        (input.Static || input.Sites.Count != 0 && input.Sites.All(site => site is IObjectCreationOperation));
-                }
+                return null;
             }
 
             private HashSet<SyntaxNode>? _guarded;
@@ -824,8 +826,12 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             internal bool MayBeNull(IOperation op) {
-                if (op is IFieldReferenceOperation field && field.Instance != null && InitializedField(field)) {
-                    return false;
+                if (op is IFieldReferenceOperation field && field.Instance != null && InitialSource(field) is { } expression) {
+                    Origins input = Value(expression);
+                    if (!input.Unknown && !input.Null && !input.Interior && input.Arguments.Count == 0 &&
+                        (input.Static || input.Sites.Count != 0 && input.Sites.All(site => site is IObjectCreationOperation))) {
+                        return false;
+                    }
                 }
                 Origins v = Value(op);
                 return v.Null || v.Interior || v.Unknown || v.Arguments.Any(i => i >= 0 && (_nullableInputs.Contains(i) || method.Symbol.Parameters[i].NullableAnnotation == NullableAnnotation.Annotated));
@@ -1563,11 +1569,12 @@ namespace Catalyst.CCSC.Frontend {
                             }
                             // A previous result may be retired before re-entry only
                             // when no local, parameter or field can carry it around.
-                            if (!loop.Body.Syntax.Span.Contains(call.Syntax.Span) || receiver.Captures.Count != 0 ||
-                                receiver.Operations.Any(op => op is IAddressOfOperation or IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } ||
+                            bool isolated = loop.Body.Syntax.Span.Contains(call.Syntax.Span) && receiver.Captures.Count == 0 &&
+                                !receiver.Operations.Any(op => op is IAddressOfOperation or IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } ||
                                     op is ISimpleAssignmentOperation { Target: IFieldReferenceOperation or IParameterReferenceOperation } write && SourceCompiler.IsObject(write.Target.Type) ||
                                     op is ILocalReferenceOperation local && SourceCompiler.IsObject(local.Type) &&
-                                    !loop.Body.Syntax.Span.Contains(local.Local.DeclaringSyntaxReferences[0].Span))) {
+                                    !loop.Body.Syntax.Span.Contains(local.Local.DeclaringSyntaxReferences[0].Span));
+                            if (!isolated && RegionEnd(call, loop.Body, receiver, plan) == null) {
                                 throw CompilationError.At(call.Syntax, "Cannot prove a single receiving lifetime for the dynamic factory result.", "CCSC1002");
                             }
                             if (!plan.RepeatedReceivers.TryGetValue(loop, out List<IInvocationOperation>? results)) {
@@ -1597,6 +1604,9 @@ namespace Catalyst.CCSC.Frontend {
             for (int i = 0; i < methods.Count; i++) {
                 ObjectPlan plan = plans[methods[i].Symbol];
                 PlanExecution(methods[i], flows[i], plan, forwarders);
+                if (methods[i].Body is { } body && plan.Workers.Count == 0 && (plan.Received.Count != 0 || plan.Regions.Count != 0)) {
+                    PlanRegionEnds(body, flows[i], plan);
+                }
                 if (forwarders.Count != 0) {
                     foreach (IInvocationOperation call in flows[i].Operations.OfType<IInvocationOperation>()) {
                         if (forwarders.Contains(call.TargetMethod) && !plan.ThreadCalls.ContainsKey(call)) {
@@ -2405,6 +2415,111 @@ namespace Catalyst.CCSC.Frontend {
                     }
                     locals.Add(local);
                 }
+            }
+        }
+
+        private static void PlanRegionEnds(IBlockOperation body, Flow flow, ObjectPlan plan) {
+            foreach (IInvocationOperation call in plan.Received.Keys.OfType<IInvocationOperation>()) {
+                if (EnclosingLoop(call) == null) {
+                    Schedule(call);
+                }
+            }
+            foreach ((IOperation site, Region region) in plan.Regions) {
+                if (region.Storage != Backing.Frame && region != plan.Transferred) {
+                    Schedule(site);
+                }
+            }
+
+            void Schedule(IOperation site) {
+                if (RegionEnd(site, body, flow, plan) is not { } last ||
+                    !flow.Operations.Any(op => op.Syntax.SpanStart >= last.Syntax.Span.End && op is IInvocationOperation or ILoopOperation)) {
+                    return;
+                }
+                if (!plan.ReleaseAfter.TryGetValue(last, out List<IOperation>? ends)) {
+                    plan.ReleaseAfter.Add(last, ends = []);
+                }
+                ends.Add(site);
+            }
+        }
+
+        // Bound an allocation group by the last complete statement that
+        // can observe it. Follow local copies and interior borrows, including
+        // calls returning references. A possible publication defeats the proof.
+        private static IOperation? RegionEnd(IOperation site, IOperation scope, Flow flow, ObjectPlan plan) {
+            if (scope is not IBlockOperation block || flow.HasHolders || flow.Captures.Count != 0 || plan.Domains.Count != 0 ||
+                plan.CallerSites.Contains(site) || flow.Operations.Any(op => op is IAddressOfOperation or IVariableDeclaratorOperation { Symbol.RefKind: not RefKind.None } ||
+                    op is IArgumentOperation { Parameter.RefKind: not RefKind.None } || op.Type is IPointerTypeSymbol)) {
+                return null;
+            }
+            HashSet<ILocalSymbol> aliases = new(SymbolEqualityComparer.Default);
+            Queue<IOperation> pending = new();
+            pending.Enqueue(site);
+            IOperation? last = null;
+            while (pending.TryDequeue(out IOperation? use)) {
+                IOperation statement = use;
+                while (statement.Parent != block) {
+                    if (statement.Parent == null) {
+                        return null;
+                    }
+                    statement = statement.Parent;
+                }
+                if (last == null || statement.Syntax.SpanStart > last.Syntax.SpanStart) {
+                    last = statement;
+                }
+                for (IOperation? parent = use.Parent; parent != null; parent = parent.Parent) {
+                    if (parent is IVariableInitializerOperation { Parent: IVariableDeclaratorOperation variable }) {
+                        if (!Follow(variable.Symbol)) {
+                            return null;
+                        }
+                        break;
+                    }
+                    if (parent is ISimpleAssignmentOperation assignment) {
+                        // Links within the same construction group need no
+                        // independent lifetime, even across loop iterations.
+                        if (assignment.Parent is IObjectOrCollectionInitializerOperation initializer && initializer.Parent == site) {
+                            break;
+                        }
+                        if (assignment.Target is not ILocalReferenceOperation target || !Follow(target.Local)) {
+                            return null;
+                        }
+                        continue;
+                    }
+                    if (parent is IExpressionStatementOperation or IIsPatternOperation ||
+                        parent is IBinaryOperation { OperatorMethod: null, OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals }) {
+                        break;
+                    }
+                    if (parent is IArgumentOperation { Parent: IInvocationOperation } or IConditionalOperation or IParenthesizedOperation or
+                        IConversionOperation { OperatorMethod: null }) {
+                        continue;
+                    }
+                    if (parent is not (IFieldReferenceOperation or IInvocationOperation) ||
+                        parent is IInvocationOperation { TargetMethod.RefKind: not RefKind.None }) {
+                        return null;
+                    }
+                    if (SourceCompiler.IsObjectScalar(parent.Type!) || parent.Type?.SpecialType == SpecialType.System_Void) {
+                        break;
+                    }
+                    if (!SourceCompiler.IsObject(parent.Type)) {
+                        return null;
+                    }
+                }
+            }
+            return last;
+
+            bool Follow(ILocalSymbol local) {
+                if (!block.Syntax.Span.Contains(local.DeclaringSyntaxReferences[0].Span) ||
+                    plan.Regions.Any(pair => pair.Key != site && pair.Value.Lifetime.Owners.Contains(local))) {
+                    return false;
+                }
+                if (aliases.Add(local)) {
+                    foreach (ILocalReferenceOperation read in flow.Operations.OfType<ILocalReferenceOperation>()) {
+                        if (SymbolEqualityComparer.Default.Equals(read.Local, local) &&
+                            !(read.Parent is ISimpleAssignmentOperation write && write.Target == read)) {
+                            pending.Enqueue(read);
+                        }
+                    }
+                }
+                return true;
             }
         }
 

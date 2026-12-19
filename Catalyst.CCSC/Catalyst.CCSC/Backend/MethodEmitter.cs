@@ -127,6 +127,11 @@ namespace Catalyst.CCSC.Backend {
                             builder.PositionAtEnd(context.AppendBasicBlock(function, "unreachable"));
                         }
                         Statement(child);
+                        if (_plan.ReleaseAfter.TryGetValue(child, out List<IOperation>? ends)) {
+                            foreach (IOperation site in ends) {
+                                EndRegion(site);
+                            }
+                        }
                     }
                     if (builder.InsertBlock.Terminator.Handle == 0) {
                         EndBindings(block);
