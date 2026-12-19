@@ -119,6 +119,60 @@ public static class Example {
 
 The [threading fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Threads.cs) also demonstrates recursive traversal, nested workers, independent results and shared atomic increments. See the [language restrictions](../language-reference/index.md#joined-workers) and [measurement commands](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#phase-675).
 
+### Sending work to a persistent worker
+
+The producer publishes one value at a time. The worker consumes it before accepting another. Both sides test the predicate while holding the same lock. The producer waits for the final acknowledgement before closing the channel.
+
+```csharp
+using System.Threading;
+
+internal sealed class Slot {
+    internal int Value;
+    internal int Total;
+    internal bool Full;
+    internal bool Closed;
+
+    internal void Consume() {
+        while (true) {
+            lock (this) {
+                while (!Full && !Closed) {
+                    Monitor.Wait(this);
+                }
+                if (Closed) return;
+                Total += Value;
+                Full = false;
+                Monitor.Pulse(this);
+            }
+        }
+    }
+}
+
+public static class Example {
+    public static int Sum(int n) {
+        Slot slot = new Slot();
+        Thread worker = new(slot.Consume);
+        worker.Start();
+        for (int i = 0; i < n; i++) {
+            lock (slot) {
+                while (slot.Full) Monitor.Wait(slot);
+                slot.Value = i;
+                slot.Full = true;
+                Monitor.Pulse(slot);
+            }
+        }
+        lock (slot) {
+            while (slot.Full) Monitor.Wait(slot);
+            slot.Closed = true;
+            Monitor.Pulse(slot);
+        }
+        worker.Join();
+        return slot.Total;
+    }
+}
+```
+
+[Dispatch.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Dispatch.cs) shows the other execution choices. `Choose` calls a bound method directly or starts a worker and joins on alternative branches. `Contend` combines lexical locking and conditional acquisition. `Broadcast` wakes multiple waiters. `Bounded` queues two values, checks FIFO delivery and either drains or cancels pending values before joining. See [target requirements](../compiler-reference/index.md#native-workers).
+
 ## Repository Examples and Tests
 
 The repository includes source programs demonstrating supported language features.

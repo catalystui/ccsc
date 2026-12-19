@@ -873,3 +873,145 @@ dotnet "$net/bin/Release/net11.0/osx-arm64/Bench.dll"
 ### Phase 9 assessment
 
 Ready for class design within the existing closed ownership model. Generalized class implementation still requires [owner decisions](docs/lang/en-US/assumptions/index.md#readiness-for-phase-9). A dynamic transfer repeated through a member or composed with another dynamic compound stage needs separate owner lifetime and retirement proofs. Unproven escapes, automatic static storage, runtime type initialization, checked failure behavior and composite native signatures remain outside this acceptance boundary.
+
+## Phase 6.75B
+
+The acceptance boundary is a closed worker group with finite storage lifetimes. [Language coverage](docs/lang/en-US/language-reference/index.md#joined-workers), [native providers](docs/lang/en-US/compiler-reference/index.md#native-workers) and [execution and retirement](docs/lang/en-US/assumptions/index.md#execution-publication-and-retirement) describe the contracts. This is partial coverage of generalized concurrency.
+
+### Execution and ownership
+
+- A fixed callback can run directly, including an instance method and a scalar result. A source `Start` still creates a thread. Separate branches can start or join when the analysis establishes a unique handle and mandatory completion. A worker may repeatedly service a caller's requests. Join establishes quiescence for the complete reachable borrow.
+- The caller owns the receiver and all monitor storage. Exclusive mutation can pass to a worker and back. Stable read sharing and monitor-protected mutation require no atomic owner count. Monitor protection follows the same receiver through nested value fields without embedded references. An atomic reference count would leave a race between acquiring a published pointer and its final release. Shared independent retirement, changing graph edges during overlap and atomic reference exchange remain unsupported.
+- [Dispatch.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Dispatch.cs) uses a persistent consumer, explicit predicates, one-slot handoff, a two-item FIFO, drain or cancel on close, and multiple waiters. The producer controls admission. Pending cancellation leaves the unconsumed suffix in the caller's buffer. Work already taken finishes under the lock. The example capacities belong to these programs. No compiler capacity or public scheduler was introduced.
+- NetCoreOLD's invocation caches, worker capture and ring admission motivated fixed bindings and separate publication. CATTRLIB's predicates and observer lifetime motivated explicit waiter selection before reuse. FDEFSPEC and FRELSPEC distinguish work, execution and routing conceptually. No conformance claim or runtime dependency follows. General posting, priorities and affinity routing need an owner-approved submission and completion contract. Native semaphores, events, parameterized callbacks, timed waits and general recursive monitors require additional lifetime, representation or failure proofs. No new terminal failure policy was added.
+
+### Verification
+
+Clean baseline `365f7ba` on main. Apple M4 Max, macOS 27.2.1 ARM64, SDK 11.0.101, LLVM 23.1.6 and Apple Clang 21.0.0. Both Release builds succeeded without warnings. Both NativeAOT compiler publications succeeded with Roslyn trimming and native debug information warnings. The suite went from 209 to 233 passes with zero failures and three Windows-only skips in each run. The existing Phase 8 differential checks remained enabled. New randomized inputs use seed 1847. The native test runner bounds each child process to 60 seconds.
+
+| Check | Evidence |
+| --- | --- |
+| Portable and host regression | All 138 IR files and 138 host objects from the 23 original programs were byte-identical across O0, O1, O2, O3, Os and Oz. The new program also compiled and executed at all six levels. |
+| Portability | 24 modules assembled and verified with both 32-bit and 64-bit integral-pointer layouts. 72 portable cross-objects for i386 Linux, x86-64 Linux and x86-64 Windows. Separate target-bound IR verified and compiled to objects for ARM64 Darwin, x86-64 Windows and both Linux 64-bit targets. Only macOS ARM64 ran natively. |
+| Heap | Existing O0 and O2 guarded runs each covered 4,096 lengths, two counter faults and 152 allocation failures. Repeated allocation peaked at 136 live bytes for both 1,024 and 1,048,576 iterations. |
+| Monitors | Separate O1 AddressSanitizer and ThreadSanitizer builds instrumented the bound IR and C driver. Both passed at 4,096, 65,536 and 1,048,576 operations with no reports. Both drain and pending cancellation ran at every scale. The website handoff example returned the expected sums for zero and 512 inputs. |
+| Provider guards | 386 starts and joins, 1,384,690 acquisitions and releases, 630,702 wait attempts and 540,612 selected notifications in one run. Every seventh wait simulated an interruption. Median and p99 of the first 4,096 native wait calls were 5 and 11 microseconds including instrumentation. Injected create and join failures separately terminated with SIGTRAP. Windows close failure was not exercised. |
+
+### Generated machinery and measurements
+
+The O2 host compiler took 0.06 seconds and 94,011,392 bytes peak RSS to emit Dispatch IR and object in one run. Mach-O text bytes from `llvm-size` include the entire fixture. Instruction counts from ARM64 disassembly cover the named body only, excluding callees.
+
+| Program | O2 / Oz text bytes | O2 observations |
+| --- | ---: | --- |
+| Main0 | 8 / 8 | Two instructions, no imports |
+| HelloWorld / HelloWorldWindows | 72 / 72 and 172 / 172 | Unchanged host objects, including the Win32 import example |
+| Geometry | 1,100 / 776 | Unchanged member code |
+| Threads | 1,204 / 1,088 | Private gate 2 instructions, Atomic 11, Transfer 21, Pair 41. Only pthread creation and join imported. |
+| Dispatch | 3,504 / 2,580 | Pump 93, Bounded 133, Broadcast 96. Adds lock, try, unlock, address wait and wake. No heap or scheduler import. |
+
+A direct local callback and private gate emitted no thread, monitor or heap hooks even in portable IR. On this target a monitored binding uses two pointer words including the receiver, with one extra word when notifications are needed. Each active wait supplies a two-word stack record. Queue and waiter storage scale with the bounded live set. Native thread stacks, kernel state and allocator retention are separate. The Dispatch O2/Oz objects were 6,160/6,928 bytes and the dead-stripped drivers were 34,632/35,384 bytes. Oz reduced text but retained more out-of-line code records. The C-only handoff driver was 34,248 bytes and covered fewer operations.
+
+Median nanoseconds from three process runs at 1,048,576 items after smaller sizes. Each row includes worker start and join amortized over the batch. The native C control uses pthread mutex and condition operations. Managed runs invoke the same C# fixture.
+
+| Work | CCSC O2 | C O2 | .NET 11 | NativeAOT |
+| --- | ---: | ---: | ---: | ---: |
+| One-slot message | 4,230.81 | 4,137.58 | 5,351.31 | 5,455.77 |
+| Two-slot FIFO item | 2,144.58 | — | 2,684.38 | 2,796.66 |
+| Contended increment, three participants | 6.63 | — | 28.10 | 24.35 |
+
+The two-slot program can amortize handoff over two values. A polling prototype took about 563 ns per message in one saturated run but repeatedly reacquired the lock when empty. Blocking preserves idle waiting. The full native driver had median wall time 9.58 seconds, 1.31 user and 8.86 system seconds, 1,835,008 bytes peak RSS, 4,464,793 involuntary context switches and 68.7 billion retired instructions. The drivers cover different checks, so whole-process counters cannot rank the implementations. No isolated idle-power, native stack high-water or full processor-count scaling result is claimed.
+
+The existing ThreadBench medians across five runs were 12,327 / 13,172.5 / 12,598 ns for one handoff, 17,395 / 18,576 / 19,413 ns for two joins and 168,795 / 169,590 / 175,945 ns for 30,000 increments (baseline / final / C). The unchanged worker objects make scheduling variation relevant. The adjacent release CATTRLIB benchmark independently verified its callbacks, reporting 4,941.89 ns per synchronous dispatcher round trip and 13,125 ns per thread lifecycle. Its general dispatcher includes different accounting. NetCoreOLD was a design reference only.
+
+### Reproduction on macOS ARM64
+
+Use PowerShell 7 with the LLVM 23 tools on PATH. Run the artifact loop at each revision in separate output directories to compare hashes.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests'
+$d = Join-Path $PWD 'artifacts/concurrency/final'
+New-Item -Force -ItemType Directory $d | Out-Null
+$env:CCSC_DISPATCH_IR = $d
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $p -c Release --no-build
+Remove-Item Env:CCSC_DISPATCH_IR
+dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release
+$c = 'artifacts/publish/Catalyst.CCSC/release/ccsc'
+foreach ($file in Get-ChildItem "$p/Programs/*.cs") {
+    $name = $file.BaseName
+    if ($name -eq 'Numbers') { continue }
+    $sources = @($file.FullName)
+    if ($name -eq 'Procedures') { $sources += "$p/Programs/Numbers.cs" }
+    foreach ($level in 'O0','O1','O2','O3','Os','Oz') {
+        & $c @sources "-$level" --emit-ir "$d/$name-$level.ll" -o "$d/$name-$level.o"
+    }
+}
+& "$p/VerifyPortable.ps1" -Compiler (Resolve-Path $c) -OutputDirectory "$d/Portable"
+& "$p/VerifyHeap.ps1" -Compiler (Resolve-Path $c) -OutputDirectory "$d/Heap"
+foreach ($target in 'arm64-apple-darwin','x86_64-pc-windows-msvc','x86_64-unknown-linux-gnu','aarch64-unknown-linux-gnu') {
+    llc -filetype=obj "$d/$target.ll" -o "$d/$target.o"
+}
+$ir = Get-Content -Raw "$d/arm64-apple-darwin.ll"
+foreach ($kind in 'address','thread') {
+    ($ir -replace '(?m)^(define .*)\{$',('$1 sanitize_' + $kind + ' {')) | Set-Content "$d/$kind.ll"
+    /usr/bin/clang -O1 "-fsanitize=$kind" "$d/$kind.ll" "$p/Programs/DispatchBench.c" -o "$d/$kind"
+    & "$d/$kind"
+}
+$guard = $ir.Replace('pthread_create','checked_create').Replace('pthread_join','checked_join').Replace('os_unfair_lock_','checked_').Replace('os_sync_wake_by_address_any','checked_signal').Replace('os_sync_wait_on_address_with_timeout','checked_wait')
+Set-Content "$d/guard.ll" $guard
+cc -O2 -mmacosx-version-min=14.4 "$p/Programs/DispatchGuard.c" "$d/guard.ll" -o "$d/guard"
+& "$d/guard"
+# Each of the next two commands intentionally traps.
+& "$d/guard" 1
+& "$d/guard" 2
+cc -O2 '-Wl,-dead_strip' "$p/Programs/DispatchBench.c" "$d/Dispatch-O2.o" -o "$d/dispatch"
+cc -O2 '-Wl,-dead_strip' -DREFERENCE_C "$p/Programs/DispatchBench.c" -o "$d/reference"
+1..3 | ForEach-Object {
+    /usr/bin/time -l "$d/dispatch"
+    /usr/bin/time -l "$d/reference"
+}
+llvm-size "$d/Dispatch-O2.o" "$d/Dispatch-Oz.o"
+llvm-objdump -d "$d/Dispatch-O2.o"
+nm -u "$d/Dispatch-O2.o"
+```
+
+For the .NET and NativeAOT controls use the same fixture and driver inputs. Run from the same PowerShell session.
+
+```powershell
+$net = "$d/managed"
+New-Item -Force -ItemType Directory $net | Out-Null
+Copy-Item "$p/Programs/Dispatch.cs" "$net/Dispatch.cs"
+@'
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net11.0</TargetFramework>
+        <PublishAot>true</PublishAot>
+    </PropertyGroup>
+</Project>
+'@ | Set-Content "$net/Bench.csproj"
+@'
+using System;
+using System.Diagnostics;
+if (Dispatch.Pump(0) != 0 || Dispatch.Pump(256) != 896) throw new Exception();
+for (int n=4096;n<=1048576;n*=16) {
+    long start=Stopwatch.GetTimestamp();
+    if (Dispatch.Pump(n)!=n/8*28) throw new Exception();
+    long mid=Stopwatch.GetTimestamp();
+    if (Dispatch.Contend(n)!=n*3) throw new Exception();
+    long end=Stopwatch.GetTimestamp();
+    if (Dispatch.Bounded(n)!=n) throw new Exception();
+    long last=Stopwatch.GetTimestamp();
+    Console.WriteLine($"{n} {Stopwatch.GetElapsedTime(start,mid).TotalNanoseconds/n:F2} {Stopwatch.GetElapsedTime(mid,end).TotalNanoseconds/(3*n):F2} {Stopwatch.GetElapsedTime(end,last).TotalNanoseconds/n:F2}");
+}
+'@ | Set-Content "$net/Program.cs"
+dotnet publish "$net/Bench.csproj" -c Release -o "$net/bin/aot"
+1..3 | ForEach-Object {
+    dotnet "$net/bin/Release/net11.0/osx-arm64/Bench.dll"
+    & "$net/bin/aot/Bench"
+}
+```
+
+### Remaining design decisions
+
+Phase 9 design can use stable identity, value paths and joined publication. General ownership still needs rules for shared resource release, aliases surviving release, reference acquisition during replacement, reclamation of mutable graphs and the effects of future virtual calls. A public dispatcher needs decisions on admission, affinity, cancellation, timeout and completion ownership. Future async optimization can reuse direct calls, effect summaries and bounded storage. Real suspension requires durable continuation state and an approved completion, failure and resumption contract. This work adds no Task layout, asynchronous runtime or Phase 9 object ABI.

@@ -141,9 +141,13 @@ namespace Catalyst.CCSC.Backend {
             }
         }
 
-        internal static void BindThreads(LLVMModuleRef module, string triple, uint width) {
+        internal static unsafe void BindThreads(LLVMModuleRef module, string triple, uint width) {
             LLVMValueRef start = module.GetNamedFunction("ccsc.thread.start");
-            if (start.Handle == 0) {
+            LLVMValueRef enter = module.GetNamedFunction("ccsc.monitor.Enter");
+            LLVMValueRef attempt = module.GetNamedFunction("ccsc.monitor.TryEnter");
+            LLVMValueRef exit = module.GetNamedFunction("ccsc.monitor.Exit");
+            bool monitors = enter.Handle != 0 || attempt.Handle != 0 || exit.Handle != 0;
+            if (start.Handle == 0 && !monitors) {
                 return;
             }
             bool windows = triple.Contains("windows");
@@ -157,6 +161,25 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef identity = linux ? context.Int64Type : pointer;
             LLVMValueRef nil = LLVMValueRef.CreateConstNull(pointer), zero = LLVMValueRef.CreateConstNull(word);
             using LLVMBuilderRef builder = context.CreateBuilder();
+            if (monitors) {
+                LLVMValueRef waitHook = module.GetNamedFunction("ccsc.monitor.Wait");
+                if (waitHook.Handle != 0 && enter.Handle == 0 && !windows) {
+                    enter = module.AddFunction("ccsc.monitor.Enter", LLVMTypeRef.CreateFunction(context.VoidType, [ pointer ]));
+                }
+                // SRWLOCK_INIT is one null word. OS_UNFAIR_LOCK_INIT uses
+                // the first zeroed uint32 of the aligned word. Neither owns
+                // a handle or needs destruction after the final join.
+                BindLock(enter, windows ? "AcquireSRWLockExclusive" : "os_unfair_lock_lock");
+                BindLock(attempt, windows ? "TryAcquireSRWLockExclusive" : "os_unfair_lock_trylock");
+                BindLock(exit, windows ? "ReleaseSRWLockExclusive" : "os_unfair_lock_unlock");
+                BindWait(waitHook);
+                BindPulse(module.GetNamedFunction("ccsc.monitor.Pulse"), false);
+                BindPulse(module.GetNamedFunction("ccsc.monitor.PulseAll"), true);
+                if (start.Handle == 0) {
+                    VerifyProvider();
+                    return;
+                }
+            }
             Dictionary<LLVMValueRef, LLVMValueRef> adapters = [];
             // The portable hook carries a direct source function, never a
             // dynamically typed delegate. Adapt its signature once per entry.
@@ -196,8 +219,181 @@ namespace Catalyst.CCSC.Backend {
                 Require(join, builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, result, zero));
             }
             builder.BuildRetVoid();
-            if (!module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
-                throw new CompilationError($"error CCSC2002: Invalid thread provider: {error}");
+            VerifyProvider();
+
+            void VerifyProvider() {
+                if (!module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
+                    throw new CompilationError($"error CCSC2002: Invalid thread provider: {error}");
+                }
+            }
+
+            void BindLock(LLVMValueRef hook, string name) {
+                if (hook.Handle == 0) {
+                    return;
+                }
+                hook.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                builder.PositionAtEnd(context.AppendBasicBlock(hook, "entry"));
+                if (linux) {
+                    BindFutexLock(hook);
+                    return;
+                }
+                if (hook != attempt) {
+                    Native(name, context.VoidType, hook.GetParam(0));
+                    builder.BuildRetVoid();
+                    return;
+                }
+                LLVMValueRef acquired = Native(name, windows ? context.Int8Type : context.Int1Type, hook.GetParam(0));
+                if (!windows) {
+                    LLVMAttributeRef extension = context.CreateEnumAttribute("zeroext", 0);
+                    module.GetNamedFunction(name).AddAttributeAtIndex((LLVMAttributeIndex) 0, extension);
+                    acquired.AddCallSiteAttribute((LLVMAttributeIndex) 0, extension);
+                }
+                builder.BuildRet(windows ? builder.BuildIsNotNull(acquired) : acquired);
+            }
+
+            // Linux LP64 uses a four-byte private futex. States are unlocked
+            // (0), owned (1) and owned with possible waiters (2). A woken
+            // contender keeps state 2 so release passes the wake onward.
+            void BindFutexLock(LLVMValueRef hook) {
+                LLVMValueRef gate = hook.GetParam(0);
+                LLVMValueRef one = LLVMValueRef.CreateConstInt(word, 1), two = LLVMValueRef.CreateConstInt(word, 2);
+                LLVMBasicBlockRef done = context.AppendBasicBlock(hook, "done");
+                if (hook == exit) {
+                    LLVMValueRef old = LLVM.BuildAtomicRMW(builder, LLVMAtomicRMWBinOp.LLVMAtomicRMWBinOpXchg, gate, zero, LLVMAtomicOrdering.LLVMAtomicOrderingRelease, 0);
+                    LLVMBasicBlockRef wake = context.AppendBasicBlock(hook, "wake");
+                    builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, old, two), wake, done);
+                    builder.PositionAtEnd(wake);
+                    Futex(gate, true, 1);
+                    builder.BuildBr(done);
+                } else {
+                    LLVMValueRef pair = LLVM.BuildAtomicCmpXchg(builder, gate, zero, one, LLVMAtomicOrdering.LLVMAtomicOrderingAcquire, LLVMAtomicOrdering.LLVMAtomicOrderingMonotonic, 0);
+                    LLVMValueRef acquired = builder.BuildExtractValue(pair, 1);
+                    if (hook == attempt) {
+                        builder.BuildBr(done);
+                        builder.PositionAtEnd(done);
+                        builder.BuildRet(acquired);
+                        return;
+                    }
+                    LLVMBasicBlockRef retry = context.AppendBasicBlock(hook, "retry");
+                    LLVMBasicBlockRef park = context.AppendBasicBlock(hook, "park");
+                    builder.BuildCondBr(acquired, done, retry);
+                    builder.PositionAtEnd(retry);
+                    LLVMValueRef previous = LLVM.BuildAtomicRMW(builder, LLVMAtomicRMWBinOp.LLVMAtomicRMWBinOpXchg, gate, two, LLVMAtomicOrdering.LLVMAtomicOrderingAcquire, 0);
+                    builder.BuildCondBr(builder.BuildIsNull(previous), done, park);
+                    builder.PositionAtEnd(park);
+                    Futex(gate, false, 2);
+                    builder.BuildBr(retry);
+                }
+                builder.PositionAtEnd(done);
+                builder.BuildRetVoid();
+            }
+
+            void Futex(LLVMValueRef address, bool wake, uint value) {
+                LLVMTypeRef wide = context.Int64Type;
+                LLVMTypeRef signature = LLVMTypeRef.CreateFunction(wide, [ wide ], true);
+                LLVMValueRef syscall = module.GetNamedFunction("syscall");
+                if (syscall.Handle == 0) {
+                    syscall = module.AddFunction("syscall", signature);
+                } else if (!syscall.IsDeclaration || syscall.GlobalValueType != signature) {
+                    throw new CompilationError("error CCSC2001: Native threading symbol 'syscall' conflicts with a source declaration.");
+                }
+                LLVMValueRef timeout = nil;
+                if (!wake) {
+                    timeout = module.GetNamedGlobal("ccsc.futex.timeout");
+                    if (timeout.Handle == 0) {
+                        LLVMValueRef duration = context.GetConstStruct([ LLVMValueRef.CreateConstInt(wide, 1), LLVMValueRef.CreateConstNull(wide) ], false);
+                        timeout = module.AddGlobal(duration.TypeOf, "ccsc.futex.timeout");
+                        timeout.Initializer = duration;
+                        timeout.IsGlobalConstant = true;
+                        timeout.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                    }
+                }
+                // SYS_futex on x86-64 and asm-generic AArch64, respectively.
+                LLVMValueRef number = LLVMValueRef.CreateConstInt(wide, triple.StartsWith("x86_64") ? 202u : 98u);
+                LLVMValueRef op = LLVMValueRef.CreateConstInt(wide, wake ? 129u : 128u);
+                builder.BuildCall2(signature, syscall, [ number, address, op, LLVMValueRef.CreateConstInt(wide, value), timeout, nil, LLVMValueRef.CreateConstNull(wide) ]);
+            }
+
+            // A circular FIFO needs only a tail pointer next to the lock.
+            // Each sleeping call supplies its own link, ready flag and (on
+            // Windows) condition variable. The gate protects every link.
+            LLVMValueRef Slot(LLVMValueRef address, uint index) => builder.BuildGEP2(pointer, address, [ LLVMValueRef.CreateConstInt(word, index) ]);
+
+            void BindWait(LLVMValueRef hook) {
+                if (hook.Handle == 0) {
+                    return;
+                }
+                hook.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                builder.PositionAtEnd(context.AppendBasicBlock(hook, "entry"));
+                LLVMValueRef gate = hook.GetParam(0), queue = Slot(gate, 1);
+                LLVMValueRef tail = builder.BuildLoad2(pointer, queue);
+                LLVMTypeRef record = context.GetStructType(windows ? [ pointer, pointer, pointer ] : [ pointer, pointer ], false);
+                LLVMValueRef node = builder.BuildAlloca(record);
+                builder.BuildStore(node, node);
+                LLVMValueRef ready = Slot(node, 1);
+                builder.BuildStore(zero, ready);
+                if (windows) {
+                    builder.BuildStore(nil, Slot(node, 2));
+                }
+                LLVMValueRef last = builder.BuildSelect(builder.BuildIsNull(tail), node, tail);
+                builder.BuildStore(builder.BuildLoad2(pointer, last), node);
+                builder.BuildStore(node, last);
+                builder.BuildStore(node, queue);
+                LLVMBasicBlockRef sleep = context.AppendBasicBlock(hook, "sleep");
+                LLVMBasicBlockRef done = context.AppendBasicBlock(hook, "done");
+                builder.BuildBr(sleep);
+                builder.PositionAtEnd(sleep);
+                if (windows) {
+                    Native("SleepConditionVariableSRW", word, Slot(node, 2), gate, LLVMValueRef.CreateConstInt(word, uint.MaxValue), zero);
+                } else {
+                    builder.BuildCall2(exit.GlobalValueType, exit, [ gate ]);
+                    // Compare and park closes the unlock/notification race.
+                    // A bounded kernel wait allows recovery even on a missed
+                    // native wake. Only selection under the gate ends Wait.
+                    if (linux) {
+                        Futex(ready, false, 0);
+                    } else {
+                        Native("os_sync_wait_on_address_with_timeout", word, ready, LLVMValueRef.CreateConstNull(context.Int64Type), LLVMValueRef.CreateConstInt(context.Int64Type, 4), zero, LLVMValueRef.CreateConstInt(word, 32), LLVMValueRef.CreateConstInt(context.Int64Type, 1000000000));
+                    }
+                    builder.BuildCall2(enter.GlobalValueType, enter, [ gate ]);
+                }
+                builder.BuildCondBr(builder.BuildIsNull(builder.BuildLoad2(word, ready)), sleep, done);
+                builder.PositionAtEnd(done);
+                builder.BuildRet(LLVMValueRef.CreateConstInt(context.Int1Type, 1));
+            }
+
+            void BindPulse(LLVMValueRef hook, bool all) {
+                if (hook.Handle == 0) {
+                    return;
+                }
+                hook.Linkage = LLVMLinkage.LLVMInternalLinkage;
+                builder.PositionAtEnd(context.AppendBasicBlock(hook, "entry"));
+                LLVMValueRef queue = Slot(hook.GetParam(0), 1);
+                LLVMBasicBlockRef check = context.AppendBasicBlock(hook, "check");
+                LLVMBasicBlockRef wake = context.AppendBasicBlock(hook, "wake");
+                LLVMBasicBlockRef done = context.AppendBasicBlock(hook, "done");
+                builder.BuildBr(check);
+                builder.PositionAtEnd(check);
+                LLVMValueRef tail = builder.BuildLoad2(pointer, queue);
+                builder.BuildCondBr(builder.BuildIsNull(tail), done, wake);
+                builder.PositionAtEnd(wake);
+                LLVMValueRef head = builder.BuildLoad2(pointer, tail);
+                builder.BuildStore(builder.BuildLoad2(pointer, head), tail);
+                builder.BuildStore(builder.BuildSelect(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, head, tail), nil, tail), queue);
+                LLVMValueRef ready = Slot(head, 1);
+                LLVMValueRef selected = builder.BuildStore(LLVMValueRef.CreateConstInt(word, 1), ready);
+                selected.Alignment = 4;
+                selected.Ordering = LLVMAtomicOrdering.LLVMAtomicOrderingRelease;
+                if (windows) {
+                    Native("WakeConditionVariable", context.VoidType, Slot(head, 2));
+                } else if (linux) {
+                    Futex(ready, true, 1);
+                } else {
+                    Native("os_sync_wake_by_address_any", word, ready, LLVMValueRef.CreateConstInt(context.Int64Type, 4), zero);
+                }
+                builder.BuildBr(all ? check : done);
+                builder.PositionAtEnd(done);
+                builder.BuildRetVoid();
             }
 
             LLVMValueRef Native(string name, LLVMTypeRef result, params LLVMValueRef[] arguments) {

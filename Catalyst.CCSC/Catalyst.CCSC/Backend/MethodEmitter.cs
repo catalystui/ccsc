@@ -78,7 +78,15 @@ namespace Catalyst.CCSC.Backend {
                     _ => null
                 };
                 if (local != null && !plan.Elided.Contains(local) && !plan.ScalarAliases.ContainsKey(local) && !plan.ScalarChoices.ContainsKey(local) && !plan.Scalars.ContainsKey(local) && !slots.ContainsKey(local)) {
-                    slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
+                    if (plan.MonitorRoots.Contains(local)) {
+                        // The first member doubles as the ordinary receiver slot.
+                        LLVMTypeRef layout = plan.WaitRoots.Contains(local) ? context.GetStructType([ Pointer, Pointer, Pointer ], false) : MonitorLayout;
+                        LLVMValueRef record = builder.BuildAlloca(layout, local.Name + ".context");
+                        Store(LLVMValueRef.CreateConstNull(layout), record);
+                        slots.Add(local, record);
+                    } else {
+                        slots.Add(local, builder.BuildAlloca(StorageType(local.Type, local.RefKind, op.Syntax), local.Name));
+                    }
                     if (_owningBindings.ContainsKey(local) || plan.NodeBindings.ContainsKey(local)) {
                         Store(LLVMValueRef.CreateConstNull(Pointer), slots[local]);
                     }
@@ -168,16 +176,22 @@ namespace Catalyst.CCSC.Backend {
                     }
                     break;
                 case IReturnOperation ret:
-                    if (ret.ReturnedValue == null) {
+                    void Leave() {
+                        if (_plan.Monitors.TryGetValue(ret, out IOperation? held)) {
+                            MonitorCall(held, "Exit");
+                        }
                         ReleaseRegions();
+                    }
+                    if (ret.ReturnedValue == null) {
+                        Leave();
                         builder.BuildRetVoid();
                     } else if (_resultStorage.Handle != 0 && function.ReturnType == context.VoidType) {
                         Expression(ret.ReturnedValue);
-                        ReleaseRegions();
+                        Leave();
                         builder.BuildRetVoid();
                     } else {
                         LLVMValueRef returned = returnsReference ? Address(ret.ReturnedValue) : Expression(ret.ReturnedValue);
-                        ReleaseRegions();
+                        Leave();
                         builder.BuildRet(returned);
                     }
                     break;
@@ -194,11 +208,21 @@ namespace Catalyst.CCSC.Backend {
                     EmitLoop(loop, loop.Condition);
                     break;
                 case IBranchOperation branch when branch.BranchKind is BranchKind.Break or BranchKind.Continue:
+                    if (_plan.Monitors.TryGetValue(branch, out IOperation? held)) {
+                        MonitorCall(held, "Exit");
+                    }
                     EndBindings(branch);
                     builder.BuildBr(loopTargets[branch.Target]);
                     break;
                 case ILockOperation gate when _plan.PrivateLocks.Contains(gate):
                     Statement(gate.Body);
+                    break;
+                case ILockOperation gate when _plan.Monitors.TryGetValue(gate, out IOperation? value):
+                    MonitorCall(value, "Enter");
+                    Statement(gate.Body);
+                    if (builder.InsertBlock.Terminator.Handle == 0) {
+                        MonitorCall(value, "Exit");
+                    }
                     break;
                 case IEmptyOperation:
                     break;
@@ -297,6 +321,8 @@ namespace Catalyst.CCSC.Backend {
                     return storage;
                 case IObjectCreationOperation creation when SourceCompiler.IsStruct(creation.Type):
                     return StructCreation(creation);
+                case IPropertyReferenceOperation property when _plan.Liveness.TryGetValue(property, out bool alive):
+                    return LLVMValueRef.CreateConstInt(type, alive ? 1u : 0u);
                 case IPropertyReferenceOperation property:
                     return Read(PrepareTarget(property));
                 case IFieldReferenceOperation { Field.IsStatic: true } field:

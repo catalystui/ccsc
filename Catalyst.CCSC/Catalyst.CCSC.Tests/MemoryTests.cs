@@ -287,6 +287,132 @@ namespace Catalyst.CCSC.Tests {
         }
 
         [TestMethod]
+        public async Task LocalDispatchDoesNotPullInProviders() {
+            string source = PathInOutput("local.cs"), ir = PathInOutput("local.ll");
+            File.WriteAllText(source, """
+                using System;
+                class Box {
+                    internal int Value;
+                    internal void Add() => Value++;
+                }
+                public class Local {
+                    public static int Run() {
+                        Box gate = new();
+                        Box target = new Box();
+                        Action add = target.Add;
+                        lock (gate) {
+                            gate.Value = 1;
+                            add();
+                        }
+                        return gate.Value + target.Value;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
+            string text = File.ReadAllText(ir);
+            Assert.DoesNotContain("ccsc.monitor.", text);
+            Assert.DoesNotContain("ccsc.thread.", text);
+            Assert.DoesNotContain("ccsc.heap.", text);
+        }
+
+        [TestMethod]
+        public async Task BranchReleaseKeepsWorkerJoin() {
+            string source = PathInOutput("branch.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "branch.obj" : "branch.o");
+            File.WriteAllText(source, """
+                using System.Threading;
+                class Box {
+                    internal int Value;
+                    internal void Run() { lock (this) { Value++; } }
+                }
+                public class Local {
+                    public static int Run() {
+                        Box b = new Box();
+                        Thread t = new(b.Run);
+                        t.Start();
+                        for (int i = 0; i < 3; i++) {
+                            lock (b) {
+                                if (i == 0) continue;
+                                if (i == 2) break;
+                                b.Value++;
+                            }
+                        }
+                        t.Join();
+                        b.Run();
+                        return b.Value;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, "extern int Run(void); int main(void) { return Run() != 3; }");
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("x86_64-pc-windows-msvc", "SleepConditionVariableSRW", "WakeConditionVariable")]
+        [DataRow("aarch64-unknown-linux-gnu", "syscall", "i64 98,")]
+        [DataRow("x86_64-unknown-linux-gnu", "syscall", "i64 202,")]
+        [DataRow("arm64-apple-darwin", "os_sync_wait_on_address_with_timeout", "os_sync_wake_by_address_any")]
+        public async Task MonitorBindingUsesTargetAbi(string triple, string wait, string wake) {
+            string ir = PathInOutput("dispatch.ll");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Dispatch.cs"), "--ir-only", "-o", ir ]));
+            using LLVMContextRef context = LLVMContextRef.Create();
+            using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+            string portable = module.PrintToString();
+            Assert.Contains("@ccsc.monitor.Wait", portable);
+            Assert.DoesNotContain("ccsc.heap", portable);
+            Assert.DoesNotContain("@" + wait, portable);
+            module.Target = triple;
+            Type emitter = typeof(Program).Assembly.GetType("Catalyst.CCSC.Backend.ObjectEmitter")!;
+            emitter.GetMethod("BindThreads", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [ module, triple, 8u ]);
+            Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
+            string bound = module.PrintToString();
+            Assert.Contains("@" + wait, bound);
+            Assert.Contains(wake, bound);
+            if (Environment.GetEnvironmentVariable("CCSC_DISPATCH_IR") is { Length: > 0 } directory) {
+                File.WriteAllText(Path.Combine(directory, triple + ".ll"), bound);
+            }
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task MonitorHandoffAndBranchJoins(string optimization) {
+            if (OperatingSystem.IsMacOS() && !OperatingSystem.IsMacOSVersionAtLeast(14, 4)) {
+                Assert.Inconclusive("Address waits require macOS 14.4.");
+            }
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "dispatch.obj" : "dispatch.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Dispatch.cs"), optimization, "-o", obj ]));
+            string caller = PathInOutput("caller.c");
+            File.WriteAllText(caller, """
+                                      #include <stdint.h>
+                                      extern int Forward(void), Bounded(int), Broadcast(void), Contend(int), Pump(int), Choose(int), Narrow(int);
+                                      int main(void) {
+                                          if (Forward() != 2) return 5;
+                                          unsigned seed = 1847;
+                                          for (int i = 0; i < 24; ++i) {
+                                              seed = seed * 1664525u + 1013904223u;
+                                              int n = i ? (int)(seed % 256) : 0;
+                                              if (Bounded(n) != n || Bounded(-n) != n) return 6;
+                                              if (Broadcast() != 4 || Contend(n) != 3*n) return 1;
+                                              if (Pump(n) != 28*(n/8)+(n%8)*(n%8-1)/2) return 2;
+                                              if (Choose(n) != 2*n || Choose(-n) != -2*n) return 3;
+                                              int value = (int)(seed >> 16) - 32768;
+                                              if (Narrow(value) != (uint8_t)value + value) return 4;
+                                          }
+                                          return 0;
+                                      }
+                                      """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
         [DataRow("x86_64-pc-windows-msvc", "CreateThread", "WaitForSingleObject")]
         [DataRow("aarch64-unknown-linux-gnu", "pthread_create", "pthread_join")]
         [DataRow("arm64-apple-darwin", "pthread_create", "pthread_join")]
@@ -484,6 +610,18 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
         [DataRow("class C {} struct S { C value; static void F(S* p) {} }", "embedded object", "CCSC1002")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){Thread t=new(W); t.Start(); if(b)t.Join();} }", "without Join", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(bool b){Thread t=new(W); if(b)t.Start(); t.Join();} }", "preceding Start", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(){Thread t=new(W); t.Start(); t.Join(); t.Join();} }", "preceding Start", "CCSC1004")]
+        [DataRow("using System.Threading; class C { static void W(){} static void F(){Thread t=new(W); t.Start(); bool b=t.IsAlive; t.Join();} }", "liveness", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; void W(){lock(this){x++;}} static void F(){C c=new C(); Thread t=new(c.W); t.Start(); c.x++; t.Join();} }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.Enter(this); return; Monitor.Exit(this);} }", "balanced release", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.Enter(this);} }", "balanced Exit", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.Wait(this);} }", "balanced Monitor", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){lock(this){Monitor.Wait(this, 10);}} }", "balanced release", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.TryEnter(this);} }", "conditional block", "CCSC1004")]
+        [DataRow("using System.Threading; class C { int x; void W(){lock(this){x++;}} static void F(){C c=new C(); Thread t=new(c.W); t.Start(); Interlocked.Increment(ref c.x); t.Join();} }", "unsynchronized", "CCSC1004")]
+        [DataRow("using System.Threading; class C { void W(){Monitor.Enter(this); C c = new C(); Monitor.Exit(c);} }", "balanced Exit", "CCSC1004")]
         [DataRow("using System.Threading; class C { int x; void W(){x++;} static void F(){ C c=new C(); Thread a=new(c.W), b=new(c.W); a.Start(); b.Start(); b.Join(); a.Join(); } }", "unsynchronized", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Start(); } }", "join", "CCSC1004")]
         [DataRow("using System.Threading; class C { static void W(){} static void F(){ Thread t=new(W); t.Join(); t.Start(); } }", "Start", "CCSC1004")]

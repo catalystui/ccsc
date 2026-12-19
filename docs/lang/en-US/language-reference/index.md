@@ -187,20 +187,28 @@ A repeated clear can enable a private cache. Its budget limits idle storage only
 
 ## Joined workers
 
-Use a local `System.Threading.Thread` with a parameterless source method returning `void`. Supply a static method group, a fixed local `ThreadStart` bound to a static method, or an instance method on a fresh, stable local object. Calling a fixed delegate directly runs on the caller. Each explicit `Start()` creates a native worker. See the [worked example](../examples/index.md#joined-workers).
+Use a local `System.Threading.Thread` with a parameterless source method returning `void`. Supply a static method, a method on a stable fresh local receiver, a fixed `ThreadStart` or a parameterless lambda that only forwards to a static source procedure. A fixed local `ThreadStart`, `Action` or scalar-result `Func<T>` can call a parameterless method group directly on the caller. Explicit `Start()` creates a native worker. See the [worked examples](../examples/index.md#joined-workers).
 
-Declare, start and join each thread in the same block, with one unconditional parameterless `Join()` after the start. Loops may repeat the entire block. Workers can themselves start and join other workers. Returning or branching across the interval, timeout overloads, detached workers, closures, parameterized entries and escaping handles are unsupported. Equality and inequality between `Thread.CurrentThread` and itself or the creator's fresh worker can be resolved statically. Other uses of thread identity are unsupported.
+Declare the thread in a block. A single start site can be conditional. Every started path must join exactly once before leaving the block. Both arms of an `if` can join independently. Use `Join()` or an infinite `Join(-1)` as a statement. A loop may repeat the complete lifetime or perform work inside it. Workers may start and join other workers. A return, break or continue must preserve every outstanding join.
 
-Initialization before start is visible to the worker. Its completed writes are visible after join. A worker may exclusively update receiver fields, read a stable graph alongside other readers or share integer cells through explicit atomic operations. The caller retains storage through completion. A possible concurrent ordinary write, mixing ordinary and atomic access to the same field during overlap, or replacing a borrowed graph link receives a diagnostic. This analysis can reject safe programs when field aliases cannot be separated.
+Equality and inequality can compare fresh worker locals to one another or to `Thread.CurrentThread`. The current thread is alive. A fresh worker is inactive before start and after join. Observing liveness inside the interval, finite waits, passing handles across methods, detached workers, arbitrary captures and parameterized entries are unsupported.
+
+Initialization before start is visible to the worker. Its completed writes are visible after join. A worker may exclusively update receiver fields, read a stable graph alongside other readers, share integer cells through explicit atomic operations or coordinate access under the same monitor. The caller retains storage through completion. A possible unsynchronized concurrent write, mixing ordinary and atomic access to the same field during overlap, or replacing a borrowed graph link receives a diagnostic. This analysis can reject safe programs when field aliases cannot be separated.
 
 | Operation | Supported behavior |
 | --- | --- |
 | `Interlocked` | Integer overloads of `Increment`, `Decrement`, `Add`, `And`, `Or`, `Exchange`, `CompareExchange` and `Read` use sequential consistency. Arithmetic returns the updated value with wrapping. Bitwise operations, exchange and compare-exchange return the previous value. |
-| `Interlocked.MemoryBarrier()` | Sequentially consistent fence. |
+| `Interlocked.MemoryBarrier()`, `Thread.MemoryBarrier()` | Sequentially consistent fence. |
 | `Volatile.Read` and `Volatile.Write` | Acquire load and release store. These operations do not make a compound operation indivisible. |
-| `lock` | A fresh source object used exclusively as a private lock needs no monitor. Shared locks and general monitor operations are unsupported. |
+| `lock` | A fresh private gate can disappear. A shared receiver has one monitor. Nested lexical locks on the same identity share the outer acquisition. |
+| `Monitor.Enter`, `Monitor.Exit` | Pair the single-argument calls on the same stable receiver in one block. |
+| `Monitor.TryEnter` | A single-argument conditional acquisition requires a success block ending in `Exit`. |
+| `Monitor.Wait` | Under the matching lock, release it, wait for selection, reacquire and return true. Recheck application state in a loop. |
+| `Monitor.Pulse`, `Monitor.PulseAll` | Under that lock, select one or all current waiters. Notifications without a waiter are lost. |
 
-Atomic storage can be a naturally aligned `int`, `uint`, `long` or `ulong` local, by-value parameter or zero-initialized mutable static field declared without an initializer. These static fields require atomic access. Instance cells support `int` and `uint`. Raw pointers and arbitrary reference arguments cannot supply this alignment and lifetime proof. Roslyn determines the available overloads. See [native linkage and failure behavior](../compiler-reference/index.md#native-workers).
+Use the worker's local receiver on the creating thread and `this` in its parameterless instance procedure. Only direct access through that identity proves protection, including paths through ordinary value fields without embedded references. Exiting a lexical lock releases it. Explicit enter/exit pairs must remain balanced. Calls with unknown effects, multiple lock identities in a critical section, general recursion, timed monitor operations and arbitrary aliases cannot use this proof. Unsupported lifecycle or synchronization patterns generally report `CCSC1004`. An unproven object lifetime can report `CCSC1002`.
+
+Atomic storage can be a naturally aligned `sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long` or `ulong` local, by-value parameter or zero-initialized mutable static field declared without an initializer. These static fields require atomic access. Instance cells support these integers through 32 bits. Raw pointers and arbitrary reference arguments cannot supply this alignment and lifetime proof. Roslyn determines the available overloads. See [native linkage and failure behavior](../compiler-reference/index.md#native-workers).
 
 ## Primitive Types
 

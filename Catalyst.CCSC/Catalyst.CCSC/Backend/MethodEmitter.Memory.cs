@@ -868,6 +868,11 @@ namespace Catalyst.CCSC.Backend {
             }
             _scalarConstructors = plan.ScalarConstructors;
             _this = symbol.IsStatic ? default : function.GetParam((uint) symbol.Parameters.Length);
+            _monitorContext = default;
+            if (plan.MonitoredEntry) {
+                _monitorContext = _this;
+                _this = Load(Pointer, _monitorContext);
+            }
             _objectStorage.Clear();
             _scalarFields.Clear();
             _resultStorage = NeedsResultStorage(symbol) ? function.GetParam((uint) (symbol.Parameters.Length + (symbol.IsStatic ? 0 : 1))) : default;
@@ -1315,23 +1320,47 @@ namespace Catalyst.CCSC.Backend {
                 return builder.BuildCall2(provider.GlobalValueType, provider, [ _handles[worker] ]);
             }
             // The receiver binding is stable from construction through Join.
-            LLVMValueRef state = worker.Entry.Instance == null ? LLVMValueRef.CreateConstNull(Pointer) : Expression(worker.Entry.Instance);
+            LLVMValueRef state = EntryReceiver(worker.Entry);
             LLVMValueRef handle = builder.BuildCall2(provider.GlobalValueType, provider, [ functions[worker.Entry.Method], state ]);
             _handles.Add(worker, handle);
             return handle;
         }
 
+        private LLVMValueRef _monitorContext;
+        private LLVMTypeRef MonitorLayout => context.GetStructType([ Pointer, Pointer ], false);
+
+        private LLVMValueRef EntryReceiver(ObjectPlan.Callback entry) {
+            if (plans[entry.Method].MonitoredEntry) {
+                return slots[((ILocalReferenceOperation) entry.Instance!).Local];
+            }
+            return entry.Instance == null ? LLVMValueRef.CreateConstNull(Pointer) : Expression(entry.Instance);
+        }
+
+        private LLVMValueRef MonitorCall(IOperation receiver, string operation) {
+            LLVMValueRef record = receiver is ILocalReferenceOperation local ? slots[local.Local] : _monitorContext;
+            LLVMValueRef gate = MemberAddress(MonitorLayout, record, 1);
+            string name = "ccsc.monitor." + operation;
+            LLVMValueRef provider = module.GetNamedFunction(name);
+            if (provider.Handle == 0) {
+                provider = module.AddFunction(name, LLVMTypeRef.CreateFunction(operation is "TryEnter" or "Wait" ? context.Int1Type : context.VoidType, [ Pointer ]));
+            }
+            return builder.BuildCall2(provider.GlobalValueType, provider, [ gate ]);
+        }
+
         private LLVMValueRef Call(IInvocationOperation invocation) {
-            if (_plan.DirectCalls.TryGetValue(invocation, out IMethodSymbol? direct)) {
-                LLVMValueRef target = functions[direct];
-                return builder.BuildCall2(target.GlobalValueType, target, []);
+            if (_plan.Monitors.TryGetValue(invocation, out IOperation? gate)) {
+                return MonitorCall(gate, invocation.TargetMethod.Name);
+            }
+            if (_plan.DirectCalls.TryGetValue(invocation, out ObjectPlan.Callback? direct)) {
+                return InvokeValues(direct.Method, [], EntryReceiver(direct), default, invocation.Syntax);
             }
             if (_plan.ThreadCalls.TryGetValue(invocation, out ObjectPlan.Worker? worker)) {
                 return RunWorker(worker, invocation);
             }
             IMethodSymbol callee = invocation.TargetMethod;
             if (SourceCompiler.IsThreadingType(callee.ContainingType, "Interlocked", _compilation) ||
-                SourceCompiler.IsThreadingType(callee.ContainingType, "Volatile", _compilation)) {
+                SourceCompiler.IsThreadingType(callee.ContainingType, "Volatile", _compilation) ||
+                callee.Name == "MemoryBarrier" && SourceCompiler.IsThreadingType(callee.ContainingType, "Thread", _compilation)) {
                 return Atomic(invocation);
             }
             if (_plan.ScalarCalls.TryGetValue(invocation, out IBlockOperation? body)) {
@@ -1343,7 +1372,8 @@ namespace Catalyst.CCSC.Backend {
             if (callee.MethodKind == MethodKind.Constructor && callee.IsImplicitlyDeclared && !functions.ContainsKey(callee)) {
                 return default;
             }
-            LLVMValueRef receiver = Receiver(invocation.Instance, callee);
+            LLVMValueRef receiver = plans.TryGetValue(callee, out ObjectPlan? targetPlan) && targetPlan.MonitoredEntry
+                ? slots[((ILocalReferenceOperation) invocation.Instance!).Local] : Receiver(invocation.Instance, callee);
             if (_priorOwners.TryGetValue(invocation, out LLVMValueRef previous)) {
                 LLVMValueRef destination = _objectStorage[invocation];
                 Store(LLVMValueRef.CreateConstNull(Pointer), destination);

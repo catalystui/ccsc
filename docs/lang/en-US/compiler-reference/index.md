@@ -89,13 +89,23 @@ The current failure path uses `llvm.trap`. Counter overflow and underflow also t
 
 ## Native workers
 
-The compiler embeds the SDK reference metadata for `System.Threading` and `System.Threading.Thread` alongside `System.Runtime`. Generated programs use no CLR threading assembly. Portable IR can declare `ptr @ccsc.thread.start(ptr, ptr)` and `void @ccsc.thread.join(ptr)`. The arguments are a direct source function and either null for a static entry or its borrowed receiver. The opaque result belongs to exactly one join. These internal hooks require target binding before native linkage. Unreachable providers are removed even at O0.
+The compiler embeds the SDK reference metadata for `System.Threading` and `System.Threading.Thread` alongside `System.Runtime`. Generated programs use no CLR threading assembly. Portable IR can declare `ptr @ccsc.thread.start(ptr, ptr)` and `void @ccsc.thread.join(ptr)`. The arguments are a direct source function and null for a static entry, a borrowed receiver or a pointer to a monitored receiver slot. The opaque result belongs to exactly one join. These internal hooks require target binding before native linkage. Unreachable providers are removed even at O0.
 
 | 64-bit native target | Binding |
 | --- | --- |
 | Windows x64 or ARM64 | `CreateThread`, `WaitForSingleObject` with an infinite wait, then `CloseHandle`. Link `kernel32.lib` explicitly for Windows executable mode. The adapter returns a zero DWORD. |
 | Darwin x86-64 or ARM64 | `pthread_create` and `pthread_join` with a pointer handle and a callback returning null. macOS ARM64 enables Large System Extensions for atomic instructions. |
 | GNU Linux x86-64 or AArch64 | POSIX calls with an unsigned long thread identifier. Link with `-pthread`. |
+
+Portable `ccsc.monitor.*` operations use the same target-binding step. A monitored root has a stable receiver slot and a zeroed, aligned lock word. Waiting or notification also requires a queue tail. No common class header or extra heap owner is required. Each blocked call supplies its own queue link, selection flag and any native condition storage.
+
+| Target | Exclusive lock | Blocking wait and wake |
+| --- | --- | --- |
+| Windows | Kernel32 exclusive SRW lock | Per-waiter condition variable with `SleepConditionVariableSRW` and `WakeConditionVariable` |
+| macOS | libSystem unfair lock | `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any` require macOS 14.4 or later |
+| GNU Linux LP64 | Atomic acquire and release with a contended state | libc `syscall` for private futex waits and wakes on x86-64 or AArch64 |
+
+Only reachable operations select providers. A Linux deployment must permit private futex operations. The compiler emits no kernel object creation or destruction for these lock records. A waiter checks its private selection flag under the lock after every wake. On Darwin and Linux a one-second native retry interval also handles missed native wakes. An interruption, retry or spurious wake cannot complete the source wait. Persistent OS errors can prevent progress or cause repeated retries. There is no source timeout or new synchronization failure trap.
 
 Native binding uses the target triple and pointer width. Other worker targets are diagnosed. Atomic operations alone require no worker provider. Inspect undefined symbols for target-specific LLVM helpers before linking. Only macOS ARM64 was executed in the phase verification.
 

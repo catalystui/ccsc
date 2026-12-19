@@ -79,7 +79,7 @@ namespace Catalyst.CCSC.Backend {
                 Verify();
                 // An unreachable internal method must not pull a provider
                 // into a primitive-only module, including at O0.
-                if (methods.Any(m => m.Symbol.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.UserDefinedOperator or MethodKind.Conversion) || emitter.UsesAtomics || ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0 || ir.Module.GetNamedFunction("ccsc.thread.start").Handle != 0) {
+                if (methods.Any(m => m.Symbol.MethodKind is MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.UserDefinedOperator or MethodKind.Conversion) || plans.Values.Any(plan => plan.Monitors.Count != 0) || emitter.UsesAtomics || ir.Module.GetNamedFunction("ccsc.heap.acquire").Handle != 0 || ir.Module.GetNamedFunction("ccsc.thread.start").Handle != 0) {
                     using LLVMPassBuilderOptionsRef options = LLVMPassBuilderOptionsRef.Create();
                     if (!ir.Module.TryRunPasses("globaldce,strip-dead-prototypes", default, options, out string passError)) {
                         throw new CompilationError($"error CCSC2004: Cannot determine reachable compiler support: {passError}");
