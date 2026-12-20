@@ -51,7 +51,8 @@ namespace Catalyst.CCSC.Backend {
             LLVMBasicBlockRef test = Block("loop.test");
             LLVMBasicBlockRef body = Block("loop.body");
             _plan.RepeatedReceivers.TryGetValue(loop, out List<IInvocationOperation>? received);
-            LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : received != null ? Block("loop.release") : test;
+            bool releaseStep = received?.Exists(call => !_plan.ReusableResults.Contains(call)) == true;
+            LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : releaseStep ? Block("loop.release") : test;
             LLVMBasicBlockRef end = Block("loop.end");
             loopTargets.Add(loop.ContinueLabel, step);
             loopTargets.Add(loop.ExitLabel, end);
@@ -96,16 +97,19 @@ namespace Catalyst.CCSC.Backend {
                 FallThrough(test);
             }
             builder.PositionAtEnd(end);
-            ReleaseIteration();
+            ReleaseIteration(exiting: true);
             EndBindings(loop);
 
-            void ReleaseIteration() {
+            void ReleaseIteration(bool exiting = false) {
                 if (received == null) {
                     return;
                 }
                 // Continue flows through step. Break jumps directly to end.
                 // Return uses the same owner cell in ReleaseRegions.
                 foreach (IInvocationOperation call in received) {
+                    if (!exiting && _plan.ReusableResults.Contains(call)) {
+                        continue;
+                    }
                     LLVMValueRef owner = _objectStorage[call];
                     ReleaseBlocks(owner, _plan.Received[call]);
                     Store(LLVMValueRef.CreateConstNull(Pointer), owner);

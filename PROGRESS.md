@@ -1243,3 +1243,48 @@ A join ends one worker's access, while other workers, aliases and waiters may st
 For native resources, a future approved `using` statement or declaration could bind a supported Dispose pattern through Roslyn, evaluate the resource once and emit reverse-order cleanup at lexical exits including returns and loop branches. Resource sharing, failure semantics and any interface or unwinding requirements need separate decisions. Last memory use cannot determine when to close an external handle.
 
 Ready for Phase 10 design within the existing ordinary class subset. Stabilize broader escape and publication proofs before allowing virtual calls to participate in early release. Virtual layout, dispatch effects, resource cleanup, shared reclamation and permanent exhaustion behavior remain owner decisions.
+
+## Phase 9C — bounded generations and physical storage reuse
+
+### Storage decisions
+
+At `899274c`, a repeated factory with no escaping result already released its owner on the iteration edge. Every new call still began with an empty cell. In the forwarded countdown workload, lengths zero through seven therefore acquired 0, 1, 2, 2, 3, 3, 3 and 3 growing blocks respectively. Each block held a predecessor and space for 1, 2 or 4 nodes. The batch workload allocated a fresh exact block for each independent result even though the length never changed.
+
+The planner now follows count parameters backwards through direct forwarding, including recursion with unchanged parameters. It uses the existing iteration isolation proof before assigning each receiving call its own bounded array. Constant or masked inputs bound all paths. The exact induction variable or remaining countdown selects the slot without another cursor. A second call need not reserve the first call's maximum. For invariant runtime extents, the first actual construction acquires an exact block. The loop retains that owner until exit while a separately saved graph remains untouched. Changing sizes still retire each iteration. The last complete use of a group can now end inside a non-repeating branch when both the site and all aliases stay there.
+
+For a closed single-site graph with unconditional periodic root resets, one countdown period supplies distinct slots. No edge can carry an observable object across the cut, including a back edge. This removes the corresponding tracing state even when other domains in the method still need ownership updates. The proof rejects bypasses and incomplete resets. Each new optimization has a conservative 512-byte array budget. There is no variable unbounded stack allocation, global cache or public ABI change.
+
+### Measurements
+
+Apple M4 Max, macOS 27.2.1 ARM64, .NET SDK 11.0.101, LLVM 23.1.6, Apple Clang 21.0.0. Release NativeAOT compilers, identical baseline source files at O2, native system linkage with `cc -O2 -Wl,-dead_strip`. Guarded provider measurements at O0 and O2 exclude harness overhead. Each successful acquisition had a matching release. Peak is simultaneous requested bytes. Frame sizes come from the O2 function prologues, excluding callees.
+
+| Workload | Acquisitions before → after | Peak bytes | Frame bytes |
+| --- | ---: | ---: | ---: |
+| Forwarded chains | 2,228,224 → 0 | 136 → 0 | 64 → 112 |
+| Width 16, 65,536 rounds | 65,535 → 2 | 768 → 768 | 96 → 96 |
+| Closed cycles | 7 → 0 | 224 → 0 | 112 → 528 |
+| Mixed domains | 23 → 16 | 664 → 384 | 176 → 336 |
+| Unique chain | 26 → 26 | 416 → 416 | unchanged |
+| Shared chain | 16 → 16 | 272 → 272 | unchanged |
+
+Except for batches, runs used 1,048,576 iterations. Forwarding built 3,670,016 logical nodes, replacing 91,226,112 cumulative requested bytes with seven frame slots. The batch built 1,048,560 nodes and requested 768 bytes instead of 25,165,440. The peak remained two live blocks. At 16, 256, 4096 and 65,536 rounds, calls fell from rounds minus one to two. The cyclic case trades a larger fixed frame for direct indexing. Mixed domains eliminated 393,216 sweeps and 655,360 visits while preserving 3,276,800 retains and as many decrements. The nested branch test consumed two successive 384-byte results with one block live at a time.
+
+Build `Programs/HeapBench.c` with `-DGENERATIONS` and link the Heap and Independent objects. Arguments `1048576 16` give one warmup then seven CPU-clock samples. Median ns per input unit, normalized by the first argument for all three columns, were 32.372 → 1.818 for forwarding, 1.435 → 0.692 for batches and 3.246 → 1.148 for cycles. Checksums matched from 16 through 4,194,304 inputs. Short runs approach clock resolution. A local C control using explicit seven- and 32-slot arrays took 2.032 and 1.113 ns respectively. These are sampled comparisons. No managed runtime speed comparison was made.
+
+| Original O2 module | Text bytes | Object bytes |
+| --- | ---: | ---: |
+| Heap | 4056 → 4040 | 5144 → 5120 |
+| Independent | 2840 → 2304 | 3584 → 2976 |
+| Integration | 8436 → 8004 | 9696 → 9232 |
+
+The linked O2 benchmark stayed 33,736 bytes with a 16 KiB text segment. At Oz it fell from 34,072 to 34,040 bytes. Heap O3 grew by 24 text bytes in the batch function, where LLVM generated additional conditional exit paths around retained storage. Other dynamic users still import malloc and free. Generations has no undefined symbols.
+
+Of the 26 original programs only those three changed IR or objects at any of the six levels. Classes and Automatic retained 220 and 164 O2 text bytes and no imports. The four addition paths remain eight bytes each, alias return four, distinct identities eight and child extraction twelve. Primitive, struct, class and factory samples remained near 0.68 ns. Dispatch measured 193.41 → 192.69 ns/message at 1,048,576 messages (three-run medians). Identical code makes timing variation in unchanged programs inconclusive. Five separate compiler processes on a generated 80-step forwarding chain with 120 aliases and 120 construction sites had median wall times of 0.04 s both ways and peak resident medians of 93,814,784 → 93,782,016 bytes. These measurements include startup. Analysis iterations were not instrumented.
+
+### Verification and remaining scope
+
+Release build passed. NativeAOT published with existing trimming and Apple debug-map warnings. The suite moved from 266 to 272 passing cases, zero failures and three Windows-only skips. The new checks compare simultaneous chains, alias writes, named arguments, varying lengths, nested exits and dynamic reset periods with Roslyn. Five additional local variants covered unknown, oversized, exact, negative and mutated counts against the preserved compiler on 512 inputs each. Guarded runs covered lengths 1–4096, poisoned retirement, two counter faults and 157 injected failures per run, including both batch acquisitions and a dynamic cyclic fallback. Heap AddressSanitizer and dispatch AddressSanitizer and ThreadSanitizer runs passed. All 27 portable modules verified under both pointer layouts with 81 objects for i386 Linux, x64 Linux and x64 Windows. Four target-bound dispatch modules emitted objects. Only Darwin ARM64 ran natively.
+
+The unique chain can grow with a different seed. A saved interior root can outlive a head reset in the shared chain. The latter could benefit from a proof separating the current chain and an older suffix. Replacement still needs a bound across a field read of the previous result and a second receiving context. The million-step replacement sample still made 2,752,512 requests. Other opportunities include disjoint branch slot sharing, partial subgraph retirement and avoiding redundant initialization where fields are definitely overwritten. Unbounded input and arbitrary escaping pointers cannot justify finite arrays.
+
+Ready for Phase 10 design within the supported ordinary class model. A virtual call needs conservative effects over all possible targets before it can participate in these proofs. Stable shared roots must survive every worker and waiter. Future suspension must preserve live slots and owners outside a returning native frame and account for all completion paths. Shared retirement, unrestricted graphs, virtual representation, async and resource disposal remain separate work.

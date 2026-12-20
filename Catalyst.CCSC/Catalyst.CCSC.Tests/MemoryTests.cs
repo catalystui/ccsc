@@ -127,6 +127,20 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-O3")]
         [DataRow("-Os")]
         [DataRow("-Oz")]
+        public async Task BoundedGenerationsMatchRoslyn(string optimization) {
+            await CompareValues("Generations", optimization, [ "Chains" ]);
+            string ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.DoesNotContain("ccsc.heap", ir);
+            Assert.Contains("result.items", ir);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
         public async Task InferredLifetimesMatchRoslyn(string optimization) {
             await CompareValues("Automatic", optimization, [ "Extract", "Select", "Replace", "Share", "Recurse", "Cycle" ]);
             string ir = File.ReadAllText(PathInOutput("values.ll"));
@@ -1110,7 +1124,8 @@ namespace Catalyst.CCSC.Tests {
             string multiple = module.GetNamedFunction("many_domains").PrintToString();
             Assert.Contains("node.drop", multiple);
             Assert.Contains("node.enqueue", multiple);
-            Assert.Contains("trace.sweep", multiple);
+            Assert.DoesNotContain("trace.", multiple);
+            Assert.Contains("[8 x", multiple);
             string graph = module.GetNamedFunction("many_layouts").PrintToString();
             Assert.Contains("trace.next.layout", graph);
             Assert.Contains("reuse.take", graph);
@@ -1137,7 +1152,13 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("node.overflow", shared);
             Assert.Contains("node.underflow", shared);
             Assert.DoesNotContain("trace.", shared);
-            Assert.Contains("trace.sweep", cycles);
+            Assert.Contains("trace.sweep", module.GetNamedFunction("node_dynamic").PrintToString());
+            Assert.DoesNotContain("trace.", cycles);
+            Assert.DoesNotContain("ccsc.heap", cycles);
+            Assert.Contains("[32 x", cycles);
+            string repeat = module.GetNamedFunction("node_repeat").PrintToString();
+            Assert.Contains("[7 x", repeat);
+            Assert.DoesNotContain("ccsc.heap", repeat);
             Assert.Contains("trace.sweep", module.GetNamedFunction("node_branch").PrintToString());
             Assert.Contains("reuse.take", shared);
             Assert.DoesNotContain("node.retain", cycles);
@@ -1171,7 +1192,8 @@ namespace Catalyst.CCSC.Tests {
                         Heap.Sequence(n, (int)(seed % 3) - 1), Heap.Overlap(n), Heap.StreamPair(n), Heap.Batches(n, (int)(seed & 7)),
                         Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed),
                         Integration.Many(n, seed), Integration.Dag(n, seed), Integration.Graph(n, seed), Integration.Mixed(n, seed),
-                        Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed)
+                        Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed),
+                        Independent.Dynamic(n, seed), Heap.Varying(n, (int)(seed & 7)), Heap.Nested(n, (int)(seed % 3) - 1)
                     ];
                 }
                 """;
@@ -1194,7 +1216,7 @@ namespace Catalyst.CCSC.Tests {
                 #include <pthread.h>
                 #define WORKER void *
                 #endif
-                extern int heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
+                extern int node_dynamic(int,unsigned), heap_varying(int,int), heap_nested(int,int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
                 extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
                 extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
                 extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
@@ -1212,7 +1234,7 @@ namespace Catalyst.CCSC.Tests {
                     for (int i=0;i<4096;i++) {
                         seed = seed * 1664525u + 1013904223u;
                         int n = (int)((seed >> 8) % 524) - 8;
-                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed));
+                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed),node_dynamic(n,seed),heap_varying(n,(int)(seed&7)),heap_nested(n,(int)(seed%3)-1));
                     }
                 #ifdef _WIN32
                     HANDLE threads[4];

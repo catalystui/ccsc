@@ -77,6 +77,30 @@ public static class Heap {
         return sum + Sum(Build(n));
     }
 
+    [CCSC.NativeExport("heap_nested")]
+    public static int Nested(int n, int mode) {
+        if (mode >= 0) {
+            HeapNode? first = BuildExact(n);
+            if (mode == 0) {
+                return Sum(first);
+            }
+            int result = Sum(first);
+            HeapNode? second = BuildExact(n);
+            return result + Sum(second);
+        }
+        return -1;
+    }
+
+    [CCSC.NativeExport("heap_varying")]
+    public static int Varying(int n, int rounds) {
+        int sum = 0;
+        while (rounds-- > 0) {
+            HeapNode? current = BuildExact(n + rounds);
+            sum += Sum(current);
+        }
+        return sum;
+    }
+
     [CCSC.NativeExport("heap_batches")]
     public static int Batches(int n, int rounds) {
         HeapNode? saved = BuildExact(n);

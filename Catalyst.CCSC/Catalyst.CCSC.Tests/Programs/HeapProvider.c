@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <time.h>
 
+extern int heap_nested(int,int), heap_varying(int,int), node_dynamic(int,unsigned);
 extern int heap_local_pair(int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
 extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
@@ -196,6 +197,14 @@ int main(void) {
         assert(acquired > 0 && acquired <= blocks);
         check(acquired);
     }
+    assert(heap_batches(0, 16) == 0 && heap_batches(-1, 16) == 0 && heap_nested(16, -1) == -1);
+    check(0);
+    assert(heap_batches(16, 0) == 120 && heap_nested(16, 0) == 120);
+    check(2);
+    assert(heap_nested(16, 1) == 240 && peak == 384);
+    check(2);
+    assert(heap_varying(1, 4) == 10 && peak == 96 && total == 240);
+    check(4);
     for (int rounds = 16; rounds <= 65536; rounds *= 16) {
         int consumed = 1;
         for (int i = rounds - 1; i > 2; i--) {
@@ -203,8 +212,8 @@ int main(void) {
         }
         assert(heap_batches(16, rounds) == 120 * consumed);
         printf("batches %d: %d calls, %d releases, %zu allocated, %zu peak bytes\n", rounds, acquired, released, total, peak);
-        assert(peak_blocks == 2 && peak == 768 && total == 384u * (rounds - 1));
-        check(rounds - 1);
+        assert(peak_blocks == 2 && peak == 768 && total == 768);
+        check(2);
     }
     /* Sample live requests inside every acquisition, before any exit cleanup.
        A million iterations must fit the same envelopes as a short run. */
@@ -219,12 +228,15 @@ int main(void) {
         check(16);
         (void)node_cycles(n, 1847);
         printf("cycles %d: %d calls, %zu peak bytes\n", n, acquired, peak);
+        assert(!peak && !total);
+        check(0);
+        (void)node_dynamic(n, 1847);
         assert(peak == 7 * 32);
         check(7);
         (void)node_repeat(n);
         printf("repeat %d: %d calls, %zu peak bytes\n", n, acquired, peak);
-        assert(peak == 7 * 16 + 3 * 8);
-        check(17 * (n / 8));
+        assert(!peak && !total);
+        check(0);
     }
     for (unsigned seed = 0; seed < 64; seed++) {
         check_graph(seed);
@@ -267,7 +279,7 @@ int main(void) {
         check(2);
     }
     counter_fault = 0;
-    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_cycles, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
+    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
     fail_at = 1;
     if (setjmp(failure) == 0) {
         (void)HistorySum(4096);
@@ -280,6 +292,18 @@ int main(void) {
         if (setjmp(failure) == 0) {
             (void)heap_sequence(32, 1);
             abort();
+        }
+        assert(!requested && released == acquired - 1);
+        acquired = released = 0;
+        failures++;
+    }
+    for (fail_at = 1; fail_at <= 2; fail_at++) {
+        if (setjmp(failure) == 0) {
+            (void)heap_batches(16, 32);
+            abort();
+        }
+        for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+            if (live[i].data) test_release(live[i].data);
         }
         assert(!requested && released == acquired - 1);
         acquired = released = 0;

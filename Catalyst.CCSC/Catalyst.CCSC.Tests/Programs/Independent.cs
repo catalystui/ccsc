@@ -79,6 +79,34 @@ public static class Independent {
         return saved == head ? sum : sum + 1;
     }
 
+    [CCSC.NativeExport("node_dynamic")]
+    public static int Dynamic(int n, uint seed) {
+        Link? head = null, saved = null;
+        int reset = (seed & 1) != 0 ? 31 : 63;
+        int sum = 0;
+        while (n-- > 0) {
+            seed = seed * 1664525u + 1013904223u;
+            head = new Link { Next = head, Value = n };
+            if ((seed & 2) != 0) {
+                saved = head;
+            }
+            if (saved != null) {
+                if ((seed & 32) != 0) {
+                    saved.Next = head;
+                }
+                sum += saved.Value;
+            }
+            if ((n & 7) == 0) {
+                head.Next = head;
+                head = null;
+                if ((n & reset) == 0) {
+                    saved = null;
+                }
+            }
+        }
+        return saved == head ? sum : sum + 1;
+    }
+
     private static int Read(Branch? node) => node == null ? 0 : node.Value;
 
     [CCSC.NativeExport("node_branch")]

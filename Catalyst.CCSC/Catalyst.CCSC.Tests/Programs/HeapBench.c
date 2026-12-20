@@ -142,7 +142,27 @@ extern int heap_exact(int), heap_stream(int);
 extern int heap_exact(int);
 #endif
 
-#if defined(AUTOMATIC)
+#if defined(GENERATIONS)
+extern int node_repeat(int), node_cycles(int,unsigned), heap_batches(int,int);
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    int n = atoi(argv[1]), width = atoi(argv[2]);
+    if (width < 1 || width > n) return 1;
+    double scale = 1e9 / CLOCKS_PER_SEC / n;
+    for (int i = 0; i < 8; i++) {
+        clock_t start = clock();
+        int chains = node_repeat(n);
+        clock_t a = clock();
+        int batches = heap_batches(width, n / width);
+        clock_t b = clock();
+        int cycles = node_cycles(n, 1847);
+        clock_t end = clock();
+        if (i) printf("%.3f %.3f %.3f %d %d %d\n", (a-start)*scale, (b-a)*scale, (end-b)*scale, chains, batches, cycles);
+    }
+    return 0;
+}
+#elif defined(AUTOMATIC)
 extern int heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int);
 
 int main(int argc, char **argv) {

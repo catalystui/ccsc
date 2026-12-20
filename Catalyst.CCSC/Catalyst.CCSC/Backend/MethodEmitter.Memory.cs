@@ -70,7 +70,7 @@ namespace Catalyst.CCSC.Backend {
         private void PrepareRegions(ObjectPlan plan) {
             _dynamic.Clear();
             _ownedBlocks.Clear();
-            if (_acquire.Handle == 0 && (plan.Domains.Count != 0 || plan.Received.Count != 0 || plan.Regions.Values.Any(r => r.Storage != ObjectPlan.Backing.Frame))) {
+            if (_acquire.Handle == 0 && (plan.Domains.Count != 0 || plan.Received.Count != 0 || plan.Regions.Values.Any(r => !r.CallerArray && r.Storage != ObjectPlan.Backing.Frame))) {
                 _acquire = module.AddFunction("ccsc.heap.acquire", LLVMTypeRef.CreateFunction(Pointer, [ context.Int64Type ]));
                 _release = module.AddFunction("ccsc.heap.release", LLVMTypeRef.CreateFunction(context.VoidType, [ Pointer ]));
             }
@@ -99,6 +99,10 @@ namespace Catalyst.CCSC.Backend {
                     storage.Pending = builder.BuildAlloca(Pointer, "node.pending");
                 }
             }
+            foreach ((IInvocationOperation call, int capacity) in plan.FixedResults) {
+                LLVMTypeRef array = LLVMTypeRef.CreateArray(Layout(call.Type!, call.Syntax), (uint) capacity);
+                _objectStorage.Add(call, builder.BuildAlloca(array, "result.items"));
+            }
             foreach ((IOperation call, ObjectPlan.Backing storage) in plan.Received) {
                 LLVMValueRef owner = builder.BuildAlloca(Pointer, "heap.owner");
                 Store(LLVMValueRef.CreateConstNull(Pointer), owner);
@@ -117,13 +121,15 @@ namespace Catalyst.CCSC.Backend {
             _loopRegions.Clear();
             _owningBindings.Clear();
             foreach ((IOperation site, ObjectPlan.Region policy) in plan.Regions) {
-                if (policy.Storage != ObjectPlan.Backing.Frame) {
+                if (!policy.CallerArray && policy.Storage != ObjectPlan.Backing.Frame) {
                     LLVMValueRef head = _resultStorage;
                     if (policy != plan.Transferred) {
                         head = builder.BuildAlloca(Pointer, "heap.head");
                         _ownedBlocks.Add((head, policy.Storage));
                     }
-                    Store(LLVMValueRef.CreateConstNull(Pointer), head);
+                    if (!policy.PreserveOwner) {
+                        Store(LLVMValueRef.CreateConstNull(Pointer), head);
+                    }
                     LLVMValueRef used = default, limit = default;
                     if (policy.Storage == ObjectPlan.Backing.Growing) {
                         used = builder.BuildAlloca(context.Int32Type, "heap.used");
@@ -164,7 +170,9 @@ namespace Catalyst.CCSC.Backend {
             LLVMTypeRef layout = policy.GroupLoop != null ? context.GetStructType(policy.Sites.Select(SiteLayout).ToArray(), false) : SiteLayout(site);
             LLVMValueRef capacity = Index(context.Int32Type, policy.Capacity);
             LLVMValueRef data;
-            if (policy.Extent is { } extent) {
+            if (policy.CallerArray) {
+                data = _resultStorage;
+            } else if (policy.Extent is { } extent) {
                 // The guard may exit before reaching the loop. Never use an
                 // unchecked argument for the entry-block allocation.
                 LLVMValueRef count = extent is IParameterReferenceOperation limit
@@ -516,7 +524,7 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private void EndRegion(IOperation site) {
-            // The planner only schedules outermost statements. Earlier returns
+            // The site and its uses share a non-repeating block. Earlier returns
             // already emitted cleanup, and later paths cannot revisit this site.
             (LLVMValueRef head, ObjectPlan.Backing storage) = _dynamic.TryGetValue(site, out DynamicStorage? region)
                 ? (region.Head, region.Plan.Storage) : (_objectStorage[site], _plan.Received[site]);
@@ -566,7 +574,12 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMValueRef zero = Index(context.Int32Type, 0), one = Index(context.Int32Type, 1);
             LLVMValueRef index;
-            if (region.Plan.Lifetime.Sequential) {
+            if (region.Plan.CallerIndex is { } induction) {
+                // The caller proved the range for this particular destination.
+                index = Load(context.Int32Type, slots[induction]);
+            } else if (region.Plan.PeriodicIndex is { } countdown) {
+                index = builder.BuildAnd(Load(context.Int32Type, slots[countdown]), Index(context.Int32Type, region.Plan.Capacity - 1));
+            } else if (region.Plan.Lifetime.Sequential) {
                 index = Load(context.Int32Type, region.Counts);
                 TrapIf(builder.BuildICmp(LLVMIntPredicate.LLVMIntUGE, index, region.Capacity), "region.capacity");
                 LLVMValueRef next = builder.BuildAdd(index, one);

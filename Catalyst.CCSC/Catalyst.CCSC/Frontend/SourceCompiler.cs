@@ -78,6 +78,10 @@ namespace Catalyst.CCSC.Frontend {
 
         internal sealed class Region {
             internal Backing Storage;
+            internal IParameterSymbol? PeriodicIndex;
+            internal ISymbol? CallerIndex;
+            internal bool CallerArray => CallerIndex != null;
+            internal bool PreserveOwner;
             internal ILocalSymbol? Induction;
             internal readonly Lifetime Lifetime = new();
             internal int Capacity;
@@ -85,7 +89,7 @@ namespace Catalyst.CCSC.Frontend {
             internal ILoopOperation? ExtentLoop;
             internal bool FitsOccupancyMask => Capacity <= 64;
             internal int CounterBytes => Capacity <= 256 ? 1 : Capacity <= 65536 ? 2 : 4;
-            internal long MetadataBytes => Lifetime.Counted ? (long) Capacity * CounterBytes : Lifetime.Sequential && Capacity > 1 ? sizeof(int) : 0;
+            internal long MetadataBytes => CallerArray || PeriodicIndex != null ? 0 : Lifetime.Counted ? (long) Capacity * CounterBytes : Lifetime.Sequential && Capacity > 1 ? sizeof(int) : 0;
             internal ILoopOperation? GroupLoop;
             internal ILoopOperation? SelectionLoop;
             internal readonly List<IOperation> Sites = [];
@@ -100,6 +104,8 @@ namespace Catalyst.CCSC.Frontend {
         // A transferred region uses the existing private destination argument
         // for its owner cell. The normal result is the selected object pointer.
         internal Region? Transferred;
+        internal readonly Dictionary<IInvocationOperation, int> FixedResults = [];
+        internal readonly HashSet<IInvocationOperation> ReusableResults = [];
         internal readonly HashSet<IInvocationOperation> Replacements = [];
         internal readonly Dictionary<IOperation, List<IOperation>> ReleaseAfter = [];
         internal readonly Dictionary<ILoopOperation, List<IInvocationOperation>> RepeatedReceivers = [];
@@ -1108,7 +1114,7 @@ namespace Catalyst.CCSC.Frontend {
                         ConstructionParent(site)
                             is not IVariableInitializerOperation { Parent: IVariableDeclaratorOperation root } ||
                         !SymbolEqualityComparer.Default.Equals(root.Symbol, plan.ReceiverRoot(receiver.Local)) || rebound.Contains(root.Symbol) ||
-                        !plan.FrameSites.Contains(site) || plan.Regions.Count != 0 || plan.Domains.Count != 0 || plan.Received.Count != 0) {
+                        !plan.FrameSites.Contains(site) || plan.Regions.Count != 0 || plan.Domains.Count != 0 || plan.Received.Count != 0 || plan.FixedResults.Count != 0) {
                         throw CompilationError.At(entry.Instance.Syntax, "A worker receiver requires a stable, non-null frame root with no independently retiring storage.", "CCSC1002");
                     }
                 }
@@ -1589,6 +1595,7 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
+            PlanFactoryStorage(plans, bySymbol);
             // Fold a pure forwarding procedure at its call sites. A thread
             // handle never becomes a source argument in the native ABI.
             HashSet<IMethodSymbol> forwarders = new(SymbolEqualityComparer.Default);
@@ -1630,7 +1637,7 @@ namespace Catalyst.CCSC.Frontend {
             foreach (ObjectPlan plan in plans.Values) {
                 Pack(plan.FrameSites);
                 Pack(plan.ResultMembers);
-                long frameUnits = plan.FrameSites.Sum(SiteUnits) + plan.Received.Count + plan.Replacements.Count + plan.MonitorRoots.Count + plan.WaitRoots.Count;
+                long frameUnits = plan.FrameSites.Sum(SiteUnits) + plan.FixedResults.Sum(pair => Units(pair.Key.Type!) * pair.Value) + plan.Received.Count + plan.Replacements.Count + plan.MonitorRoots.Count + plan.WaitRoots.Count;
                 foreach (IndependentDomain domain in plan.Domains) {
                     frameUnits += domain.Policy == Retirement.Trace ? 2 + domain.Layouts.Length : domain.Branching ? 1 : 0;
                     frameUnits += domain.CacheLimit > 0 ? 2 : 0;
@@ -1650,6 +1657,10 @@ namespace Catalyst.CCSC.Frontend {
                         continue;
                     }
                     Lifetime lifetime = region.Lifetime;
+                    if (region.CallerArray) {
+                        // Data is accounted for at the receiving call.
+                        continue;
+                    }
                     if (region.Storage != Backing.Frame) {
                         // One cursor and owner per site. A growing block also
                         // stores its predecessor before the aligned payload.
@@ -2418,6 +2429,149 @@ namespace Catalyst.CCSC.Frontend {
             }
         }
 
+        // Limit the extra entry-frame storage chosen by this optimization.
+        // Larger or unknown bounds retain the existing dynamic strategy.
+        private const int REUSE_BYTES = 512;
+
+        private static IParameterSymbol? Countdown(ILoopOperation loop, Flow flow) {
+            if (loop is not IWhileLoopOperation { ConditionIsTop: true, ConditionIsUntil: false, Condition:
+                IBinaryOperation { OperatorKind: BinaryOperatorKind.GreaterThan, OperatorMethod: null,
+                    LeftOperand: IIncrementOrDecrementOperation { Kind: OperationKind.Decrement, IsPostfix: true,
+                        Target: IParameterReferenceOperation count }, RightOperand.ConstantValue: { HasValue: true, Value: 0 } } } ||
+                count.Parameter is not { RefKind: RefKind.None, Type.SpecialType: SpecialType.System_Int32 } ||
+                EnclosingLoop(loop) != null || !Unchanged(flow, count.Parameter, count)) {
+                return null;
+            }
+            return count.Parameter;
+        }
+
+        private static bool Unchanged(Flow flow, IParameterSymbol parameter, IOperation? except = null) =>
+            parameter.RefKind == RefKind.None && flow.Operations.OfType<IParameterReferenceOperation>().All(read =>
+                read == except || !SymbolEqualityComparer.Default.Equals(read.Parameter, parameter) || ReadOnlyUse(read));
+
+        private static int? MaskBound(IBinaryOperation binary) {
+            if (binary is { OperatorKind: BinaryOperatorKind.And, OperatorMethod: null, Type.SpecialType: SpecialType.System_Int32 }) {
+                if (binary.RightOperand.ConstantValue is { HasValue: true, Value: int mask } && mask >= 0) {
+                    return mask;
+                }
+                if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: int reverse } && reverse >= 0) {
+                    return reverse;
+                }
+            }
+            return null;
+        }
+
+        private static void PlanFactoryStorage(Dictionary<IMethodSymbol, ObjectPlan> plans, Dictionary<IMethodSymbol, Flow> flows) {
+            if (!plans.Values.Any(p => p.RepeatedReceivers.Count != 0)) {
+                return;
+            }
+            Dictionary<IMethodSymbol, List<(IMethodSymbol Caller, IInvocationOperation Call)>> incoming = new(SymbolEqualityComparer.Default);
+            HashSet<Region> incompatible = [];
+            foreach ((IMethodSymbol caller, Flow flow) in flows) {
+                ObjectPlan owner = plans[caller];
+                foreach (IInvocationOperation call in flow.Operations.OfType<IInvocationOperation>()) {
+                    if (!plans.TryGetValue(call.TargetMethod, out ObjectPlan? target) || target.Transferred is not { } region) {
+                        continue;
+                    }
+                    if (!incoming.TryGetValue(call.TargetMethod, out List<(IMethodSymbol, IInvocationOperation)>? edges)) {
+                        incoming.Add(call.TargetMethod, edges = []);
+                    }
+                    edges.Add((caller, call));
+                    if (owner.CallerSites.Contains(call) && owner.Transferred is { } other && other != region) {
+                        incompatible.Add(region);
+                        incompatible.Add(other);
+                    }
+                }
+            }
+            foreach ((IMethodSymbol method, ObjectPlan factory) in plans) {
+                if (method.MethodKind != MethodKind.Ordinary || !incoming.ContainsKey(method) || factory.Transferred is not { } region || incompatible.Contains(region) ||
+                    factory.Regions.FirstOrDefault(pair => pair.Value == region).Key is not IObjectCreationOperation site ||
+                    EnclosingLoop(site) is not { } loop) {
+                    continue;
+                }
+                if (region.Storage == Backing.Exact && region.Extent is IParameterReferenceOperation extent && Unchanged(flows[method], extent.Parameter)) {
+                    // Keep the lazy owner only across iterations with exactly
+                    // the same extent. A skipped or zero-trip call stays empty.
+                    foreach ((IMethodSymbol caller, IInvocationOperation call) in incoming[method]) {
+                        ObjectPlan owner = plans[caller];
+                        if (EnclosingLoop(call) is { } iteration && owner.RepeatedReceivers.TryGetValue(iteration, out List<IInvocationOperation>? calls) &&
+                            calls.Contains(call) && SourceCompiler.Actual(call, extent.Parameter.Ordinal) is { } argument &&
+                            (argument.ConstantValue.HasValue || argument is IParameterReferenceOperation input && Unchanged(flows[caller], input.Parameter))) {
+                            owner.ReusableResults.Add(call);
+                            region.PreserveOwner = true;
+                        }
+                    }
+                }
+                if (site.Constructor is not { IsImplicitlyDeclared: true } || EnclosingLoop(loop) != null ||
+                    (region.Storage == Backing.Exact ? (region.Extent as IParameterReferenceOperation)?.Parameter : Countdown(loop, flows[method])) is not { } count ||
+                    region.Storage == Backing.Exact && !Unchanged(flows[method], count)) {
+                    continue;
+                }
+                TryCallerArray(region, count, site);
+            }
+
+            // Trace the count backwards through a closed family of direct
+            // forwarders. A cycle contributes no new input when it only copies
+            // the same parameter. Every external edge needs a finite proof.
+            void TryCallerArray(Region region, IParameterSymbol count, IObjectCreationOperation site) {
+                HashSet<IParameterSymbol> seen = new(SymbolEqualityComparer.Default);
+                HashSet<IMethodSymbol> methods = new(SymbolEqualityComparer.Default);
+                Stack<IParameterSymbol> work = new();
+                work.Push(count);
+                int capacity = 1;
+                List<(ObjectPlan Owner, IInvocationOperation Call, ILoopOperation Loop, int Slots)> receivers = [];
+                while (work.TryPop(out IParameterSymbol? current)) {
+                    if (!seen.Add(current)) {
+                        continue;
+                    }
+                    IMethodSymbol symbol = (IMethodSymbol) current.ContainingSymbol;
+                    if (!methods.Add(symbol) || !incoming.TryGetValue(symbol, out List<(IMethodSymbol Caller, IInvocationOperation Call)>? edges)) {
+                        return;
+                    }
+                    foreach ((IMethodSymbol caller, IInvocationOperation call) in edges) {
+                        ObjectPlan owner = plans[caller];
+                        IOperation? actual = SourceCompiler.Actual(call, current.Ordinal);
+                        if (owner.CallerSites.Contains(call)) {
+                            if (caller.MethodKind != MethodKind.Ordinary || owner.Transferred != region ||
+                                actual is not IParameterReferenceOperation input || !Unchanged(flows[caller], input.Parameter)) {
+                                return;
+                            }
+                            work.Push(input.Parameter);
+                            continue;
+                        }
+                        if (EnclosingLoop(call) is not { } iteration || !owner.RepeatedReceivers.TryGetValue(iteration, out List<IInvocationOperation>? calls) ||
+                            !calls.Contains(call) || actual == null) {
+                            return;
+                        }
+                        int? bound = actual.ConstantValue is { HasValue: true, Value: int value } ? value : actual is IBinaryOperation binary ? MaskBound(binary) : null;
+                        if (bound == null) {
+                            return;
+                        }
+                        capacity = Math.Max(capacity, bound.Value);
+                        receivers.Add((owner, call, iteration, Math.Max(1, bound.Value)));
+                    }
+                }
+                long units = Units(site.Type!);
+                if (receivers.Count == 0 || capacity > REUSE_BYTES / 8 / units ||
+                    receivers.GroupBy(r => r.Owner).Any(group => group.Sum(r => units * r.Slots) +
+                        group.Key.FixedResults.Sum(pair => Units(pair.Key.Type!) * pair.Value) > REUSE_BYTES / 8)) {
+                    return;
+                }
+                region.CallerIndex = region.Storage == Backing.Exact ? region.Induction! : count;
+                region.Capacity = capacity;
+                foreach ((ObjectPlan owner, IInvocationOperation call, ILoopOperation iteration, int slots) in receivers) {
+                    owner.Received.Remove(call);
+                    owner.ReusableResults.Remove(call);
+                    owner.FixedResults.Add(call, slots);
+                    List<IInvocationOperation> calls = owner.RepeatedReceivers[iteration];
+                    calls.Remove(call);
+                    if (calls.Count == 0) {
+                        owner.RepeatedReceivers.Remove(iteration);
+                    }
+                }
+            }
+        }
+
         private static void PlanRegionEnds(IBlockOperation body, Flow flow, ObjectPlan plan) {
             foreach (IInvocationOperation call in plan.Received.Keys.OfType<IInvocationOperation>()) {
                 if (EnclosingLoop(call) == null) {
@@ -2431,7 +2585,18 @@ namespace Catalyst.CCSC.Frontend {
             }
 
             void Schedule(IOperation site) {
-                if (RegionEnd(site, body, flow, plan) is not { } last ||
+                // Restrict cleanup to a branch only when the construction
+                // and every use are confined to that non-repeating block.
+                IOperation? last = null;
+                for (IOperation? scope = site.Parent; scope != null; scope = scope.Parent) {
+                    if (scope is IBlockOperation && EnclosingLoop(scope) == null) {
+                        last = RegionEnd(site, scope, flow, plan);
+                        if (last != null || scope == body) {
+                            break;
+                        }
+                    }
+                }
+                if (last == null ||
                     !flow.Operations.Any(op => op.Syntax.SpanStart >= last.Syntax.Span.End && op is IInvocationOperation or ILoopOperation)) {
                     return;
                 }
@@ -2625,6 +2790,43 @@ namespace Catalyst.CCSC.Frontend {
         // A closed local domain admits direct node release. An immutable
         // successor always points to an older node. Mutable edges instead
         // require a complete root set at a statement-free loop boundary.
+        // A unit countdown visits each residue exactly once between cuts.
+        // Prove the entire graph unreachable on the zero residue by walking
+        // the executed suffix backwards. Reject any path around the cut.
+        private static int? ResetPeriod(ILoopOperation loop, IParameterSymbol index, HashSet<ILocalSymbol> roots) {
+            if (loop.Body.DescendantsAndSelf().Any(op => op is IBranchOperation)) {
+                return null;
+            }
+            HashSet<ILocalSymbol> pending = new(roots, SymbolEqualityComparer.Default);
+            int period = 1;
+            return Clears(loop.Body) && pending.Count == 0 ? period : null;
+
+            bool Clears(IOperation statement) {
+                if (statement is IBlockOperation block) {
+                    for (int i = block.Operations.Length - 1; i >= 0 && pending.Count != 0; i--) {
+                        if (!Clears(block.Operations[i])) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (statement is IConditionalOperation { Condition: IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals, OperatorMethod: null,
+                    LeftOperand: IBinaryOperation bits, RightOperand.ConstantValue: { HasValue: true, Value: 0 } } } branch &&
+                    MaskBound(bits) is int mask && mask < int.MaxValue && (mask & (mask + 1)) == 0 &&
+                    (bits.LeftOperand is IParameterReferenceOperation left && SymbolEqualityComparer.Default.Equals(left.Parameter, index) ||
+                     bits.RightOperand is IParameterReferenceOperation right && SymbolEqualityComparer.Default.Equals(right.Parameter, index))) {
+                    period = Math.Max(period, mask + 1);
+                    return Clears(branch.WhenTrue);
+                }
+                if (statement is IExpressionStatementOperation { Operation: ISimpleAssignmentOperation {
+                    Target: ILocalReferenceOperation target, Value.ConstantValue: { HasValue: true, Value: null } } }) {
+                    pending.Remove(target.Local);
+                    return true;
+                }
+                return false;
+            }
+        }
+
         private static bool TryPlanIndependent(Flow flow, ObjectPlan plan, HashSet<IOperation> group, ILoopOperation loop) {
             // A domain owns every construction of its node types in this
             // invocation. Foreign references may leave it only as borrows.
@@ -2726,16 +2928,25 @@ namespace Catalyst.CCSC.Frontend {
             if (!retires || !heads.IsSubsetOf(roots) || (layouts.Length > 1 || incoming.Count > 0) && !mutable) {
                 return false;
             }
+            if (sites.Length == 1 && incoming.Count == 0 && borrows.Count == 0 && !flow.HasHolders &&
+                sites[0].Parent?.Parent?.Parent == loop.Body && plan.Regions.Count == 1 &&
+                Countdown(loop, flow) is { } index && ResetPeriod(loop, index, roots) is int period &&
+                Units(sites[0].Type!) <= REUSE_BYTES / 8 / period) {
+                Region bounded = new() { Capacity = period, PeriodicIndex = index };
+                bounded.Lifetime.Release = Reclamation.ScopeExit;
+                bounded.Sites.Add(sites[0]);
+                plan.Regions[sites[0]] = bounded;
+                return true;
+            }
             bool movesHead = !mutable && edges.Length == 1 && sites.All(site =>
                 site.Initializer?.Initializers.OfType<ISimpleAssignmentOperation>().Any(a =>
                     a.Target is IFieldReferenceOperation field && SymbolEqualityComparer.Default.Equals(field.Field, edges[0]) &&
                     SymbolEqualityComparer.Default.Equals(BindingSymbol(a.Value), BindingSymbol(((ISimpleAssignmentOperation) site.Parent!).Target))) == true);
             unique &= roots.SetEquals(heads) && movesHead;
             Retirement policy = mutable ? Retirement.Trace : unique ? Retirement.Unique : Retirement.Counted;
-            const int IDLE_BYTES = 512;
             // Branching graphs and coupled layouts retire several edges or
             // sites per operation. Allow a larger burst in those domains.
-            int idle = layouts.Length > 1 || policy == Retirement.Counted && edges.Length > 1 ? 2 * IDLE_BYTES : IDLE_BYTES;
+            int idle = layouts.Length > 1 || policy == Retirement.Counted && edges.Length > 1 ? 2 * REUSE_BYTES : REUSE_BYTES;
             long largest = layouts.Max(Units);
             long stride = largest * 8 + (mutable ? 16 : unique ? 0 : edges.Length > 1 ? 8 : 4);
             // Avoid padding widely different layouts into a single cache.
@@ -3145,13 +3356,8 @@ namespace Catalyst.CCSC.Frontend {
                 if (value is not IBinaryOperation binary) {
                     return null;
                 }
-                if (binary.OperatorKind == BinaryOperatorKind.And) {
-                    if (binary.RightOperand.ConstantValue is { HasValue: true, Value: int mask } && mask >= 0) {
-                        return (0, mask);
-                    }
-                    if (binary.LeftOperand.ConstantValue is { HasValue: true, Value: int reverse } && reverse >= 0) {
-                        return (0, reverse);
-                    }
+                if (MaskBound(binary) is int mask) {
+                    return (0, mask);
                 }
                 if (binary.OperatorKind == BinaryOperatorKind.Remainder && binary.RightOperand.ConstantValue is { HasValue: true, Value: int divisor } && divisor != 0) {
                     long magnitude = Math.Abs((long) divisor) - 1;
