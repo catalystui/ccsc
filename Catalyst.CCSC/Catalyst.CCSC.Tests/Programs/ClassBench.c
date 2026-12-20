@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <time.h>
 
-#ifdef REFERENCE_C
+#if defined(INHERITANCE)
+extern int Add(int, int), Dispatch(int, int), Identity(int, int), Construct(int, int);
+extern int Factory(int, int), Ownership(int, int), Hiding(int, int), Reassign(int, int);
+extern int Implicit(int, int), Choose(int, int);
+#elif defined(REFERENCE_C)
 typedef struct { int x, y; } Point;
 #ifdef _MSC_VER
 __declspec(noinline)
@@ -29,7 +33,18 @@ static void measure(const char *name, int (*run)(int, int), unsigned n) {
 
 int main(int argc, char **argv) {
     unsigned n = argc == 2 ? (unsigned)strtoul(argv[1], NULL, 10) : 50000000;
-#ifdef REFERENCE_C
+#if defined(INHERITANCE)
+    measure("inherited", Add, n);
+    measure("dispatch", Dispatch, n);
+    measure("identity", Identity, n);
+    measure("construction", Construct, n);
+    measure("factory", Factory, n);
+    measure("ownership", Ownership, n);
+    measure("hiding", Hiding, n);
+    measure("reassign", Reassign, n);
+    measure("automatic", Implicit, n);
+    measure("choice", Choose, n);
+#elif defined(REFERENCE_C)
     measure("native", Native, n);
 #else
     measure("primitive", Primitive, n);

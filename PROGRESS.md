@@ -89,7 +89,7 @@ Local experiments produced 2 KiB Hello World and 3.5 KiB Mandelbrot executables.
 
 ## Compiler-directed object storage
 
-CCSC compiles source classes with primitive and reference fields, instance constructors, object initializers, and nonvirtual instance methods. Bound reference uses determine when storage can be eliminated, split into scalars, held in an invocation or its bounded region, supplied by a caller, or represented by an immutable static object. Internal calls support borrowing and fresh factory results. The native ABI is unchanged.
+CCSC compiles source classes with primitive and reference fields, instance constructors, object initializers, and ordinary and virtual instance methods. See the Phase 10 section for single inheritance and dispatch limits. Bound reference uses determine when storage can be eliminated, split into scalars, held in an invocation or its bounded region, supplied by a caller, or represented by an immutable static object. Internal calls support borrowing and fresh factory results. The native ABI is unchanged.
 
 [Objects.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Objects.cs) and the [memory tests](Catalyst.CCSC/Catalyst.CCSC.Tests/MemoryTests.cs) cover initializer effects, shared mutations, borrowed results, distinct identities, forwarding caller storage, loop reuse, recursion, and rejected escapes. They inspect portable IR under 32- and 64-bit pointer layouts, run native callers at O0, O2, and Oz, and inspect the import directory of a freestanding Windows x64 object example. The layout checks do not execute a 32-bit program. On the Windows x64 verification host, both an import-free object example and an empty returning entry remained alive. The object example exited successfully with explicit `ExitProcess`.
 
@@ -1288,3 +1288,76 @@ Release build passed. NativeAOT published with existing trimming and Apple debug
 The unique chain can grow with a different seed. A saved interior root can outlive a head reset in the shared chain. The latter could benefit from a proof separating the current chain and an older suffix. Replacement still needs a bound across a field read of the previous result and a second receiving context. The million-step replacement sample still made 2,752,512 requests. Other opportunities include disjoint branch slot sharing, partial subgraph retirement and avoiding redundant initialization where fields are definitely overwritten. Unbounded input and arbitrary escaping pointers cannot justify finite arrays.
 
 Ready for Phase 10 design within the supported ordinary class model. A virtual call needs conservative effects over all possible targets before it can participate in these proofs. Stable shared roots must survive every worker and waiter. Future suspension must preserve live slots and owners outside a returning native frame and account for all completion paths. Shared retirement, unrestricted graphs, virtual representation, async and resource disposal remain separate work.
+
+## Phase 10 — single inheritance and polymorphic calls
+
+### Representation and call analysis
+
+The earlier planner could size an object from its declared class and follow one callee per call. A derived object can add fields and change behavior through a base view. CCSC now orders fields base first, keeps hidden fields distinct and uses one receiver address. The private result convention accounts for concrete sizes and separate graph members. The compiler excludes uncertain base-shaped storage from ordinary slot coalescing.
+
+The [language reference](docs/lang/en-US/language-reference/index.md#inheritance) describes construction, hiding and override semantics. Derived initializers run before the base constructor. The receiver already has its final dispatch behavior during a virtual call from that constructor. An explicit base call goes directly to the selected implementation.
+
+A per-compilation plan caches Roslyn override chains and possible implementations. An immutable alias, exact construction or common implementation can yield a direct call. A two-way construction can preserve its original condition for direct dispatch after argument evaluation. The [compiler reference](docs/lang/en-US/compiler-reference/index.md#inheritance-and-dispatch) describes the remaining private pointer and table cases. Unused abstract prototypes disappear during portable IR cleanup. A surviving unresolved abstract call is an error.
+
+The fixed-point analysis incorporates possible captures and null inputs across overrides. Worker conflict analysis follows the possible implementations. A fixed method group needs one concrete entry. A base alias of a stable worker root uses the same monitor as the derived view. The compiler rejects incompatible virtual return conventions instead of guessing ownership.
+
+### Replacement and storage measurements
+
+At `656e035` each replacement evaluated a scalar argument from the old head, acquired fresh growing blocks, then retired the old owner. The existing isolation proof excludes surviving aliases. For an uninterrupted countdown ending in a prepend, the final node sees count zero. An unchanged field assigned that count plus a constant therefore bounds the previous-result input. The mask contributes at most seven and the field at most one. The other call to the same factory takes an independent masked extent of at most 32. Neither bound depends on iteration count or seed.
+
+The guarded provider ran the original replacement workload at seed 1847. The old peak was six live blocks and 336 requested bytes. Both compilers produced the same checksum at each size, including 1,048,577 at the largest size. Each acquisition had a matching release.
+
+| Iterations | Old acquisitions | Old cumulative bytes | New acquisitions and requested bytes |
+| ---: | ---: | ---: | ---: |
+| 16 | 42 | 1,936 | 0 |
+| 256 | 672 | 30,976 | 0 |
+| 4,096 | 10,752 | 495,616 | 0 |
+| 65,536 | 172,032 | 7,929,856 | 0 |
+| 1,048,576 | 2,752,512 | 126,877,696 | 0 |
+
+The replacement array reserves eight 16-byte nodes. The O2 function frame grew from 112 to 128 bytes and text shrank from 384 to 176 bytes. The second caller reserves 32 nodes. Its frame grew from 96 to 624 bytes while provider calls fell from 17 to 16 and peak provider bytes from 296 to 272. These are local frame adjustments excluding callees. Keeping that second graph out of the provider costs substantial stack for short inputs. A separate variable-result factory preserves the original replacement and failure paths.
+
+Using identical original Integration sources, O2 text fell from 8004 to 7708 bytes and the object from 9232 to 8896 bytes. The complete module still imports calloc, malloc and free for other graphs. All 26 other original fixtures retained identical portable IR and native objects at O0, O1, O2, O3, Os and Oz. Classes, Automatic and Generations retained 220, 164 and 240 O2 text bytes with no undefined symbols. Four addition paths remain eight bytes each, alias return four, distinct identities eight and child extraction twelve. The forwarded and periodic workloads retained zero provider calls. The width-16 batch retained two calls and 768 peak bytes. Unique and shared chains still used 26 and 16 calls. A surviving historical reference can retain a suffix after the current head resets. This pass does not infer a universal bound from that sample.
+
+### Verification and performance
+
+Apple M4 Max, macOS 27.2.1 ARM64, .NET SDK 11.0.101, LLVM 23.1.6 and Apple Clang 21.0.0. Release build passed. NativeAOT publish retained the existing Roslyn trimming and Apple debug-map warnings. The suite moved from 272 to 287 passing, zero failures and three Windows-only skips. Roslyn differential checks include constructor-time overrides, hidden fields and slots, abstract and sealed methods, inherited automatic and explicit properties, virtual indexers, replacement, saved struct copies, different concrete result sizes, argument capture, borrowing and fresh results. Negative cases include illegal inheritance, downcasts, mixed ownership and unsynchronized worker mutation. A dead helper with no instantiated target exposed a premature abstract-call diagnostic and is now covered.
+
+All 29 portable modules assembled and verified under both pointer layouts. Object generation produced 87 objects across i386 Linux, x64 Linux and x64 Windows, plus four target-bound dispatch objects. Only Darwin ARM64 executed natively. Guarded heap runs at O0 and O2 covered 4096 lengths, two counter faults and 157 injected failures each. Heap and inheritance AddressSanitizer runs passed. Dispatch guards passed under AddressSanitizer and ThreadSanitizer. The inherited monitor case also passed 2000 native iterations. The separate worker run did not instrument the inherited method with ThreadSanitizer.
+
+At O2 the exact inherited addition is `add w0, w1, w0` and `ret`. The two-way Choice example uses four instructions and no dispatch metadata. The larger Inheritance object has 1068 bytes of instructions, 11 indirect call or tail-branch instructions and five constant tables with 19 pointer entries, 19 table relocations and 168 bytes including padding. Its other relocations are 16 in text, eight in compact unwind and twelve in exception frame data. The executable places the tables in `__DATA_CONST`. There are no generated thunks or undefined symbols in either object. A materialized Addition uses one pointer and two 32-bit fields, 16 bytes on this target. Dispatch, Ownership, Reassign and Factory reserve 80, 96, 128 and 48 frame bytes respectively.
+
+| Optimization | Inheritance object bytes | Linked inheritance and choice benchmark bytes |
+| --- | ---: | ---: |
+| O0 | 10808 | 36136 |
+| O1 | 4064 | 34696 |
+| O2 | 4048 | 34696 |
+| O3 | 4096 | 34696 |
+| Os | 4032 | 34696 |
+| Oz | 4184 | 34792 |
+
+The local harness used O2 native objects, `cc -O2 -Wl,-dead_strip`, system linkage, one warmup and seven timed CPU-clock samples. The original replacement workload improved from 41.595 to 3.896 ns/iteration at 1,048,576 iterations. At four million calls the inherited addition, two-way choice, constructor, virtual factory, mixed ownership and combined dispatch/indexer workloads measured 0.769, 0.764, 0.751, 1.524, 2.034 and 7.089 ns/call. The cases have different responsibilities. A separate less predictable factory input stream used the low 16 bits of the iteration and high 16 bits of its product with 2654435761 modulo 2^32. All four implementations produced checksum 2068359198. CCSC measured 1.880, C with a function pointer 1.664, C++ virtual dispatch 1.972 and ordinary optimized .NET 3.503 ns/call. C++ linked libc++ only for that control. The .NET run used Stopwatch and managed allocation. The controls are local experiments, not portable performance guarantees.
+
+At 1,048,576 messages, the native dispatch benchmark measured 193.83 before and 182.66 ns/message after in three-run medians. Dispatch code was identical. Ordinary primitive, struct, class and factory arithmetic measured 0.797, 0.773, 0.783 and 0.777 ns/call against 0.776 for C in the final run. Timing changes with identical objects are inconclusive.
+
+Five compiler processes on the previous 80-forwarder fixture measured a median 0.05 s both ways and median maximum resident sizes of 93,814,784 and 94,109,696 bytes. A generated hierarchy with 96 chained classes, 64 siblings, 16 virtual methods and 240 calls measured 0.07 s and 111,198,208 bytes. These local measurements include startup.
+
+Reproduce the inheritance harness from a Release publish on Darwin ARM64 with PowerShell.
+
+```powershell
+$p = 'Catalyst.CCSC/Catalyst.CCSC.Tests/Programs'
+$c = 'artifacts/publish/Catalyst.CCSC/release/ccsc'
+$d = 'artifacts/phase10/reproduce'
+New-Item -ItemType Directory -Force $d | Out-Null
+foreach ($name in 'Inheritance','Choice') {
+    & $c "$p/$name.cs" -O2 --emit-ir "$d/$name.ll" -o "$d/$name.o"
+}
+& cc -O2 '-Wl,-dead_strip' -DINHERITANCE "$p/ClassBench.c" "$d/Inheritance.o" "$d/Choice.o" -o "$d/bench"
+1..8 | ForEach-Object { & "$d/bench" 4000000 }
+```
+
+### Remaining work
+
+The closed-world candidate set can retain unnecessary slots and sibling implementations. Alias-sensitive target refinement and smaller result buffers could reduce indirect calls and frame usage. Mixed fresh and borrowed virtual results, dynamically transferred virtual owners, certain nested base-constructor results, reference-bearing virtual automatic properties and multiple possible worker entries remain restricted. Broader polymorphic graphs and native Windows and Linux execution need stabilization.
+
+Phase 11 design can reuse identity, resolved targets and effect propagation. Interface mapping and representation require their own approval. Generic specialization must resolve concrete layouts before slot selection. Suspension requires storage and ownership that outlive a returning frame and cover all completion paths. No interface, generic or asynchronous metadata is reserved.

@@ -127,6 +127,27 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-O3")]
         [DataRow("-Os")]
         [DataRow("-Oz")]
+        public async Task InheritanceMatchesRoslyn(string optimization) {
+            await CompareValues("Inheritance", optimization, [ "Add", "Dispatch", "Identity", "Construct", "Factory", "Implicit", "Ownership", "Hiding", "Reassign" ]);
+            string ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.Contains("@ccsc.dispatch = private constant", ir);
+            Assert.DoesNotContain("ccsc.heap", ir);
+            await CompareValues("Choice", optimization, [ "Choose" ]);
+            ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.DoesNotContain("@ccsc.dispatch", ir);
+            Assert.Contains("dispatch.true", ir);
+            Assert.DoesNotContain("Missing", ir);
+            Assert.DoesNotContain("Uncalled", ir);
+            Assert.DoesNotContain("ccsc.heap", ir);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
         public async Task BoundedGenerationsMatchRoslyn(string optimization) {
             await CompareValues("Generations", optimization, [ "Chains" ]);
             string ir = File.ReadAllText(PathInOutput("values.ll"));
@@ -258,6 +279,37 @@ namespace Catalyst.CCSC.Tests {
                     }
                 }
             }
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        public async Task InheritedWorkerMonitor() {
+            string source = PathInOutput("InheritanceWorker.cs");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "workers.obj" : "workers.o");
+            File.WriteAllText(source, """
+                using System.Threading;
+                abstract class Work {
+                    public int X;
+                    public abstract void Step();
+                }
+                sealed class Derived : Work {
+                    public override void Step() { lock (this) { X += 11; } }
+                }
+                public class Program {
+                    public static int Run(int n) {
+                        Derived d = new Derived { X = n };
+                        Work a = d;
+                        Thread t = new(a.Step);
+                        t.Start();
+                        lock (d) { d.X++; }
+                        t.Join();
+                        return d.X;
+                    }
+                }
+                """);
+            Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
+            string caller = PathInOutput("workers.c");
+            File.WriteAllText(caller, "extern int Run(int); int main(void) { for (int i = 0; i < 500; i++) if (Run(i) != i + 12) return 1; return 0; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
 
@@ -762,7 +814,15 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("struct S { static void F(S? s) {} }", "Nullable structures", "CCSC1001")]
         [DataRow("struct S { static void F(S[] s) {} }", "Arrays of structures", "CCSC1001")]
         [DataRow("struct S { static object Box(S s) => s; }", "Conversions", "CCSC1001")]
-        [DataRow("class S { S(int a) : base() {} }", "Base constructor", "CCSC1001")]
+        [DataRow("sealed class A {} class B : A {}", "sealed type", "CS0509")]
+        [DataRow("abstract class A { public abstract void F(); } class B : A {}", "abstract member", "CS0534")]
+        [DataRow("class A { public void F(){} } class B:A { public override void F(){} }", "not marked virtual", "CS0506")]
+        [DataRow("class A { public virtual int F()=>1; } class B:A {public sealed override int F()=>2;} class C:B {public override int F()=>3;}", "sealed", "CS0239")]
+        [DataRow("abstract class A {} class B { static A F()=>new A(); }", "abstract type", "CS0144")]
+        [DataRow("class A {} class B:A { static B F(A a)=>(B)a; }", "conversion", "CCSC1001")]
+        [DataRow("using System.Threading; abstract class A { public int X; public abstract void Step(); } class B:A { public override void Step(){ X++; } static void F(){B b=new B(); A a=b; Thread t=new(a.Step);t.Start();b.X++;t.Join();} }", "unsynchronized", "CCSC1004")]
+        [DataRow("class N {} abstract class A {public abstract N F(N n);} class B:A {public override N F(N n)=>n;} class C:A {public override N F(N n)=>new N(); static N Test(bool b){ A a=b?new B():new C();return a.F(new N());}}", "virtual result lifetime", "CCSC1002")]
+        [DataRow("abstract class S : System.Exception {}", "single inheritance", "CCSC1001")]
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
         [DataRow("class C {} struct S { C value; static void F(S* p) {} }", "embedded object", "CCSC1002")]
@@ -1131,11 +1191,14 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("reuse.take", graph);
             Assert.Contains("node.drop", module.GetNamedFunction("nested_owner").PrintToString());
             string borrow = module.GetNamedFunction("borrow_region").PrintToString();
-            Assert.Contains("heap.owner", borrow);
+            Assert.Contains("[32 x", borrow);
             Assert.Contains("node.overflow", borrow);
             Assert.DoesNotContain("node.retain", graph);
             Assert.Contains("trace.sweep", module.GetNamedFunction("frame_root").PrintToString());
-            Assert.Contains("heap.replacement", module.GetNamedFunction("replace_owner").PrintToString());
+            Assert.Contains("heap.replacement", module.GetNamedFunction("replace_variable").PrintToString());
+            string replacement = module.GetNamedFunction("replace_owner").PrintToString();
+            Assert.Contains("[8 x", replacement);
+            Assert.DoesNotContain("ccsc.heap", replacement);
             string dag = module.GetNamedFunction("many_edges").PrintToString();
             Assert.Contains("node.enqueue", dag);
             Assert.DoesNotContain("trace.", dag);
@@ -1192,7 +1255,7 @@ namespace Catalyst.CCSC.Tests {
                         Heap.Sequence(n, (int)(seed % 3) - 1), Heap.Overlap(n), Heap.StreamPair(n), Heap.Batches(n, (int)(seed & 7)),
                         Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed),
                         Integration.Many(n, seed), Integration.Dag(n, seed), Integration.Graph(n, seed), Integration.Mixed(n, seed),
-                        Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed),
+                        Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed), Integration.VariableReplace(n, seed),
                         Independent.Dynamic(n, seed), Heap.Varying(n, (int)(seed & 7)), Heap.Nested(n, (int)(seed % 3) - 1)
                     ];
                 }
@@ -1219,7 +1282,7 @@ namespace Catalyst.CCSC.Tests {
                 extern int node_dynamic(int,unsigned), heap_varying(int,int), heap_nested(int,int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
                 extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
                 extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
-                extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
+                extern int replace_variable(int,unsigned), many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
                 static unsigned sums[4], independent[4];
                 static WORKER work(void *arg) {
                     int k = (int)(uintptr_t)arg;
@@ -1234,7 +1297,7 @@ namespace Catalyst.CCSC.Tests {
                     for (int i=0;i<4096;i++) {
                         seed = seed * 1664525u + 1013904223u;
                         int n = (int)((seed >> 8) % 524) - 8;
-                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed),node_dynamic(n,seed),heap_varying(n,(int)(seed&7)),heap_nested(n,(int)(seed%3)-1));
+                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed),replace_variable(n,seed),node_dynamic(n,seed),heap_varying(n,(int)(seed&7)),heap_nested(n,(int)(seed%3)-1));
                     }
                 #ifdef _WIN32
                     HANDLE threads[4];

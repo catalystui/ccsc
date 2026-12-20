@@ -23,17 +23,48 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | Properties and indexers | [Implemented subset](#members) |
 | Operators and conversions | [Implemented subset](#members) |
 | Compiler-directed object storage and borrowing | Implemented for the subset below |
-| Single inheritance and virtual dispatch | Planned |
-| Abstract classes and interfaces | Planned |
+| Single inheritance, abstract classes and virtual dispatch | [Implemented subset](#inheritance) |
+| Interfaces | Planned |
 | Compile-time generics | Planned |
 
 Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
+
+## Inheritance
+
+A source class can inherit from one other source class. Roslyn resolves access, overloads, inherited members and hiding. A derived-to-base conversion preserves identity. The base view observes the same fields and mutations as the derived view. A field declared with `new` has separate storage from the field it hides.
+
+```csharp
+abstract class Operation {
+    public int Offset;
+    public abstract int Apply(int value);
+}
+
+sealed class Add : Operation {
+    public override int Apply(int value) => Offset + value;
+}
+
+public static class Example {
+    public static int Run(int x, int y) {
+        Add step = new Add { Offset = x };
+        Operation operation = step;
+        return operation.Apply(y);
+    }
+}
+```
+
+A virtual method, property or indexer selects the most-derived applicable override. A `sealed override` ends its override chain. A `new virtual` member starts another chain, selected through its own declaring type. An explicit `base` call uses the selected base implementation directly. Calls through `this` in that implementation can still dispatch to overrides.
+
+A nondelegating class constructor runs its instance initializers in declaration order, then calls the selected base constructor before executing its own body. The base call can be implicit or written as `base(...)`. Delegation with `this(...)` runs each initializer once. An override called during base construction can observe derived initializers before the derived constructor body has run. Object initializer assignments follow construction.
+
+Virtual calls support compatible borrowing or fresh caller-owned results. The compiler rejects incompatible result lifetimes, transferred dynamic owners and unsupported nested result layouts. Virtual automatic properties cannot store reference-bearing values. A worker method group must resolve to one concrete entry on a stable receiver. Base and derived aliases of a published root must share the same synchronization identity through the last required join.
+
+Class layout is private. Interfaces, runtime type discovery, checked downcasts and class references in exported or imported native signatures remain unsupported.
 
 ## Members
 
 Instance field and auto-property initializers run in declaration order in the nondelegating constructor. A constructor can delegate with `this(...)`. The delegated body finishes first. Object initializers then perform their assignments in source order. Target-typed `new` uses the constructor selected by Roslyn. A struct's `default` skips construction.
 
-Ordinary nonvirtual properties and indexers support explicit bodies, expression bodies and accessible `get`, `set` and `init` accessors. An automatic instance property or a property using `field` has a private backing field. Static computed properties need no new storage. Automatic static properties, runtime type initialization and base constructor calls are unsupported.
+Properties and indexers support explicit bodies, expression bodies and accessible `get`, `set` and `init` accessors. An automatic instance property or a property using `field` has a private backing field. Static computed properties need no new storage. Automatic static properties, runtime type initialization and base constructor calls are unsupported.
 
 For `a[i] += b`, CCSC evaluates the receiver and indices once, reads the old value, evaluates the right side, applies the bound operation and conversions, then stores the result. Named indices evaluate in source order. A ref getter supplies an address. A ref property or indexer can forward an interior of a borrowed receiver through helpers. The owner must survive every use. Returning an interior of a local object, including one passed as an index argument, is rejected. Reassigning a parameter can invalidate the borrowing proof. Readonly structs and readonly receivers retain value semantics, including defensive copies for mutating calls.
 
@@ -86,7 +117,7 @@ Write ordinary C# construction and assignment. CCSC infers when supported object
 
 This rule covers storage created by the compiler. Applications remain responsible for native resources, including handles and memory acquired through explicit imports. Last use never calls a method named `Dispose`. Raw pointers still require valid storage and caller-established lifetimes.
 
-Ordinary and sealed source classes can have primitive, struct and nullable source-class fields, instance constructors with optional `this(...)` delegation, and nonvirtual instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
+Source classes can have primitive, struct and nullable source-class fields, instance constructors and instance methods. Fields start at zero or null. Supported declaration initializers run before the constructor body, and object initializer assignments follow construction in source order. A nullable reference can be copied, compared, reassigned, or cleared. A dereference requires proof that the receiver is non-null. When a field could change, copy it into a local and guard the local.
 
 ```csharp
 internal sealed class Counter {
@@ -281,6 +312,6 @@ Reference locals bind to storage: ordinary assignment writes through the referen
 
 ## Current Limitations
 
-Virtual instance methods, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
+Interfaces, runtime-checked downcasts, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
 
 Unsupported constructs produce diagnostics rather than silently falling back to managed execution.

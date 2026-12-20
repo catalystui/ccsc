@@ -53,6 +53,28 @@ public static class Integration {
         return head == null ? sum : sum + 1;
     }
 
+    private static Chain? VariableFactory(int n) {
+        Chain? head = null;
+        while (n-- > 0) {
+            head = new Chain { Next = head, Value = (n & 7) + 1 };
+        }
+        return head;
+    }
+
+    [CCSC.NativeExport("replace_variable")]
+    public static int VariableReplace(int n, uint state) {
+        Chain? head = null;
+        int sum = 0;
+        while (n-- > 0) {
+            state = state * 1664525u + 1013904223u;
+            head = VariableFactory((int)(state & 7) + (head == null ? 0 : head.Value));
+            if (head != null) {
+                sum += head.Value;
+            }
+        }
+        return head == null ? sum : sum + 1;
+    }
+
     private static void Save(Anchor holder, Hub node) {
         holder.Root = node;
     }

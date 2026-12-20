@@ -212,6 +212,14 @@ Target-typed construction uses the resolved constructor and the same storage ana
 
 Stable worker aliases use the original receiver slot for lock, wait and notification operations. Conflict analysis uses that same identity when distinguishing independent workers. The private layout of an ordinary class gains no synchronization fields.
 
+### Inheritance and dispatch
+
+A derived class extends the ordered sequence of base fields. Field identity comes from the declaring symbol, including compiler-provided backing fields. LLVM determines offsets and padding. All views use the same receiver address. Caller-owned storage for a base result accounts for possible concrete layouts, and independent result members retain their own slots.
+
+The planner follows Roslyn override chains to their original declarations. It resolves immutable aliases and exact constructions, caches candidate implementations by receiver type and slot, and collapses shared implementations to one direct call. An eligible two-way construction can reuse its evaluated condition to branch to direct calls after evaluating the arguments once. LLVM can then inline both paths.
+
+Only families with remaining indirect sites need a dispatch field. One unresolved slot uses a function pointer. Multiple slots use a pointer to a private constant sequence of function pointers. Identical vectors can share a table. Construction installs the dispatch value before any base call. The compiler removes unused definitions and prototypes and rejects any unresolved abstract call left in the module. No type identifier, startup registration or public class ABI is required.
+
 ## Member lowering
 
 Computed accessors, operators and conversions are private functions. Conversion names encode the result type as well as the input. Auto-accessors use the associated field in the target aggregate. A constructor that supplies fresh embedded objects can use additional caller storage next to its receiver. These layouts remain private to CCSC. No composite native ABI or property metadata is required.

@@ -15,7 +15,7 @@ using static Microsoft.CodeAnalysis.SpecialType;
 
 namespace Catalyst.CCSC.Backend {
     
-    internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder, Dictionary<IMethodSymbol, ObjectPlan> plans) {
+    internal sealed partial class MethodEmitter(LLVMContextRef context, LLVMModuleRef module, LLVMBuilderRef builder, Dictionary<IMethodSymbol, ObjectPlan> plans, DispatchPlan dispatch) {
         
         private LLVMValueRef function;
         private IMethodSymbol _method = null!;
@@ -46,7 +46,7 @@ namespace Catalyst.CCSC.Backend {
             }
             LLVMValueRef declared = module.AddFunction(name, LLVMTypeRef.CreateFunction(result, parameters));
             functions.Add(symbol, declared);
-            if (!externalLinkage) {
+            if (!externalLinkage && !symbol.IsAbstract) {
                 declared.Linkage = LLVMLinkage.LLVMInternalLinkage;
             }
             ApplyAbi(declared, symbol, false);
@@ -54,7 +54,7 @@ namespace Catalyst.CCSC.Backend {
         
         internal void EmitBody(SourceMethod method, ObjectPlan plan) {
             IMethodSymbol symbol = method.Symbol;
-            IOperation body = method.Body ?? method.Initializers[0].Value;
+            IOperation? body = method.Body ?? method.Initializers.FirstOrDefault().Value;
             function = functions[symbol];
             _method = symbol;
             _plan = plan;
@@ -62,7 +62,9 @@ namespace Catalyst.CCSC.Backend {
             builder.PositionAtEnd(context.AppendBasicBlock(function, "entry"));
             slots.Clear();
             _handles.Clear();
-            _compilation = body.SemanticModel!.Compilation;
+            if (body != null) {
+                _compilation = body.SemanticModel!.Compilation;
+            }
             PrepareObjects(plan, symbol);
             foreach (IParameterSymbol parameter in symbol.Parameters) {
                 LLVMValueRef argument = function.GetParam((uint) parameter.Ordinal);
@@ -94,11 +96,24 @@ namespace Catalyst.CCSC.Backend {
             }
             // Slot selection may precede the first assignment on a branch.
             foreach (ILocalSymbol local in plan.Regions.Values.SelectMany(r => r.Lifetime.Embedded).Select(e => e.Local).Distinct<ILocalSymbol>(SymbolEqualityComparer.Default)) {
-                Store(LLVMValueRef.CreateConstNull(TypeOf(local.Type, body.Syntax)), slots[local]);
+                Store(LLVMValueRef.CreateConstNull(TypeOf(local.Type, body!.Syntax)), slots[local]);
             }
             foreach ((IFieldSymbol field, IOperation value) in method.Initializers) {
                 LLVMTypeRef layout = Layout(symbol.ContainingType, value.Syntax);
                 Store(Expression(value), MemberAddress(layout, _this, _fieldIndices[field]));
+            }
+            if (method.Automatic is { } backing) {
+                SyntaxNode syntax = SourceCompiler.Declaration(symbol);
+                LLVMTypeRef layout = Layout(symbol.ContainingType, syntax);
+                LLVMValueRef address = MemberAddress(layout, _this, _fieldIndices[backing]);
+                if (symbol.MethodKind == MethodKind.PropertyGet) {
+                    builder.BuildRet(Load(TypeOf(backing.Type, syntax), address));
+                } else {
+                    Store(function.GetParam(0), address);
+                }
+            }
+            if (method.ImplicitBase is { } parent && functions.ContainsKey(parent)) {
+                InvokeValues(parent, [], _this, default, SourceCompiler.Declaration(symbol));
             }
             if (method.Delegation != null) {
                 Statement(method.Delegation);
@@ -406,6 +421,10 @@ namespace Catalyst.CCSC.Backend {
                         : OperatorCall(operation, binaryMethod, firstOperand, Expression(operation.RightOperand));
                 case IConversionOperation { IsImplicit: true, OperatorMethod: null } conversion when SourceCompiler.IsStruct(op.Type):
                     return Expression(conversion.Operand);
+                case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IConditionalOperation choice } when SourceCompiler.IsObject(op.Type):
+                    return Expression(choice);
+                case IConversionOperation { IsImplicit: true, Conversion.IsReference: true } upcast when SourceCompiler.IsObject(upcast.Type) && SourceCompiler.IsObject(upcast.Operand.Type):
+                    return Expression(upcast.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
                     if (op.Type is IPointerTypeSymbol && cast.Operand.ConstantValue is { HasValue: true, Value: null }) {
                         return LLVMValueRef.CreateConstNull(Pointer);

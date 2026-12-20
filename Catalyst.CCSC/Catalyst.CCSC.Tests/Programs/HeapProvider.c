@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <time.h>
 
+extern int replace_variable(int,unsigned);
 extern int heap_nested(int,int), heap_varying(int,int), node_dynamic(int,unsigned);
 extern int heap_local_pair(int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
@@ -255,6 +256,14 @@ int main(void) {
                 puts("");
             }
             printf("integrated %zu %d: %d calls, %zu peak bytes\n", i, n, acquired, peak);
+            if (integrated[i] == replace_owner) {
+                assert(!peak && !total);
+                check(0);
+                assert(replace_owner(n, 1847) == replace_variable(n, 1847));
+                assert(peak == 336);
+                check(21 * (n / 8));
+                continue;
+            }
             assert(acquired && peak);
             if (!envelope) envelope = peak;
             assert(peak <= envelope);
@@ -279,7 +288,7 @@ int main(void) {
         check(2);
     }
     counter_fault = 0;
-    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
+    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_variable, many_loops, nested_owner, borrow_region};
     fail_at = 1;
     if (setjmp(failure) == 0) {
         (void)HistorySum(4096);

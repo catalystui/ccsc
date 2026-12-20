@@ -145,7 +145,11 @@ namespace Catalyst.CCSC.Backend {
         
         private LLVMValueRef ConditionalValue(IConditionalOperation op) {
             LLVMBasicBlockRef yes = Block("cond.true"), no = Block("cond.false"), end = Block("cond.end");
-            builder.BuildCondBr(Expression(op.Condition), yes, no);
+            LLVMValueRef condition = Expression(op.Condition);
+            if (dispatch.Choices.Count != 0) {
+                _conditions[op] = condition;
+            }
+            builder.BuildCondBr(condition, yes, no);
             builder.PositionAtEnd(yes);
             LLVMValueRef first = op.IsRef ? Address(op.WhenTrue) : Expression(op.WhenTrue);
             LLVMBasicBlockRef firstEnd = builder.InsertBlock;

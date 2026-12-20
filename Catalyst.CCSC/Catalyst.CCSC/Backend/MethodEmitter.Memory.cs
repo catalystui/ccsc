@@ -42,11 +42,41 @@ namespace Catalyst.CCSC.Backend {
         }
 
         private LLVMValueRef InitialValue(ITypeSymbol type, LLVMTypeRef layout, Dictionary<IFieldSymbol, LLVMValueRef>? constants = null) {
-            LLVMValueRef[] values = ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)
+            LLVMValueRef[] values = SourceCompiler.Fields(type)
                 .Select(f => constants != null && constants.TryGetValue(f, out LLVMValueRef value)
                     ? value
                     : FieldDefault(f)).ToArray();
+            if (dispatch.Slots(type) is { } table) {
+                values = [ DispatchValue(type, table), .. values ];
+            }
             return values.Length == 0 ? LLVMValueRef.CreateConstNull(layout) : LLVMValueRef.CreateConstNamedStruct(layout, values);
+        }
+
+        private readonly Dictionary<IConditionalOperation, LLVMValueRef> _conditions = [];
+
+        // A single live slot can hold its function directly. Larger tables
+        // are immutable and shared across identical implementation vectors.
+        private readonly Dictionary<string, LLVMValueRef> _tables = [];
+
+        private LLVMValueRef DispatchValue(ITypeSymbol type, List<IMethodSymbol> table) {
+            LLVMValueRef[] entries = new LLVMValueRef[table.Count];
+            for (int i = 0; i < entries.Length; i++) {
+                IMethodSymbol? implementation = dispatch.Implementation(type, table[i]);
+                entries[i] = implementation == null ? LLVMValueRef.CreateConstNull(Pointer) : functions[implementation];
+            }
+            if (entries.Length == 1) {
+                return entries[0];
+            }
+            string key = string.Join(";", entries.Select(entry => entry.Name));
+            if (!_tables.TryGetValue(key, out LLVMValueRef global)) {
+                LLVMTypeRef layout = context.GetStructType(table.Select(_ => Pointer).ToArray(), false);
+                global = module.AddGlobal(layout, "ccsc.dispatch");
+                global.Linkage = LLVMLinkage.LLVMPrivateLinkage;
+                global.IsGlobalConstant = true;
+                global.Initializer = LLVMValueRef.CreateConstNamedStruct(layout, entries);
+                _tables.Add(key, global);
+            }
+            return global;
         }
 
         private sealed record DynamicStorage(ObjectPlan.Region Plan, LLVMTypeRef Layout, LLVMValueRef Head, LLVMValueRef Used, LLVMValueRef Limit);
@@ -840,8 +870,11 @@ namespace Catalyst.CCSC.Backend {
         private LLVMTypeRef Layout(ITypeSymbol type, SyntaxNode node) {
             if (!_layouts.TryGetValue(type, out LLVMTypeRef layout)) {
                 List<LLVMTypeRef> elements = [];
-                foreach (IFieldSymbol field in ((INamedTypeSymbol) type).GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic)) {
-                    _fieldIndices.Add(field, elements.Count);
+                if (dispatch.Slots(type) != null) {
+                    elements.Add(Pointer);
+                }
+                foreach (IFieldSymbol field in SourceCompiler.Fields(type)) {
+                    _fieldIndices[field] = elements.Count;
                     elements.Add(TypeOf(field.Type, node));
                 }
                 // Even an empty materialized object needs a distinct identity.
@@ -877,6 +910,9 @@ namespace Catalyst.CCSC.Backend {
 
         private LLVMTypeRef ResultLayout(IMethodSymbol symbol, ObjectPlan plan, SyntaxNode syntax) {
             LLVMTypeRef root = plan.UsesRootSlot || plan.ResultMembers.Count == 0 ? Layout(symbol.ReturnType, syntax) : default;
+            if (plan.UsesRootSlot && SourceCompiler.IsObject(symbol.ReturnType) && dispatch.HasDerived(symbol.ReturnType)) {
+                root = LLVMTypeRef.CreateArray(context.Int64Type, (uint) dispatch.RootUnits(symbol.ReturnType));
+            }
             if (plan.ResultMembers.Count == 0) {
                 return root;
             }
@@ -1097,14 +1133,14 @@ namespace Catalyst.CCSC.Backend {
 
         private LLVMValueRef MemberCall(IOperation site, IMethodSymbol method, LLVMValueRef[] arguments, LLVMValueRef receiver = default) {
             LLVMValueRef destination = NeedsResultStorage(method) ? Destination(site) : default;
-            return InvokeValues(method, arguments, receiver, destination, site.Syntax);
+            return InvokeValues(method, arguments, receiver, destination, site.Syntax, site);
         }
 
         private LLVMValueRef Accessor(Target target, bool write, LLVMValueRef value = default) {
             IPropertyReferenceOperation access = (IPropertyReferenceOperation) target.Operation;
             IPropertySymbol property = access.Property;
             IMethodSymbol? method = write ? property.SetMethod : property.GetMethod;
-            if (method != null && functions.ContainsKey(method)) {
+            if (method != null && (method.IsAbstract || functions.ContainsKey(method))) {
                 return MemberCall(access, method, write ? [ .. target.Indices!, value ] : target.Indices!, target.Receiver);
             }
             IFieldSymbol field = SourceCompiler.Backing(property) ?? throw CompilationError.At(access.Syntax, $"Unsupported property '{property}'.");
@@ -1447,29 +1483,61 @@ namespace Catalyst.CCSC.Backend {
                 Store(Load(Pointer, destination), previous);
                 return result;
             }
-            return Invoke(callee, invocation.Arguments, receiver, NeedsResultStorage(callee) ? Destination(invocation) : default, invocation.Syntax);
+            return Invoke(callee, invocation.Arguments, receiver, NeedsResultStorage(callee) ? Destination(invocation) : default, invocation.Syntax, invocation);
         }
 
-        private LLVMValueRef Invoke(IMethodSymbol callee, System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, LLVMValueRef receiver, LLVMValueRef destination, SyntaxNode syntax) {
+        private LLVMValueRef Invoke(IMethodSymbol callee, System.Collections.Immutable.ImmutableArray<IArgumentOperation> arguments, LLVMValueRef receiver, LLVMValueRef destination, SyntaxNode syntax, IOperation? site = null) {
             LLVMValueRef[] values = new LLVMValueRef[callee.Parameters.Length];
             EvaluateArguments(arguments, values);
-            return InvokeValues(callee, values, receiver, destination, syntax);
+            return InvokeValues(callee, values, receiver, destination, syntax, site);
         }
 
-        private LLVMValueRef InvokeValues(IMethodSymbol callee, LLVMValueRef[] values, LLVMValueRef receiver, LLVMValueRef destination, SyntaxNode syntax) {
-            if (!functions.TryGetValue(callee, out LLVMValueRef target)) {
+        private LLVMValueRef InvokeValues(IMethodSymbol callee, LLVMValueRef[] values, LLVMValueRef receiver, LLVMValueRef destination, SyntaxNode syntax, IOperation? site = null) {
+            IMethodSymbol[]? targets = site != null && SourceCompiler.IsSlot(callee) ? dispatch.Targets(site, callee) : null;
+            IMethodSymbol selected = targets?[0] ?? callee;
+            if (!functions.TryGetValue(selected, out LLVMValueRef target)) {
                 throw CompilationError.At(syntax, $"Call to '{callee}' requires a supported definition or native import.");
             }
             bool fresh = NeedsResultStorage(callee);
             LLVMValueRef[] args = new LLVMValueRef[values.Length + (callee.IsStatic ? 0 : 1) + (fresh ? 1 : 0)];
             values.CopyTo(args, 0);
             if (fresh) {
+                if (destination.Handle == 0) {
+                    throw CompilationError.At(syntax, "Missing storage for a nested constructor result.", "CCSC1002");
+                }
                 args[^1] = destination;
             }
             if (!callee.IsStatic) {
                 args[values.Length] = receiver;
             }
-            LLVMValueRef call = builder.BuildCall2(target.GlobalValueType, target, args);
+            LLVMTypeRef signature = target.GlobalValueType;
+            if (targets is { Length: > 1 }) {
+                if (site is IInvocationOperation invocation && dispatch.Choices.TryGetValue(invocation, out IConditionalOperation? choice)) {
+                    LLVMBasicBlockRef yes = Block("dispatch.true"), no = Block("dispatch.false"), end = Block("dispatch.end");
+                    builder.BuildCondBr(_conditions[choice], yes, no);
+                    builder.PositionAtEnd(yes);
+                    LLVMValueRef first = InvokeValues(targets[0], values, receiver, destination, syntax);
+                    builder.BuildBr(end);
+                    builder.PositionAtEnd(no);
+                    LLVMValueRef second = InvokeValues(targets[1], values, receiver, destination, syntax);
+                    builder.BuildBr(end);
+                    builder.PositionAtEnd(end);
+                    if (callee.ReturnsVoid || fresh) {
+                        return first;
+                    }
+                    LLVMValueRef result = builder.BuildPhi(first.TypeOf);
+                    result.AddIncoming([ first, second ], [ yes, no ], 2);
+                    return result;
+                }
+                List<IMethodSymbol> table = dispatch.Slots(callee.ContainingType)!;
+                target = Load(Pointer, receiver);
+                if (table.Count > 1) {
+                    IMethodSymbol root = DispatchPlan.Root(callee);
+                    int index = table.FindIndex(slot => SymbolEqualityComparer.Default.Equals(slot, root));
+                    target = Load(Pointer, Element(Pointer, target, Index(context.Int32Type, index)));
+                }
+            }
+            LLVMValueRef call = builder.BuildCall2(signature, target, args);
             ApplyAbi(call, callee, true);
             return fresh && !plans[callee].Mixed ? args[^1] : call;
         }
