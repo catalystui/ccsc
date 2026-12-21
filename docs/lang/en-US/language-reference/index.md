@@ -24,7 +24,7 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | Operators and conversions | [Implemented subset](#members) |
 | Compiler-directed object storage and borrowing | Implemented for the subset below |
 | Single inheritance, abstract classes and virtual dispatch | [Implemented subset](#inheritance) |
-| Interfaces | Planned |
+| Interfaces | [Implemented subset](#interfaces) |
 | Compile-time generics | Planned |
 
 Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
@@ -60,7 +60,38 @@ A virtual factory may return an argument on one path and construct a new object 
 
 Virtual automatic properties can hold source-class references. A setter keeps the assigned object reachable through the receiver. Read a possibly null result into a local and check it before dereferencing. A derived constructor may pass a fresh object to a base constructor that stores it when the caller can reserve the child's complete storage. A base constructor that itself publishes another result graph can still require an unsupported layout.
 
-Class layout is private. Interfaces, runtime type discovery, checked downcasts and class references in exported or imported native signatures remain unsupported.
+Class and interface layouts are private. Runtime type discovery, checked downcasts and class references in exported or imported native signatures remain unsupported.
+
+## Interfaces
+
+Ordinary non-generic source interfaces can declare abstract instance methods, properties and indexers. A class can implement several contracts. Interfaces can inherit multiple contracts, including a shared base. Roslyn binds overloads and selects the implementation for each declaration. An explicit implementation belongs to that interface, even when another member has the same signature. A derived override participates in virtual dispatch. A hidden method leaves the inherited mapping in place unless the derived class reimplements the contract.
+
+```csharp
+interface IReader { int Read(); }
+interface IWriter { void Write(int value); }
+
+sealed class Cell : IReader, IWriter {
+    private int value;
+    int IReader.Read() => value;
+    public void Write(int next) { value = next; }
+}
+
+public static class Example {
+    public static int Echo(int input) {
+        Cell cell = new Cell();
+        IWriter writer = cell;
+        IReader reader = cell;
+        writer.Write(input);
+        return reader.Read();
+    }
+}
+```
+
+Implicit class-to-interface and derived-to-base interface conversions preserve identity. Supported locals, by-value internal parameters, results, fields and struct copies can carry these references. Equality compares object identity where C# permits the comparison. A nullable input needs a proof of non-nullness before use. The usual [storage rules](#memory-management) apply to every alias, including those surviving a factory call. Compatible implementations may borrow a result, construct a fresh one or transfer a region. Incompatible lifetime or storage requirements produce a diagnostic.
+
+A joined worker captures its selected receiver when the method group is formed. Reassigning the local afterward leaves that capture intact. A stable interface alias shares the same monitor as its object. [Worker restrictions](#joined-workers) still apply.
+
+Structs can declare implementations and use their concrete members with ordinary value semantics. A conversion that needs boxing is unsupported. The subset excludes generic interfaces, default bodies, static interface members, events, runtime type queries, checked downcasts and native interface signatures. Existing restrictions on reference-bearing virtual properties and escaping storage apply.
 
 ## Members
 
@@ -316,6 +347,6 @@ Reference locals bind to storage: ordinary assignment writes through the referen
 
 ## Current Limitations
 
-Interfaces, runtime-checked downcasts, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
+Runtime-checked downcasts, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
 
 Unsupported constructs produce diagnostics rather than silently falling back to managed execution.

@@ -2,7 +2,10 @@ class Cell {
     public Cell Next;
     public int Value;
 }
-abstract class Creator {
+interface ICreator {
+    Cell Build(int n);
+}
+abstract class Creator : ICreator {
     public abstract Cell Build(int n);
 }
 class Up : Creator {
@@ -26,6 +29,17 @@ class Down : Creator {
 public static class VirtualRegions {
     public static int Sum(int x, int y) {
         Creator factory = x > y ? new Up() : new Down();
+        Cell current = factory.Build(x & 255);
+        int total = 0;
+        while (current != null) {
+            total += current.Value;
+            current = current.Next;
+        }
+        return total;
+    }
+
+    public static int SumInterface(int x, int y) {
+        ICreator factory = x > y ? new Up() : new Down();
         Cell current = factory.Build(x & 255);
         int total = 0;
         while (current != null) {

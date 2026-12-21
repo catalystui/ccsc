@@ -34,6 +34,7 @@ namespace Catalyst.CCSC.Frontend {
     // A slot is the original Roslyn declaration. Hiding starts a new
     // chain, even when the two signatures happen to be identical.
     internal sealed class DispatchPlan {
+        internal readonly HashSet<IMethodSymbol> InterfaceTargets = new(SymbolEqualityComparer.Default);
         private readonly HashSet<IMethodSymbol> _indirect = new(SymbolEqualityComparer.Default);
         private readonly Dictionary<ITypeSymbol, List<IMethodSymbol>> _slots = new(SymbolEqualityComparer.Default);
         private readonly Dictionary<IOperation, Dictionary<IMethodSymbol, IMethodSymbol[]>> _calls = [];
@@ -45,7 +46,31 @@ namespace Catalyst.CCSC.Frontend {
         private readonly Dictionary<ITypeSymbol, Dictionary<IMethodSymbol, IMethodSymbol>> _implementations = new(SymbolEqualityComparer.Default);
         private readonly HashSet<ITypeSymbol> _bases = new(SymbolEqualityComparer.Default);
         private readonly Dictionary<ITypeSymbol, long> _bounds = new(SymbolEqualityComparer.Default);
-        internal bool HasDerived(ITypeSymbol type) => _bases.Contains(type);
+        internal bool HasDerived(ITypeSymbol type) => type.TypeKind == TypeKind.Interface || _bases.Contains(type);
+
+        private static bool Implements(INamedTypeSymbol type, ITypeSymbol view) =>
+            (view.TypeKind == TypeKind.Interface ? type.AllInterfaces.AsEnumerable() : SourceCompiler.Lineage(type)).Contains(view, SymbolEqualityComparer.Default);
+
+        // Families sharing a dynamic interface call must agree on its slot
+        // offset. Merge only connected families and keep one object address.
+        private List<IMethodSymbol> Connect(ITypeSymbol family, List<IMethodSymbol>? table = null) {
+            if (!_slots.TryGetValue(family, out List<IMethodSymbol>? prior)) {
+                _slots.Add(family, table ??= []);
+                return table;
+            }
+            if (table == null || prior == table) {
+                return prior;
+            }
+            foreach (IMethodSymbol slot in prior) {
+                if (!table.Contains(slot, SymbolEqualityComparer.Default)) {
+                    table.Add(slot);
+                }
+            }
+            foreach (ITypeSymbol key in _slots.Keys.Where(key => _slots[key] == prior).ToArray()) {
+                _slots[key] = table;
+            }
+            return table;
+        }
 
         // Propagate concrete constructions along by-value copies. Unknown
         // producers poison every dependent set, including recursive cycles.
@@ -171,7 +196,7 @@ namespace Catalyst.CCSC.Frontend {
             if (!methods.Any(m => SourceCompiler.IsSlot(m.Symbol) || SourceCompiler.IsObject(m.Symbol.ContainingType.BaseType))) {
                 return;
             }
-            InferOrigins(methods);
+
             Dictionary<IMethodSymbol, IInvocationOperation> forwarders = new(SymbolEqualityComparer.Default);
             foreach (SourceMethod method in methods) {
                 // A single forwarding return has no independent effects. Keep the
@@ -193,6 +218,21 @@ namespace Catalyst.CCSC.Frontend {
                     }
                 }
             }
+            // Interface calls can reach ordinary methods, even on a base
+            // that never declares the interface. Direct argument edges alone
+            // cannot establish a closed set of origins for their parameters.
+            foreach (INamedTypeSymbol type in _types) {
+                foreach (INamedTypeSymbol contract in type.AllInterfaces) {
+                    foreach (IMethodSymbol slot in contract.GetMembers().OfType<IMethodSymbol>()) {
+                        if (Implementation(type, slot) is { } target && InterfaceTargets.Add(target)) {
+                            foreach (IParameterSymbol parameter in target.Parameters) {
+                                _unknown.Add(parameter);
+                            }
+                        }
+                    }
+                }
+            }
+            InferOrigins(methods);
             foreach (SourceMethod method in methods) {
                 Dictionary<ILocalSymbol, IOperation> inputs = new(SymbolEqualityComparer.Default);
                 HashSet<ILocalSymbol> changed = new(SymbolEqualityComparer.Default);
@@ -259,7 +299,7 @@ namespace Catalyst.CCSC.Frontend {
                             _candidates.Add(view, known = new(SymbolEqualityComparer.Default));
                         }
                         if (!known.TryGetValue(root, out targets!)) {
-                            targets = Resolve(_types.Where(t => SourceCompiler.Lineage(t).Contains(view, SymbolEqualityComparer.Default)), root);
+                            targets = Resolve(_types.Where(t => Implements(t, view)), root);
                             known.Add(root, targets);
                         }
                     }
@@ -272,9 +312,13 @@ namespace Catalyst.CCSC.Frontend {
                     calls[slot] = targets;
                     if (targets.Length > 1 && !split) {
                         _indirect.UnionWith(targets);
-                        INamedTypeSymbol family = SourceCompiler.Lineage(view).Last();
-                        if (!_slots.TryGetValue(family, out List<IMethodSymbol>? table)) {
-                            _slots.Add(family, table = []);
+                        List<IMethodSymbol> table = Connect(SourceCompiler.Lineage(root.ContainingType).Last());
+                        if (root.ContainingType.TypeKind == TypeKind.Interface) {
+                            foreach (INamedTypeSymbol type in _types) {
+                                if (Implementation(type, root) is { } implementation && targets.Contains(implementation, SymbolEqualityComparer.Default)) {
+                                    Connect(SourceCompiler.Lineage(type).Last(), table);
+                                }
+                            }
                         }
                         if (!table.Contains(root, SymbolEqualityComparer.Default)) {
                             table.Add(root);
@@ -323,7 +367,7 @@ namespace Catalyst.CCSC.Frontend {
                 return maximum;
             }
             foreach (INamedTypeSymbol candidate in _types) {
-                if (SourceCompiler.Lineage(candidate).Contains(type, SymbolEqualityComparer.Default)) {
+                if (Implements(candidate, type)) {
                     maximum = Math.Max(maximum, StorageUnits(candidate));
                 }
             }
@@ -352,6 +396,12 @@ namespace Catalyst.CCSC.Frontend {
                         overrides.TryAdd(Root(member), member);
                     }
                 }
+            }
+            if (root.ContainingType.TypeKind == TypeKind.Interface && !overrides.ContainsKey(root)) {
+                if (type.FindImplementationForInterfaceMember(root) is not IMethodSymbol mapped) {
+                    return null;
+                }
+                overrides[root] = overrides.GetValueOrDefault(Root(mapped), mapped);
             }
             return overrides.TryGetValue(root, out IMethodSymbol? resolved) && !resolved.IsAbstract ? resolved : null;
         }
@@ -768,7 +818,12 @@ namespace Catalyst.CCSC.Frontend {
                             Owned.Add(site);
                         }
                     }
-                    Result.EmbeddedStorage = Owned.Count != 0;
+                    // A scalar property initializer can trigger holder analysis
+                    // without introducing a second allocation or an embedded alias.
+                    bool singleRoot = Owned.Count == 1 && Owned.First() is IObjectCreationOperation { Constructor.IsImplicitlyDeclared: true } root &&
+                        Result.Sites.Contains(root) && IsDirectReturn(root) && SourceCompiler.IsObject(root.Type) &&
+                        SourceCompiler.Fields(root.Type!).All(field => SourceCompiler.IsObjectScalar(field.Type));
+                    Result.EmbeddedStorage = Owned.Count != 0 && !singleRoot;
                 }
                 bool changed = false;
                 foreach (IOperation op in Operations) {
@@ -1211,7 +1266,7 @@ namespace Catalyst.CCSC.Frontend {
             _ => null
         };
 
-        internal sealed record Callback(IMethodSymbol Method, IOperation? Instance, IMethodSymbol[]? Alternatives = null) {
+        internal sealed record Callback(IMethodSymbol Method, IOperation? Instance, IMethodSymbol[]? Alternatives = null, IMethodSymbol? Slot = null) {
             internal IEnumerable<IMethodSymbol> Targets => Alternatives ?? [ Method ];
             internal bool Rebound;
         }
@@ -1257,7 +1312,7 @@ namespace Catalyst.CCSC.Frontend {
                 if (targets.Any(t => t.IsAbstract) || targets.Length > 1 && !method.Method.ReturnsVoid) {
                     throw CompilationError.At(method.Syntax, "A fixed worker requires a unique concrete callback.", "CCSC1004");
                 }
-                return new(targets[0], method.Instance, targets.Length > 1 ? targets : null);
+                return new(targets[0], method.Instance, targets.Length > 1 ? targets : null, method.Method);
             }
             if (target is IAnonymousFunctionOperation { Symbol: { IsAsync: false, Parameters.Length: 0, ReturnsVoid: true },
                 Body.Operations: [ IExpressionStatementOperation { Operation: IInvocationOperation { Instance: null, Arguments.Length: 0 } call }, IReturnOperation { IsImplicit: true } ] } &&
@@ -1381,7 +1436,7 @@ namespace Catalyst.CCSC.Frontend {
                         _ => null
                     } : null;
                 if (variable.Symbol.RefKind != RefKind.None || entry == null ||
-                    entry.Method is not { ReturnsVoid: true, Parameters.Length: 0, MethodKind: MethodKind.Ordinary, IsExtern: false } ||
+                    entry.Method is not { ReturnsVoid: true, Parameters.Length: 0, MethodKind: MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation, IsExtern: false } ||
                     entry.Method.DeclaringSyntaxReferences.Length == 0 || variable.Parent?.Parent?.Parent is not IBlockOperation block) {
                     throw CompilationError.At(variable.Syntax, "Thread requires a local declaration and a source ThreadStart method group.", "CCSC1004");
                 }
@@ -1981,8 +2036,21 @@ namespace Catalyst.CCSC.Frontend {
                     mixedSlots.Add(DispatchPlan.Root(slot));
                 }
             }
+            // One implementation can satisfy several unrelated contracts.
+            // Close the private calling convention over all of those slots.
+            do {
+                changed = false;
+                foreach ((IOperation _, IMethodSymbol slot, IMethodSymbol[] targets) in dispatch.Calls) {
+                    if (mixedSlots.Contains(DispatchPlan.Root(slot)) || targets.Any(t => mixedSlots.Contains(DispatchPlan.Root(t)))) {
+                        changed |= mixedSlots.Add(DispatchPlan.Root(slot));
+                        foreach (IMethodSymbol target in targets) {
+                            changed |= mixedSlots.Add(DispatchPlan.Root(target));
+                        }
+                    }
+                }
+            } while (changed);
             foreach ((IMethodSymbol symbol, ObjectPlan plan) in plans) {
-                if (SourceCompiler.IsSlot(symbol) && mixedSlots.Contains(DispatchPlan.Root(symbol))) {
+                if (mixedSlots.Contains(DispatchPlan.Root(symbol))) {
                     plan.OptionalDestination = plan.ReturnsBorrow;
                     plan.Mixed = true;
                 }
@@ -2994,7 +3062,7 @@ namespace Catalyst.CCSC.Frontend {
             // A virtual caller must use a common owner cell even when one
             // implementation also has bounded nonvirtual callers.
             foreach ((IMethodSymbol symbol, ObjectPlan plan) in plans) {
-                if (SourceCompiler.IsSlot(symbol) && plan.Transferred is { } shared) {
+                if ((SourceCompiler.IsSlot(symbol) || plan.Dispatch.InterfaceTargets.Contains(symbol)) && plan.Transferred is { } shared) {
                     incompatible.Add(shared);
                 }
             }
@@ -5026,6 +5094,7 @@ namespace Catalyst.CCSC.Frontend {
             }
             
             List<SourceMethod> methods = [ ];
+            HashSet<IMethodSymbol> automaticTargets = new(SymbolEqualityComparer.Default);
             foreach (SyntaxTree tree in trees) {
                 SemanticModel model = compilation.GetSemanticModel(tree);
                 CompilationUnitSyntax root = tree.GetCompilationUnitRoot(token);
@@ -5035,6 +5104,16 @@ namespace Catalyst.CCSC.Frontend {
                 foreach (MemberDeclarationSyntax member in root.Members) {
                     Visit(member, model);
                 }
+            }
+            foreach (IMethodSymbol target in automaticTargets) {
+                IFieldSymbol? backing = Backing((IPropertySymbol) target.AssociatedSymbol!);
+                if (backing == null || IsSlot(target)) {
+                    continue;
+                }
+                if (HasReferences(backing.Type)) {
+                    throw CompilationError.At(Declaration(target), "Interface automatic properties cannot retain references.", "CCSC1002");
+                }
+                methods.Add(new(target, null, null) { Automatic = backing });
             }
             if (methods.Count == 0) {
                 throw CompilationError.At(trees[0].GetRoot(token), "Expected at least one static method.");
@@ -5049,6 +5128,19 @@ namespace Catalyst.CCSC.Frontend {
                             Visit(child, model);
                         }
                         break;
+                    case InterfaceDeclarationSyntax contract:
+                        if (inStructure || contract.TypeParameterList != null || contract.AttributeLists.Count != 0 ||
+                            model.GetDeclaredSymbol(contract, token)!.Interfaces.Any(i => !IsObject(i))) {
+                            throw CompilationError.At(contract, "Expected an ordinary non-generic source interface.");
+                        }
+                        foreach (MemberDeclarationSyntax operation in contract.Members) {
+                            if (operation is not (MethodDeclarationSyntax or PropertyDeclarationSyntax or IndexerDeclarationSyntax) ||
+                                model.GetDeclaredSymbol(operation, token) is not { IsAbstract: true, IsStatic: false }) {
+                                throw CompilationError.At(operation, "Only abstract instance interface members are supported.");
+                            }
+                            Visit(operation, model);
+                        }
+                        break;
                     case ClassDeclarationSyntax { TypeParameterList: null, ParameterList: null, AttributeLists.Count: 0 } type:
                         if (inStructure) {
                             throw CompilationError.At(type, "Nested types in structures are unsupported.");
@@ -5057,8 +5149,17 @@ namespace Catalyst.CCSC.Frontend {
                             Visit(child, model);
                         }
                         INamedTypeSymbol declared = model.GetDeclaredSymbol(type, token)!;
-                        if (declared.Interfaces.Length != 0 || declared.BaseType is { SpecialType: not SpecialType.System_Object } parent && !IsObject(parent)) {
+                        if (declared.Interfaces.Any(i => !IsObject(i)) || declared.BaseType is { SpecialType: not SpecialType.System_Object } parent && !IsObject(parent)) {
                             throw CompilationError.At(type, "Only single inheritance from a source class is supported.");
+                        }
+                        // A derived class may satisfy a new contract using a
+                        // nonvirtual automatic property inherited from its base.
+                        foreach (INamedTypeSymbol view in declared.AllInterfaces) {
+                            foreach (IMethodSymbol slot in view.GetMembers().OfType<IMethodSymbol>()) {
+                                if (slot.AssociatedSymbol is IPropertySymbol && declared.FindImplementationForInterfaceMember(slot) is IMethodSymbol target) {
+                                    automaticTargets.Add(target);
+                                }
+                            }
                         }
                         if (declared.InstanceConstructors is [ { IsImplicitlyDeclared: true } implicitCtor ]) {
                             SourceMethod constructor = new(implicitCtor, null, null);
@@ -5079,8 +5180,8 @@ namespace Catalyst.CCSC.Frontend {
                         if (type.TypeParameterList != null) {
                             throw CompilationError.At(type, "Generic structures are unsupported.");
                         }
-                        if (type.BaseList != null) {
-                            throw CompilationError.At(type, "Structure inheritance and interface implementations are unsupported.");
+                        if (model.GetDeclaredSymbol(type, token)!.Interfaces.Any(i => !IsObject(i))) {
+                            throw CompilationError.At(type, "Structures can implement only non-generic source interfaces.");
                         }
                         if (type.ParameterList != null) {
                             throw CompilationError.At(type, "Structure primary constructors are unsupported.");
@@ -5261,7 +5362,7 @@ namespace Catalyst.CCSC.Frontend {
         internal static bool IsSlot(IMethodSymbol method) => method.IsVirtual || method.IsOverride || method.IsAbstract;
 
         internal static bool IsObject(ITypeSymbol? type) {
-            return type is INamedTypeSymbol { TypeKind: TypeKind.Class, SpecialType: SpecialType.None, IsStatic: false, IsGenericType: false } named &&
+            return type is INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Interface, SpecialType: SpecialType.None, IsStatic: false, IsGenericType: false } named &&
                    named.DeclaringSyntaxReferences.Length != 0;
         }
 
@@ -5283,7 +5384,7 @@ namespace Catalyst.CCSC.Frontend {
             IEnumerable<UsingDirectiveSyntax> aliases = root.DescendantNodes().OfType<UsingDirectiveSyntax>().Where(u => u.Alias != null && u.UnsafeKeyword.RawKind == 0);
             root = root.ReplaceNodes(aliases, (_, u) => u.WithUnsafeKeyword(SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)));
             IEnumerable<TypeDeclarationSyntax> types = root.DescendantNodes().OfType<TypeDeclarationSyntax>()
-                .Where(c => c is ClassDeclarationSyntax or StructDeclarationSyntax && !c.Ancestors().Any(a => a is ClassDeclarationSyntax or StructDeclarationSyntax) &&
+                .Where(c => c is ClassDeclarationSyntax or StructDeclarationSyntax or InterfaceDeclarationSyntax && !c.Ancestors().Any(a => a is ClassDeclarationSyntax or StructDeclarationSyntax or InterfaceDeclarationSyntax) &&
                     !c.Modifiers.Any(SyntaxKind.UnsafeKeyword));
             return tree.WithRootAndOptions(root.ReplaceNodes(types, (_, c) =>
                 c.WithModifiers(c.Modifiers.Insert(0, SyntaxFactory.MissingToken(SyntaxKind.UnsafeKeyword)))), tree.Options);
@@ -5600,6 +5701,8 @@ namespace Catalyst.CCSC.Frontend {
                     case IAddressOfOperation address when address.Reference.DescendantsAndSelf().OfType<IFieldReferenceOperation>().Any(f =>
                         IsObject(f.Instance?.Type) && IsStruct(f.Type) || IsObject(f.Type) && IsStruct(f.Instance?.Type)):
                         throw CompilationError.At(op.Syntax, "Cannot expose a raw address into object storage.", "CCSC1002");
+                    case IConversionOperation { Type.TypeKind: TypeKind.Interface, OperatorMethod: null } box when IsStruct(box.Operand.Type):
+                        throw CompilationError.At(op.Syntax, "Struct-to-interface conversion requires unsupported boxing.");
                     case IConversionOperation { Conversion.IsReference: true, IsImplicit: false, OperatorMethod: null } cast
                         when IsObject(cast.Type) && IsObject(cast.Operand.Type):
                         throw CompilationError.At(op.Syntax, "Explicit class reference conversions and runtime-checked downcasts are unsupported.");

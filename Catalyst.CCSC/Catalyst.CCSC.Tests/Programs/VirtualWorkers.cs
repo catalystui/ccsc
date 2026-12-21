@@ -1,5 +1,9 @@
 using System.Threading;
-abstract class Work {
+interface IWork {
+    void Run();
+    void Sync();
+}
+abstract class Work : IWork {
     public int X;
     public abstract void Run();
     public abstract void Sync();
@@ -25,6 +29,16 @@ public static class VirtualWorkers {
         return derived.X;
     }
 
+    public static int InterfaceCapture(int n) {
+        Work saved = n > 0 ? new First() : new Second();
+        IWork selected = saved;
+        Thread t = new(selected.Run);
+        selected = new First();
+        t.Start();
+        t.Join();
+        return saved.X;
+    }
+
     public static int Capture(int n) {
         Work w = n > 0 ? new First() : new Second();
         Work saved = w;
@@ -34,6 +48,18 @@ public static class VirtualWorkers {
         t.Join();
         return saved.X + w.X * 10;
     }
+    public static int InterfaceMonitor(int n) {
+        Work saved = n > 0 ? new First() : new Second();
+        IWork alias = saved;
+        Thread t = new(alias.Sync);
+        t.Start();
+        lock (saved) {
+            saved.X++;
+        }
+        t.Join();
+        return saved.X;
+    }
+
     public static int MonitorAlias(int n) {
         Work w = n > 0 ? new First() : new Second();
         Work saved = w;

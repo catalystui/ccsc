@@ -1416,7 +1416,8 @@ namespace Catalyst.CCSC.Backend {
             if (entry.Alternatives == null) {
                 return functions[entry.Method];
             }
-            if (!_workerEntries.TryGetValue(entry.Method, out LLVMValueRef thunk)) {
+            IMethodSymbol slot = entry.Slot ?? entry.Method;
+            if (!_workerEntries.TryGetValue(slot, out LLVMValueRef thunk)) {
                 LLVMBasicBlockRef previous = builder.InsertBlock;
                 LLVMTypeRef signature = functions[entry.Method].GlobalValueType;
                 thunk = module.AddFunction("ccsc.worker.virtual", signature);
@@ -1424,10 +1425,10 @@ namespace Catalyst.CCSC.Backend {
                 builder.PositionAtEnd(context.AppendBasicBlock(thunk, "entry"));
                 LLVMValueRef state = thunk.GetParam(0);
                 LLVMValueRef receiver = plans[entry.Method].MonitoredEntry ? Load(Pointer, state) : state;
-                builder.BuildCall2(signature, DispatchTarget(receiver, entry.Method), [ state ]);
+                builder.BuildCall2(signature, DispatchTarget(receiver, slot), [ state ]);
                 builder.BuildRetVoid();
                 builder.PositionAtEnd(previous);
-                _workerEntries.Add(entry.Method, thunk);
+                _workerEntries.Add(slot, thunk);
             }
             return thunk;
         }

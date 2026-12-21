@@ -228,6 +228,26 @@ A mixed slot returns the actual reference and takes a private destination. A bor
 
 Only families with remaining indirect sites need a dispatch field. One unresolved slot uses a function pointer. Multiple slots use a pointer to a private constant sequence of function pointers. Identical vectors can share a table. Construction installs the dispatch value before any base call. The compiler removes unused definitions and prototypes and rejects any unresolved abstract call left in the module. No type identifier, startup registration or public class ABI is required.
 
+### Interface dispatch
+
+Each interface reference is one target pointer, four or eight bytes on the supported layouts. The frontend maps each declared slot with Roslyn and follows the override chain on the concrete receiver. It tracks construction origins across assignments and internal calls. Unknown inputs widen the candidate set. An ordinary implementation reached through a contract cannot rely exclusively on argument types from direct callers.
+
+A single target can use a direct call. Eligible conditional constructions reuse the selecting branch. LLVM can then inline and eliminate temporary storage. Remaining dynamic calls use the existing private dispatch prefix. Connected class families share slot offsets. The object needs at most one dispatch pointer regardless of the number of views. A single entry can use a function pointer directly. Wider tables are immutable and can contain unused positions. No native ABI exposes these choices.
+
+Effect analysis joins possible implementations before planning reclamation. Connected result slots agree on the private calling convention for mixed borrowed and fresh returns. Transferred regions retain a common owner cell. Captured method groups use the declared slot and the saved receiver.
+
+### Mathematics measurements
+
+After a Release build, use PowerShell from the repository root with .NET 11 and a configured native compiler.
+
+```powershell
+$tests = './Catalyst.CCSC/Catalyst.CCSC.Tests'
+& "$tests/MeasureMath.ps1" -Optimization O2
+& "$tests/MeasureMath.ps1" -Optimization O2 -Tiered -Mathematics $env:CATALYST_MATHEMATICS
+```
+
+Set `CATALYST_MATHEMATICS` to the optional original source directory for the second run. The original generic library runs on .NET only. The standalone run compares concrete vectors, interface transforms and color interpolation using scalar batch boundaries. The script reports median time, calling-thread managed allocation per batch and process collection counts. Inspect `artifacts/math/O2/math.o` separately for native imports and vector instructions. Tiering, hardware and system load affect timings.
+
 ## Member lowering
 
 Computed accessors, operators and conversions are private functions. Conversion names encode the result type as well as the input. Auto-accessors use the associated field in the target aggregate. A constructor that supplies fresh embedded objects can use additional caller storage next to its receiver. These layouts remain private to CCSC. No composite native ABI or property metadata is required.

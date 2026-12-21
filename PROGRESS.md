@@ -5,11 +5,11 @@ or garbage collector. See the [documentation](docs/lang/en-US/index.md) for buil
 
 ## Planned roadmap
 
-Phase 11 is next. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
+Phase 11 has an implemented subset under review. Phase 12 is next. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
 
 | Phase | Planned work |
 | --- | --- |
-| 11 | Interfaces and native interface dispatch without runtime type discovery |
+| 11 | [Source interface subset](#phase-11) under review |
 | 12 | Compile-time generic specialization |
 | 13 | Native-sized integers, enums, additional primitive types and conversions |
 | 14 | Arrays, spans, slicing and contiguous memory |
@@ -1441,3 +1441,45 @@ pwsh -NoProfile -File Catalyst.CCSC/Catalyst.CCSC.Tests/VerifyDispatch.ps1 -Outp
 This remains a subset. Symbol-wide joins can conflate instances and call contexts. General path-correlated property, indexer and recursive virtual-return inference, globally minimal tables, incompatible dynamic destinations, deeper base-published graphs, arbitrary mutable suffix retirement, whole-call-chain stack budgeting and independently retiring shared storage remain open. The conservative fallbacks are implementation limits. Preserving aliases through their final use and every worker through its final join are semantic requirements.
 
 For Phase 11, resolve each interface member against each candidate concrete type through Roslyn, including inherited and explicit implementations. Reuse the same identity, effect union and destination checks. Separate interface slot mapping from class override roots and consider a private object pointer with a shared witness table only where a direct call cannot be proven. Representation still needs approval. Specialize generic receivers before computing layouts. Future asynchronous summaries need to distinguish synchronous completion from suspension and carry surviving owners until every completion path is covered. No interface, generic or async metadata has been added.
+
+## Phase 11
+
+### Source interfaces
+
+Starting from the Phase 10B implementation and the roadmap in `b8be411`, the compiler supports ordinary non-generic source contracts, multiple and diamond inheritance, explicit and implicit methods, overloads, properties, indexers, inherited implementations and reimplementation. See the [language subset](docs/lang/en-US/language-reference/index.md#interfaces) and [private dispatch rules](docs/lang/en-US/compiler-reference/index.md#interface-dispatch).
+
+Object identity, worker captures, stable monitor aliases and storage ownership follow the concrete object. Dynamic implementation sets include ordinary class members and share compatible result conventions. A scalar automatic initializer alone no longer forces a separate embedded allocation for a directly returned single root. Struct implementation preserves ordinary copies. Conversions needing boxing, runtime discovery, external interface signatures, general shared retirement and incompatible result lifetimes remain unsupported.
+
+### Verification
+
+On an Apple M4 Max running macOS ARM64, .NET SDK 11.0.101, runtime 11.0.1 and LLVM 23, the Release baseline passed 300 tests. The expanded suite passed 310, with zero failures and the same three Windows-only skips. Release build and NativeAOT publish succeeded. Publish emitted trimming and native debug module warnings. Seeded differential checks use Roslyn as the reference at O0, O1, O2, O3, Os and Oz. Additional native checks covered signed zero, infinities, NaN, subnormal and largest finite doubles through copied interface fields at all six levels.
+
+The 37 portable modules passed LLVM reparsing and verification with 32- and 64-bit layouts. LLVM generated 111 objects for i386 Linux, x64 Linux and x64 Windows. Separate worker modules were bound and compiled for ARM64 Darwin, ARM64 Linux, x64 Linux and x64 Windows. Only the Darwin ARM64 results establish native execution. All 372 IR and object hashes for the 31 unchanged Phase 10B programs matched across six levels.
+
+Normal, AddressSanitizer and ThreadSanitizer dispatch runs included interface captures and monitor aliases. Guarded heap verification covered 4,096 lengths, two counter faults and 157 allocation failures. The batch case retained two acquisitions and releases with 768 peak bytes. A separate instrumented 65,536-call interface region sweep recorded 459,008 allocations and matching releases, zero outstanding after each call and 5,120 peak allocator bytes. The same sweep passed AddressSanitizer. These counts use redirected providers in verification copies.
+
+### Darwin ARM64 measurements
+
+Release CCSC at O2 produced these instruction sizes. Exact addition, the three-level override with a base call and diamond forwarding each took eight bytes. Identity reduced to a four-byte return. Conditional arithmetic used 20 bytes with a conditional select. Two explicit methods plus the public member folded to a constant in eight bytes. Mixed ownership used a 16-byte frame without a heap import. The general three-way fixture retained one indirect call and a 48-byte frame. The combined Interfaces object contained 284 instruction bytes and no separate dispatch data. The synthetic backend object had 160 instruction bytes, two two-entry tables, 32 bytes of constant data, four function relocations and one indirect call. Its static path used eight bytes. Neither object imported symbols. The region object used malloc and free.
+
+A temporary scalar C driver linked by host cc at O2 with dead stripping measured 33,624 bytes with separately compiled C controls, 33,824 with the O2 interface object and 33,856 with Oz. Median CPU ns per call over three ten-million-call batches were 0.745 direct, 0.749 conditional, 1.596 indirect and 1.058 mixed ownership at O2. The corresponding C baselines were 0.769, 0.771, 0.773 and 0.765. The C control uses direct arithmetic selection. These driver-specific results include call overhead.
+
+A generated multiple-interface diamond workload with independent exact constructions used 100, 500 and 1,000 source types. Published O2 compiler wall times were 0.04, 0.09 and 0.17 seconds, with peak RSS about 82, 106 and 127 MiB. Portable IR grew from 28,728 to 151,516 to 305,268 bytes. Linked executables measured 18,280, 24,664 and 32,728 bytes. These runs do not establish worst-case complexity for dense dynamic dispatch. Internal pass counts and per-analysis timings were not instrumented.
+
+### Mathematics
+
+Use the [PowerShell benchmark instructions](docs/lang/en-US/compiler-reference/index.md#mathematics-measurements). The optional original library ran on .NET from the owner's source tree. No original source is bundled. Each row reports median ns per iteration over seven batches of 1,048,576 after three warmups, seed 1847, O2 native object linked with host cc as a dynamic library. The .NET columns use the original generic vectors for the first three rows and the shared interface workloads for the last two.
+
+| Workload | CCSC | .NET tiering off | CCSC in tiered run | .NET tiering on |
+| --- | ---: | ---: | ---: | ---: |
+| Move2 | 0.685 | 1.287 | 0.818 | 1.002 |
+| Dot3 | 0.651 | 0.826 | 0.671 | 0.837 |
+| Blend4 | 0.624 | 1.839 | 0.616 | 1.388 |
+| Transform | 0.610 | 1.904 | 0.648 | 0.902 |
+| ColorBlend | 0.636 | 1.314 | 0.643 | 1.339 |
+
+Before implementation the three concrete CCSC loops measured 0.878, 0.902 and 0.871 ns with tiering off in the harness. Timing variation alone does not establish an optimization gain. All five final kernels contained four-lane ARM64 SIMD and no calls or undefined symbols. A negative seed exercised the alternate transform at all six optimization levels.
+
+Ordinary vectors and the constrained struct control measured zero managed bytes. A shared interface box cost 24 bytes per batch. Both the local conversion loop and the escaping interface control measured 24 MiB per batch, with 21 process-wide generation-zero collections over seven batches each. The class interface kernels measured zero or 24 bytes per batch. Allocation is sensitive to JIT and escape behavior. These observations do not identify the source of GC activity in an application.
+
+For Phase 12, specialize by complete closed type identity and reuse the existing member mapping before choosing storage. Prioritize constrained direct struct calls and preserve numeric operators and floating-point semantics. Original vector record structs, generic numeric contracts, static abstract members and enums exceed the current language subset. Their individual support requires future scope. Further work includes reducing connected table padding, improving joined target precision and scalarizing remaining mixed ownership temporaries.

@@ -127,13 +127,37 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-O3")]
         [DataRow("-Os")]
         [DataRow("-Oz")]
+        public async Task InterfaceDispatchMatchesRoslyn(string optimization) {
+            await CompareValues("Interfaces", optimization, [ "Direct", "Factory", "Either", "Identity", "Explicit", "Diamond", "Dynamic", "Value", "Remap", "Ownership", "Overloads" ]);
+            Assert.DoesNotContain("ccsc.heap", File.ReadAllText(PathInOutput("values.ll")));
+            string ir = PathInOutput("backend.ll");
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "backend.obj" : "backend.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("Backends.cs"), optimization, "--emit-ir", ir, "-o", obj ]));
+            Assert.DoesNotContain("unreachable_renderer", File.ReadAllText(ir));
+            string caller = PathInOutput("backend.c");
+            File.WriteAllText(caller, """
+                extern int Static(int,int), Runtime(int,int);
+                int main(void) {
+                    return Static(3,4) != 7 || Runtime(3,4) != 1927 || Runtime(4,3) != 2572;
+                }
+                """);
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
         public async Task PolymorphicStorageMatchesRoslyn(string optimization) {
             await CompareValues("Polymorphism", optimization, [ "Exact", "Either", "Other", "Once", "Multi", "Mixed", "History" ]);
             string ir = File.ReadAllText(PathInOutput("values.ll"));
             Assert.DoesNotContain("ccsc.heap", ir);
             Assert.Contains("dispatch.true", ir);
             await CompareValues("Construction", optimization, [ "Read", "Nested" ]);
-            await CompareValues("VirtualRegions", optimization, [ "Sum" ]);
+            await CompareValues("VirtualRegions", optimization, [ "Sum", "SumInterface" ]);
             Assert.Contains("ccsc.heap.release", File.ReadAllText(PathInOutput("values.ll")));
         }
 
@@ -311,11 +335,11 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("VirtualWorkers.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, """
-                extern int Capture(int), MonitorAlias(int), Inherited(int);
+                extern int Capture(int), MonitorAlias(int), Inherited(int), InterfaceCapture(int), InterfaceMonitor(int);
                 int main(void) {
                     for (int i = -128; i < 128; i++) {
                         int expected = i > 0 ? 3 : 7;
-                        if (Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
+                        if (InterfaceMonitor(i) != expected + 1 || InterfaceCapture(i) != expected || Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
                     }
                     return 0;
                 }
@@ -874,6 +898,10 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("using System.Threading; abstract class A { public int X; public abstract void Step(); } class B:A { public override void Step(){ X++; } static void F(){B b=new B(); A a=b; Thread t=new(a.Step);t.Start();b.X++;t.Join();} }", "unsynchronized", "CCSC1004")]
         [DataRow("using System.Threading; abstract class W { public int X; public abstract void Run(); } class A:W {public override void Run(){}} class B:W {public override void Run(){X++;} static void F(bool b){W w=b?new A():new B();Thread t=new(w.Run);t.Start();w.X++;t.Join();}}", "unsynchronized", "CCSC1004")]
         [DataRow("class N {public int X;} abstract class A {public abstract N Child {get;set;}} class B:A { public override N Child {get;set;} static int F(){A a=new B(); N n=a.Child;return n.X;} }", "non-null", "CCSC1002")]
+        [DataRow("interface I { int Run() => 3; }", "abstract instance", "CCSC1001")]
+        [DataRow("interface I {} class C { [CCSC.NativeImport(\"accept\")] static extern void Accept(I value); }", "internal by-value", "CCSC1001")]
+        [DataRow("interface I<T> {}", "non-generic", "CCSC1001")]
+        [DataRow("interface I {} struct S:I {} class C {static I Get()=>new S();}", "boxing", "CCSC1001")]
         [DataRow("abstract class S : System.Exception {}", "single inheritance", "CCSC1001")]
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]

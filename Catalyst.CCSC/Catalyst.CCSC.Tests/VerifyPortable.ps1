@@ -8,12 +8,16 @@ $PSNativeCommandUseErrorActionPreference = $true
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $programs = Get-ChildItem -Path "$PSScriptRoot/Programs" -Filter "*.cs"
 foreach ($program in $programs) {
-    if ($program.Name -eq "Numbers.cs") {
+    # Support sources are compiled with their consumers. MathBench is a .NET-only driver.
+    if ($program.Name -in "Numbers.cs", "MathVectors.cs", "MathBench.cs") {
         continue
     }
     $inputs = @($program.FullName)
     if ($program.Name -eq "Procedures.cs") {
         $inputs += "$PSScriptRoot/Programs/Numbers.cs"
+    }
+    if ($program.Name -eq "MathKernels.cs") {
+        $inputs += "$PSScriptRoot/Programs/MathVectors.cs"
     }
     $prefix = Join-Path $OutputDirectory $program.BaseName
     & $Compiler @inputs --ir-only -o "$prefix.ll"
