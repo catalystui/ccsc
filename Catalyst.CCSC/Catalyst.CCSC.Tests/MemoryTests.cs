@@ -128,7 +128,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-Os")]
         [DataRow("-Oz")]
         public async Task InterfaceDispatchMatchesRoslyn(string optimization) {
-            await CompareValues("Generics", optimization, [ "Arithmetic", "Standard", "Numeric", "Contracts", "Instances", "Nested", "Recursive", "Overloads", "Addresses" ]);
+            await CompareValues("Specialization", optimization, [ "Constructor", "Overloads", "Conversion", "Nested", "Virtual" ]);
+            await CompareValues("Generics", optimization, [ "Arithmetic", "Standard", "Numeric", "Extremes", "Contracts", "Instances", "Nested", "Recursive", "Overloads", "Addresses" ]);
             Assert.DoesNotContain("Unused", File.ReadAllText(PathInOutput("values.ll")));
             await CompareValues("Interfaces", optimization, [ "Direct", "Factory", "Either", "Identity", "Explicit", "Diamond", "Dynamic", "Value", "Remap", "Ownership", "Overloads" ]);
             Assert.DoesNotContain("ccsc.heap", File.ReadAllText(PathInOutput("values.ll")));

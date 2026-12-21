@@ -20,6 +20,7 @@ param(
     [string] $Compiler = "$PSScriptRoot/../../artifacts/bin/Catalyst.CCSC/release/ccsc.dll",
     [string] $Mathematics,
     [switch] $Tiered,
+    [switch] $VerifyCode,
     [ValidateRange(1, 100000000)] [int] $Count = 1048576,
     [int] $Seed = 1847,
     [ValidateSet('O0','O1','O2','O3','Os','Oz')] [string] $Optimization = 'O2'
@@ -36,9 +37,37 @@ if ($Compiler.EndsWith('.dll')) {
 } else {
     & $Compiler @arguments
 }
+if ($VerifyCode) {
+    if (!$IsMacOS -or [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') {
+        throw 'Instruction comparison currently requires Darwin ARM64.'
+    }
+    # Compare function bodies at the same optimization level, ignoring local
+    # labels and section addresses. Relocations are checked by the native runs.
+    $names = @{}
+    foreach ($line in (& llvm-nm -n $obj)) {
+        if ($line -match '^([0-9a-f]+) [Tt] _(.+)$') {
+            $names[[Convert]::ToInt64($Matches[1], 16)] = $Matches[2]
+        }
+    }
+    $bodies = @{}
+    $symbol = $null
+    foreach ($line in (& llvm-objdump -d $obj)) {
+        if ($line -match '^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s') {
+            $address = [Convert]::ToInt64($Matches[1], 16)
+            if ($names.ContainsKey($address)) { $symbol = $names[$address] }
+            if ($symbol) { $bodies[$symbol] += $Matches[2] }
+        }
+    }
+    foreach ($name in 'Move2','Dot3','Blend4') {
+        if (!$bodies[$name] -or $bodies[$name] -ne $bodies["Generic$name"]) {
+            throw "ARM64 instruction mismatch for $name at $Optimization"
+        }
+        Write-Host "$name matched $($bodies[$name].Length / 8) instruction words"
+    }
+}
 if ($IsWindows) {
     $library = "$out/math.dll"
-    & cl /nologo /LD $obj /link "/OUT:$library" "/IMPLIB:$out/math.lib" /EXPORT:Move2 /EXPORT:Dot3 /EXPORT:Blend4 /EXPORT:Transform /EXPORT:ColorBlend
+    & cl /nologo /LD $obj /link "/OUT:$library" "/IMPLIB:$out/math.lib" /EXPORT:Move2 /EXPORT:Dot3 /EXPORT:Blend4 /EXPORT:Transform /EXPORT:ColorBlend /EXPORT:GenericMove2 /EXPORT:GenericDot3 /EXPORT:GenericBlend4 /EXPORT:GenericNormalize2 /EXPORT:GenericBounds
 } else {
     $library = "$out/math.so"
     $kind = if ($IsMacOS) { '-dynamiclib' } else { '-shared' }

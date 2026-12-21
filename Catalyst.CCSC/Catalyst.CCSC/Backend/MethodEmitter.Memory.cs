@@ -1511,6 +1511,28 @@ namespace Catalyst.CCSC.Backend {
                 return RunWorker(worker, invocation);
             }
             IMethodSymbol callee = invocation.TargetMethod;
+            if (callee is { IsStatic: true, Name: "Min" or "Max", Parameters.Length: 2 } &&
+                SourceCompiler.IsObjectScalar(callee.ContainingType) && SymbolEqualityComparer.Default.Equals(callee.ContainingType, callee.ReturnType) &&
+                callee.Parameters.All(p => SymbolEqualityComparer.Default.Equals(p.Type, callee.ReturnType))) {
+                LLVMValueRef[] operands = new LLVMValueRef[2];
+                EvaluateArguments(invocation.Arguments, operands);
+                LLVMValueRef left = operands[0], right = operands[1];
+                bool min = callee.Name == "Min";
+                SpecialType kind = callee.ReturnType.SpecialType;
+                if (!Floating(kind)) {
+                    LLVMIntPredicate predicate = Signed(kind)
+                        ? min ? LLVMIntPredicate.LLVMIntSLT : LLVMIntPredicate.LLVMIntSGT
+                        : min ? LLVMIntPredicate.LLVMIntULT : LLVMIntPredicate.LLVMIntUGT;
+                    return builder.BuildSelect(builder.BuildICmp(predicate, left, right), left, right);
+                }
+                // Propagate the first NaN and break equal-zero ties by sign.
+                LLVMTypeRef bits = kind == SpecialType.System_Single ? context.Int32Type : context.Int64Type;
+                LLVMValueRef negative = builder.BuildICmp(LLVMIntPredicate.LLVMIntSLT, builder.BuildBitCast(left, bits), LLVMValueRef.CreateConstNull(bits));
+                LLVMValueRef equal = builder.BuildFCmp(LLVMRealPredicate.LLVMRealOEQ, left, right);
+                LLVMValueRef ordered = builder.BuildFCmp(min ? LLVMRealPredicate.LLVMRealOLT : LLVMRealPredicate.LLVMRealOGT, left, right);
+                LLVMValueRef first = builder.BuildOr(ordered, builder.BuildFCmp(LLVMRealPredicate.LLVMRealUNO, left, left));
+                return builder.BuildSelect(builder.BuildSelect(equal, min ? negative : builder.BuildNot(negative), first), left, right);
+            }
             if (callee is { IsStatic: true, Name: "Sqrt", Parameters: [ { Type: { } input } ] } &&
                 input.SpecialType is SpecialType.System_Single or SpecialType.System_Double &&
                 SymbolEqualityComparer.Default.Equals(input, callee.ReturnType) &&

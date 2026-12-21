@@ -44,6 +44,17 @@ internal readonly struct Vec4<T> where T : struct, INumber<T> {
 }
 
 public static class GenericMath {
+    private static T Bound<T>(T x, T low, T high) where T : INumber<T> => T.Max(low, T.Min(x, high));
+
+    public static double GenericBounds(int count, int seed) {
+        double sum = 0;
+        for (int i = 0; i < count; i++) {
+            int k = (i + seed) & 255;
+            sum += Bound(k - 128, -25, 50) + Bound((uint)k, 64u, 160u);
+        }
+        return sum;
+    }
+
     private static Vec2<T> Normalize<T>(Vec2<T> value) where T : struct, INumber<T> {
         T square = value.X * value.X + value.Y * value.Y;
         if (square == T.Zero) {

@@ -1125,7 +1125,7 @@ namespace Catalyst.CCSC.Frontend {
                         return Value(a.Value);
                     case IParenthesizedOperation p:
                         return Value(p.Operand);
-                    case IConversionOperation c when c.Conversion.IsIdentity || c.IsImplicit && (c.Conversion.IsReference || c.Operand is IConditionalOperation && c.OperatorMethod == null || c.Operand is IObjectCreationOperation && SymbolEqualityComparer.Default.Equals(c.Operand.Type, c.Type)):
+                    case IConversionOperation c when c.Conversion.IsIdentity || c.Conversion is { IsImplicit: true, IsReference: true } || c.IsImplicit && (c.Operand is IConditionalOperation && c.OperatorMethod == null || c.Operand is IObjectCreationOperation && SymbolEqualityComparer.Default.Equals(c.Operand.Type, c.Type)):
                         return Value(c.Operand);
                     case { } when op is not (ICompoundAssignmentOperation or IIncrementOrDecrementOperation) &&
                         SourceCompiler.MemberTarget(op) is { } member && summaries.TryGetValue(member, out Origins? returned):
@@ -2923,7 +2923,7 @@ namespace Catalyst.CCSC.Frontend {
                     case IFieldReferenceOperation { Field.IsStatic: false }:
                     case { ConstantValue: { HasValue: true, Value: null } }:
                     case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IConditionalOperation }:
-                    case IConversionOperation { IsImplicit: true, Conversion.IsReference: true } upcast when SourceCompiler.IsObject(upcast.Operand.Type):
+                    case IConversionOperation { Conversion.IsImplicit: true, Conversion.IsReference: true } upcast when SourceCompiler.IsObject(upcast.Operand.Type):
                     case IConversionOperation { Conversion.IsIdentity: true }:
                     case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IObjectCreationOperation constructed } conversion
                         when SymbolEqualityComparer.Default.Equals(constructed.Type, conversion.Type):
@@ -5123,9 +5123,19 @@ namespace Catalyst.CCSC.Frontend {
 
             // Preserve the legacy export rule, which counts even private
             // overloads when deciding whether a name is unique.
-            private bool Deferred(IMethodSymbol method) =>
-                method is { IsStatic: true, MethodKind: MethodKind.Ordinary, DeclaredAccessibility: Accessibility.Private, IsExtern: false } &&
-                method.GetAttributes().Length == 0 && !_publicNames.Contains(method.Name);
+            private bool Deferred(IMethodSymbol method) {
+                if (method.MethodKind != MethodKind.Ordinary || method.IsExtern || method.GetAttributes().Length != 0 ||
+                    IsSlot(method) || method.ContainingType.TypeKind == TypeKind.Interface) {
+                    return false;
+                }
+                if (method.ContainingType.IsGenericType) {
+                    // Keep potential implicit implementations until dispatch
+                    // discovery has accounted for all derived contracts.
+                    return method.DeclaredAccessibility != Accessibility.Public ||
+                        method.ContainingType.IsSealed && method.ContainingType.AllInterfaces.Length == 0;
+                }
+                return method.IsStatic && method.DeclaredAccessibility == Accessibility.Private && !_publicNames.Contains(method.Name);
+            }
 
             private SemanticModel Model(SyntaxTree tree) {
                 if (!_models.TryGetValue(tree, out SemanticModel? model)) {
@@ -5139,7 +5149,7 @@ namespace Catalyst.CCSC.Frontend {
                     _model = Model(tree);
                     foreach (TypeDeclarationSyntax declaration in tree.GetRoot(token).DescendantNodes().OfType<TypeDeclarationSyntax>()) {
                         if (declaration.Parent is TypeDeclarationSyntax) {
-                            throw CompilationError.At(declaration, "Nested type declarations inside a generic compilation are unsupported.");
+                            continue;
                         }
                         foreach (MethodDeclarationSyntax member in declaration.Members.OfType<MethodDeclarationSyntax>()) {
                             if (member.Modifiers.Any(SyntaxKind.PublicKeyword)) {
@@ -5151,24 +5161,27 @@ namespace Catalyst.CCSC.Frontend {
                         }
                     }
                 }
-                while (_pending.TryDequeue(out ISymbol? item)) {
+                while (_pending.Count != 0 || DiscoverOverrides()) {
+                    ISymbol item = _pending.Dequeue();
                     token.ThrowIfCancellationRequested();
                     _current = item;
                     _arguments.Clear();
                     INamedTypeSymbol owner = item as INamedTypeSymbol ?? item.ContainingType!;
-                    BindArguments(owner.TypeParameters, owner.TypeArguments);
+                    for (INamedTypeSymbol? part = owner; part != null; part = part.ContainingType) {
+                        BindArguments(part.OriginalDefinition.TypeParameters, part.TypeArguments);
+                    }
                     SyntaxNode node = Declaration(item.OriginalDefinition);
                     _model = Model(node.SyntaxTree);
                     if (item is IMethodSymbol method) {
                         BindArguments(method.OriginalDefinition.TypeParameters, method.TypeArguments);
-                        if (method.IsVirtual || method.IsAbstract || method.IsOverride || method.GetAttributes().Length != 0) {
+                        if (method.GetAttributes().Length != 0 || method.IsAbstract && method.IsStatic) {
                             throw CompilationError.At(node, "Generic method specializations require ordinary internal linkage and static resolution.");
                         }
                         MethodDeclarationSyntax closed = (MethodDeclarationSyntax) base.VisitMethodDeclaration((MethodDeclarationSyntax) node)!;
                         if (method.IsGenericMethod) {
                             closed = closed.WithIdentifier(SyntaxFactory.Identifier(_names[item])).WithTypeParameterList(null).WithConstraintClauses(default);
                         }
-                        closed = closed.WithAdditionalAnnotations(new SyntaxAnnotation(DECLARATION, Position(node)));
+                        closed = closed.WithAdditionalAnnotations(new SyntaxAnnotation(DECLARATION, Definition(node)));
                         if (!_methods.TryGetValue(owner, out List<MethodDeclarationSyntax>? list)) {
                             _methods.Add(owner, list = []);
                         }
@@ -5184,16 +5197,58 @@ namespace Catalyst.CCSC.Frontend {
                 }
 
                 Dictionary<SyntaxNode, List<MemberDeclarationSyntax>> replacements = [];
-                foreach ((INamedTypeSymbol symbol, TypeDeclarationSyntax declaration) in _types) {
+                Dictionary<INamedTypeSymbol, List<MemberDeclarationSyntax>> children = new(SymbolEqualityComparer.Default);
+                foreach ((INamedTypeSymbol symbol, TypeDeclarationSyntax declaration) in _types.OrderByDescending(pair => Depth(pair.Key))) {
+                    TypeDeclarationSyntax closed = declaration;
+                    if (_methods.TryGetValue(symbol, out List<MethodDeclarationSyntax>? methods)) {
+                        closed = closed.AddMembers([ .. methods ]);
+                    }
+                    if (children.TryGetValue(symbol, out List<MemberDeclarationSyntax>? nested)) {
+                        closed = closed.AddMembers([ .. nested ]);
+                    }
+                    if (symbol.ContainingType is { } parent) {
+                        if (!children.TryGetValue(parent, out List<MemberDeclarationSyntax>? siblings)) {
+                            children.Add(parent, siblings = []);
+                        }
+                        siblings.Add(closed);
+                        continue;
+                    }
                     SyntaxNode original = Declaration(symbol.OriginalDefinition);
                     if (!replacements.TryGetValue(original, out List<MemberDeclarationSyntax>? list)) {
                         replacements.Add(original, list = []);
                     }
-                    list.Add(_methods.TryGetValue(symbol, out List<MethodDeclarationSyntax>? methods) ? declaration.AddMembers([ .. methods ]) : declaration);
+                    list.Add(closed);
                 }
                 Declarations output = new(replacements);
                 return trees.Select(tree => tree.WithRootAndOptions(output.Visit(tree.GetRoot(token))!, tree.Options)).ToArray();
             }
+
+            // A generic slot is closed for the same method arguments on
+            // every reachable implementation, including types found later.
+            private bool DiscoverOverrides() {
+                foreach (IMethodSymbol slot in _names.Keys.OfType<IMethodSymbol>().Where(m => m.IsGenericMethod && IsSlot(m)).ToArray()) {
+                    _current = slot;
+                    if (slot.ConstructedFrom.OverriddenMethod is { } parent) {
+                        Request(parent.Construct(slot.TypeArguments.ToArray()), Declaration(slot));
+                    }
+                    foreach (INamedTypeSymbol type in _types.Keys) {
+                        if (slot.ContainingType.TypeKind == TypeKind.Interface) {
+                            if (type.FindImplementationForInterfaceMember(slot.ConstructedFrom) is IMethodSymbol implementation) {
+                                Request(implementation.ConstructedFrom.Construct(slot.TypeArguments.ToArray()), Declaration(slot));
+                            }
+                        } else {
+                            foreach (IMethodSymbol member in type.GetMembers(slot.Name).OfType<IMethodSymbol>()) {
+                                if (member.IsOverride && SymbolEqualityComparer.Default.Equals(DispatchPlan.Root(member), DispatchPlan.Root(slot.ConstructedFrom))) {
+                                    Request(member.Construct(slot.TypeArguments.ToArray()), Declaration(slot));
+                                }
+                            }
+                        }
+                    }
+                }
+                return _pending.Count != 0;
+            }
+
+            private static int Depth(INamedTypeSymbol type) => type.ContainingType == null ? 0 : 1 + Depth(type.ContainingType);
 
             private sealed class Declarations(Dictionary<SyntaxNode, List<MemberDeclarationSyntax>> replacements) : CSharpSyntaxRewriter {
                 public override SyntaxList<TNode> VisitList<TNode>(SyntaxList<TNode> list) {
@@ -5226,7 +5281,12 @@ namespace Catalyst.CCSC.Frontend {
                         throw CompilationError.At(site, "Cannot specialize an open type parameter.");
                 }
                 if (type is INamedTypeSymbol { IsGenericType: true } named) {
-                    return named.OriginalDefinition.Construct(named.TypeArguments.Select(t => Substitute(t, site)).ToArray());
+                    INamedTypeSymbol definition = named.OriginalDefinition;
+                    if (named.ContainingType is { } parent) {
+                        INamedTypeSymbol owner = (INamedTypeSymbol) Substitute(parent, site);
+                        definition = owner.GetTypeMembers(named.Name, named.Arity).Single(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, named.OriginalDefinition));
+                    }
+                    return named.Arity == 0 ? definition : definition.Construct(named.TypeArguments.Select(t => Substitute(t, site)).ToArray());
                 }
                 return type;
             }
@@ -5250,8 +5310,8 @@ namespace Catalyst.CCSC.Frontend {
                 if (_names.TryGetValue(item, out string? name)) {
                     return name;
                 }
-                if (item is IMethodSymbol { IsGenericMethod: true, ContainingType.TypeKind: TypeKind.Interface }) {
-                    throw CompilationError.At(site, "Generic virtual interface methods require unsupported dynamic specialization.");
+                if (item is INamedTypeSymbol { ContainingType: { } container }) {
+                    Request(container, site);
                 }
                 if (item.DeclaringSyntaxReferences.Length != 1) {
                     throw CompilationError.At(site, "Expected one source declaration for specialization.");
@@ -5265,13 +5325,14 @@ namespace Catalyst.CCSC.Frontend {
                         throw CompilationError.At(site, $"Expanding generic specialization of '{item.OriginalDefinition}'.");
                     }
                 }
-                name = item.Name;
+                name = item is IMethodSymbol { ConstructedFrom.ExplicitInterfaceImplementations: [ { } implemented ] } ? implemented.Name : item.Name;
                 if (item is INamedTypeSymbol { IsGenericType: true } or IMethodSymbol { IsGenericMethod: true }) {
                     // A length prefix keeps argument boundaries unambiguous.
                     // Dollar signs cannot collide with source identifiers.
-                    string identity = item.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+                    string identity = item is IMethodSymbol generic ? generic.Arity.ToString(System.Globalization.CultureInfo.InvariantCulture) :
+                        item.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
                     name += "$" + identity.Length + "_" + identity;
-                    foreach (ITypeSymbol argument in Arguments(item)) {
+                    foreach (ITypeSymbol argument in item is IMethodSymbol specialization ? specialization.TypeArguments : Arguments(item)) {
                         string key = argument.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                         name += "$" + key.Length + "_" + key;
                     }
@@ -5289,6 +5350,9 @@ namespace Catalyst.CCSC.Frontend {
                 string name = named.IsGenericType ? Request(named, site) : named.Name;
                 Stack<string> parts = new();
                 parts.Push(name);
+                for (INamedTypeSymbol? container = named.ContainingType; container != null; container = container.ContainingType) {
+                    parts.Push(Request(container, site));
+                }
                 for (INamespaceSymbol ns = named.ContainingNamespace; !ns.IsGlobalNamespace; ns = ns.ContainingNamespace) {
                     parts.Push(ns.Name);
                 }
@@ -5339,18 +5403,100 @@ namespace Catalyst.CCSC.Frontend {
             private const string DECLARATION = "ccsc.definition";
             private const string TARGET = "ccsc.target";
 
+            private const string CONVERSION = "ccsc.conversion";
+            private const string VIEW = "ccsc.view";
+
+            // Use syntax identity within the original compilation. Mapped
+            // locations can coincide across different declarations.
+            private readonly Dictionary<SyntaxNode, string> _definitions = [];
+
+            private string Definition(SyntaxNode node) {
+                if (!_definitions.TryGetValue(node, out string? key)) {
+                    _definitions.Add(node, key = _definitions.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                return key;
+            }
+
+            private SyntaxNode PreserveOperation(SyntaxNode original, SyntaxNode rewritten) {
+                if (original is BaseObjectCreationExpressionSyntax or ConstructorInitializerSyntax or ElementAccessExpressionSyntax or
+                    BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or AssignmentExpressionSyntax or CastExpressionSyntax) {
+                    ISymbol? selected = _model.GetSymbolInfo(original, token).Symbol;
+                    if (selected is IMethodSymbol { IsAbstract: true, IsStatic: true } slot && slot.ContainingType.TypeKind == TypeKind.Interface) {
+                        // Static abstract operations bind through the constraint.
+                        // Primitive implementations become built-in operators.
+                        if (slot.DeclaringSyntaxReferences.Length == 0) {
+                            return rewritten;
+                        }
+                        ITypeSymbol? receiver = _model.GetOperation(original, token) switch {
+                            IBinaryOperation binary => binary.ConstrainedToType,
+                            IUnaryOperation unary => unary.ConstrainedToType,
+                            IConversionOperation cast => cast.ConstrainedToType,
+                            _ => null
+                        };
+                        if (receiver != null) {
+                            selected = Implementation(slot, receiver, original);
+                        }
+                    }
+                    if (selected is { DeclaringSyntaxReferences.Length: 1 }) {
+                        rewritten = rewritten.WithAdditionalAnnotations(new SyntaxAnnotation(TARGET, Definition(Declaration(selected.OriginalDefinition))));
+                    }
+                }
+                if (original is not ExpressionSyntax expression || rewritten is not ExpressionSyntax value ||
+                    original.Parent is MemberAccessExpressionSyntax member && member.Name == original) {
+                    return rewritten;
+                }
+                TypeInfo info = _model.GetTypeInfo(expression, token);
+                if (info.Type is not ITypeParameterSymbol parameter || info.ConvertedType == null) {
+                    return rewritten;
+                }
+                Conversion conversion = _model.GetConversion(expression, token);
+                ITypeSymbol destination = info.ConvertedType;
+                if (conversion.MethodSymbol is { DeclaringSyntaxReferences.Length: 1, Parameters: [ { Type: { } input } ] } user) {
+                    destination = input;
+                    value = value.WithAdditionalAnnotations(new SyntaxAnnotation(CONVERSION, Definition(Declaration(user.OriginalDefinition))));
+                }
+                ITypeSymbol source = Substitute(parameter, original);
+                ITypeSymbol target = Substitute(destination, original);
+                // Preserve the original implicit reference view before overload
+                // selection. Never cast a ref argument, box a value or downcast.
+                if (target.TypeKind is TypeKind.Class or TypeKind.Interface && target.DeclaringSyntaxReferences.Length != 0 &&
+                    compilation.ClassifyConversion(source, target) is { IsReference: true, IsImplicit: true }) {
+                    SyntaxAnnotation[] conversions = value.GetAnnotations(CONVERSION).ToArray();
+                    value = Cast(target, value.WithoutAnnotations(CONVERSION), original)
+                        .WithAdditionalAnnotations(new SyntaxAnnotation(VIEW)).WithAdditionalAnnotations(conversions);
+                }
+                return value;
+            }
+
+            private ISymbol Implementation(ISymbol symbol, ITypeSymbol receiver, SyntaxNode site) {
+                INamedTypeSymbol contract = (INamedTypeSymbol) Substitute(symbol.ContainingType, site);
+                ISymbol slot = contract.GetMembers(symbol.Name).Single(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, symbol.OriginalDefinition));
+                ITypeSymbol actual = Substitute(receiver, site);
+                return actual.TypeKind == TypeKind.Interface ? slot : actual.FindImplementationForInterfaceMember(slot) ??
+                    throw CompilationError.At(site, "Cannot resolve constrained implementation.");
+            }
+
             private static string Position(SyntaxNode node) {
                 FileLinePositionSpan span = node.GetLocation().GetMappedLineSpan();
                 return $"{span.Path}({span.StartLinePosition.Line + 1},{span.StartLinePosition.Character + 1})";
             }
 
             public override SyntaxNode? Visit(SyntaxNode? node) {
+                if (node is TypeDeclarationSyntax { Parent: TypeDeclarationSyntax } nested && _current?.OriginalDefinition.DeclaringSyntaxReferences[0].GetSyntax(token) != node) {
+                    if (nested.TypeParameterList == null && _model.GetDeclaredSymbol(nested, token) is { } child) {
+                        Request(Substitute(child, nested), nested);
+                    }
+                    return null;
+                }
                 SyntaxNode? result = base.Visit(node);
                 if (node == null || result == null) {
                     return result;
                 }
                 if (node is BaseMethodDeclarationSyntax or BasePropertyDeclarationSyntax or VariableDeclaratorSyntax) {
-                    result = result.WithAdditionalAnnotations(new SyntaxAnnotation(DECLARATION, Position(node)));
+                    result = result.WithAdditionalAnnotations(new SyntaxAnnotation(DECLARATION, Definition(node)));
+                }
+                if (_arguments.Count != 0) {
+                    result = PreserveOperation(node, result);
                 }
                 if (node is ExpressionSyntax or StatementSyntax or MemberDeclarationSyntax) {
                     result = result.WithAdditionalAnnotations(new SyntaxAnnotation("ccsc.location", Position(node)));
@@ -5367,18 +5513,19 @@ namespace Catalyst.CCSC.Frontend {
                 if (node.Parent is MemberAccessExpressionSyntax access && access.Name == node &&
                     _model.GetTypeInfo(access.Expression, token).Type is ITypeParameterSymbol receiver &&
                     symbol.ContainingType.TypeKind == TypeKind.Interface) {
-                    INamedTypeSymbol contract = (INamedTypeSymbol) Substitute(symbol.ContainingType, node);
-                    ISymbol slot = contract.GetMembers(symbol.Name).Single(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, symbol.OriginalDefinition));
-                    ITypeSymbol actual = Substitute(receiver, node);
-                    if (actual.TypeKind != TypeKind.Interface) {
-                        symbol = actual.FindImplementationForInterfaceMember(slot) ??
-                            throw CompilationError.At(node, "Cannot resolve constrained implementation.");
-                    }
+                    symbol = Implementation(symbol, receiver, node);
                 }
-                return node.WithAdditionalAnnotations(new SyntaxAnnotation(TARGET, Position(Declaration(symbol.OriginalDefinition))));
+                return node.WithAdditionalAnnotations(new SyntaxAnnotation(TARGET, Definition(Declaration(symbol.OriginalDefinition))));
             }
 
             internal static void VerifyBindings(SemanticModel model, SyntaxNode root, CancellationToken token) {
+                foreach (SyntaxNode node in root.GetAnnotatedNodes(CONVERSION)) {
+                    string? expected = node.GetAnnotations(CONVERSION).Single().Data;
+                    IMethodSymbol? method = model.GetConversion((ExpressionSyntax) node, token).MethodSymbol;
+                    if (method == null || !method.DeclaringSyntaxReferences.Any(r => r.GetSyntax(token).GetAnnotations(DECLARATION).Any(a => a.Data == expected))) {
+                        throw CompilationError.At(node, "Specialization would change the bound conversion.");
+                    }
+                }
                 foreach (SyntaxNode node in root.GetAnnotatedNodes(TARGET)) {
                     string? expected = node.GetAnnotations(TARGET).Single().Data;
                     ISymbol? selected = model.GetSymbolInfo(node, token).Symbol;
@@ -5441,6 +5588,23 @@ namespace Catalyst.CCSC.Frontend {
                 return base.VisitInvocationExpression(node);
             }
 
+            public override SyntaxNode? VisitPrefixUnaryExpression(PrefixUnaryExpressionSyntax node) {
+                ExpressionSyntax result = (ExpressionSyntax) base.VisitPrefixUnaryExpression(node)!;
+                if (_model.GetOperation(node, token) is IUnaryOperation { OperatorMethod: { } op } && NumericContract(op) &&
+                    Substitute(op.ReturnType, node) is { SpecialType: SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16 } small) {
+                    return Cast(small, result, node);
+                }
+                return result;
+            }
+
+            private bool ChangesEquality(IOperation operand) {
+                while (operand is IConversionOperation { IsImplicit: true, OperatorMethod: null } conversion) {
+                    operand = conversion.Operand;
+                }
+                return operand.Type is ITypeParameterSymbol parameter && Substitute(parameter, operand.Syntax) is INamedTypeSymbol concrete &&
+                    concrete.IsReferenceType && Lineage(concrete).Any(t => t.GetMembers("op_Equality").Length != 0);
+            }
+
             public override SyntaxNode? VisitBinaryExpression(BinaryExpressionSyntax node) {
                 ExpressionSyntax result = (ExpressionSyntax) base.VisitBinaryExpression(node)!;
                 if (_model.GetOperation(node, token) is IBinaryOperation operation) {
@@ -5451,8 +5615,7 @@ namespace Catalyst.CCSC.Frontend {
                         return Cast(small, result, node);
                     }
                     if (operation.OperatorMethod == null && operation.OperatorKind is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals &&
-                        operation.LeftOperand.Type is ITypeParameterSymbol parameter && Substitute(parameter, node) is INamedTypeSymbol concrete &&
-                        Lineage(concrete).Any(t => t.GetMembers("op_Equality").Length != 0)) {
+                        (ChangesEquality(operation.LeftOperand) || ChangesEquality(operation.RightOperand))) {
                         throw CompilationError.At(node, "Reference equality cannot be rebound to a user-defined operator.");
                     }
                 }
@@ -5485,7 +5648,8 @@ namespace Catalyst.CCSC.Frontend {
                     }
                     IMethodSymbol definition = owner.GetMembers(method.Name).OfType<IMethodSymbol>().Single(m => SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, method.OriginalDefinition));
                     IMethodSymbol closed = definition.Construct(method.TypeArguments.Select(t => Substitute(t, node)).ToArray());
-                    return SyntaxFactory.IdentifierName(Request(closed, node)).WithTriviaFrom(node);
+                    SimpleNameSyntax call = SyntaxFactory.IdentifierName(Request(closed, node)).WithTriviaFrom(node);
+                    return call.WithAdditionalAnnotations(new SyntaxAnnotation(TARGET, Definition(Declaration(method.OriginalDefinition))));
                 }
                 return PreserveTarget(node, symbol);
             }
@@ -6146,7 +6310,7 @@ namespace Catalyst.CCSC.Frontend {
                     case IConversionOperation { Type.TypeKind: TypeKind.Interface, OperatorMethod: null } box when IsStruct(box.Operand.Type):
                         throw CompilationError.At(op.Syntax, "Struct-to-interface conversion requires unsupported boxing.");
                     case IConversionOperation { Conversion.IsReference: true, IsImplicit: false, OperatorMethod: null } cast
-                        when IsObject(cast.Type) && IsObject(cast.Operand.Type):
+                        when IsObject(cast.Type) && IsObject(cast.Operand.Type) && !(cast.Conversion.IsImplicit && cast.Syntax.Parent?.HasAnnotations("ccsc.view") == true):
                         throw CompilationError.At(op.Syntax, "Explicit class reference conversions and runtime-checked downcasts are unsupported.");
                     case ITypeOfOperation typeOf when ContainsStruct(typeOf.TypeOperand):
                         throw CompilationError.At(op.Syntax, "Runtime type information for structures is unsupported.");

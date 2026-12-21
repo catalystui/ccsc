@@ -66,6 +66,10 @@ public static class Generics {
         return x;
     }
 
+    private static T Smaller<T>(T a, T b) where T : INumber<T> => T.Min(a, b);
+    private static T Larger<T>(T a, T b) where T : INumber<T> => T.Max(a, b);
+    private static T Negate<T>(T x) where T : INumber<T> => -x;
+    public static int Extremes(int x, int y) => Smaller(x, y) + (int)Larger((uint)x, (uint)y) + Negate((short)x);
     private static T PickMin<T>(T a, T b) where T : INumber<T> => a < b ? a : b;
     private static T Quotient<T>(T a, T b) where T : INumber<T> => a / b;
     public static int Numeric(int x, int y) => (int)PickMin((uint)x, (uint)y) + Quotient(x, (y & 63) + 1);

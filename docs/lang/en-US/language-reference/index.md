@@ -112,7 +112,11 @@ Use non-generic wrappers for native entry points. A closed method can use suppor
 
 Numeric support includes primitive arithmetic and comparisons, selected static identities, user-defined static abstract methods and operators, and square roots of float and double. Numeric creation supports conversions proven safe by the compiler, including integer to floating point, floating-point width changes and explicit truncating integer conversions. Checked narrowing that might require an exception is rejected. Full managed numeric interfaces are unavailable.
 
-Open or expanding specializations, dynamically dispatched generic methods, nested type declarations in generic compilations, generic native signatures and conversions requiring boxing are unsupported. A specialization can be rejected when closing the type would change the selected member or make its declarations ambiguous.
+A nested type in a class can refer to both its own type parameters and those of its containing class. Generic virtual and interface calls can dispatch over a closed set of source implementations when all required method arguments are known at compile time. An argument constrained to a base class retains the overload selected by Roslyn, even when the concrete argument has a more specific overload. For example, given constructors accepting Parent and Child, passing a parameter constrained to Parent selects the Parent constructor when specializing with Child.
+
+Primitive generic minimum and maximum preserve signed and unsigned ordering. Floating-point minimum and maximum propagate NaNs and distinguish negative and positive zero. Supported small-integer unary operations retain the generic result width.
+
+Open or expanding specializations, runtime selection of method type arguments, types nested inside structs, generic native signatures and conversions requiring boxing are unsupported. A specialization can be rejected when closing the type would change the selected member or make its declarations ambiguous.
 
 ## Members
 

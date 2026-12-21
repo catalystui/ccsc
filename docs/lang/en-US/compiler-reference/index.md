@@ -238,9 +238,9 @@ Effect analysis joins possible implementations before planning reclamation. Conn
 
 ### Compile-time specialization
 
-Roslyn first binds the original source. A compilation-local queue tracks constructed symbols using Roslyn symbol equality. Requests can arise from explicit type arguments, inferred calls, members and method groups. The frontend builds closed Roslyn syntax nodes, retaining source annotations, and rebinds them before the ordinary operation pipeline. It checks annotated source member references against the original selection. Generated identifiers encode the definition and length-delimited argument identities. Specializations have internal linkage.
+Roslyn first binds the original source. A compilation-local queue tracks constructed symbols using Roslyn symbol equality. Requests can arise from explicit type arguments, inferred calls, members and method groups. The frontend builds closed Roslyn syntax nodes, retaining source annotations, and rebinds them before the ordinary operation pipeline. The compiler records source declaration identities independently of displayed diagnostic locations. It preserves applicable implicit reference conversions before overload resolution and compares annotated operations against their original declarations. Constrained calls can instead resolve to the corresponding concrete implementation. Closed virtual families share method names derived from arity and method arguments. The enclosing type and signature distinguish implementations. Specializations have internal linkage.
 
-Discovery starts conservatively at non-generic type declarations. Eligible private static helpers and generic methods are deferred. A requested type can bring additional ordinary members into analysis. LLVM removes unreachable internal definitions. Exact recursion reuses queued symbols and the frontend diagnoses repeated structural argument growth. Fully entry-driven analysis and general sharing of equivalent bodies remain open.
+Discovery starts conservatively at non-generic type declarations. Eligible private helpers, ordinary members on selected closed types and generic methods are deferred. Nested declarations are assembled under their closed containing types. Generic slots are revisited as new source types become known. A requested type can bring additional ordinary members into analysis. LLVM removes unreachable internal definitions. Exact recursion reuses queued symbols and the frontend diagnoses repeated structural argument growth. Fully entry-driven analysis and general sharing of equivalent bodies remain open.
 
 The dispatcher can use two direct paths for a property with two proven implementations. Matching implementation columns can share a dispatch slot. Trailing unused entries are omitted from each concrete table. Floating-point square roots lower to LLVM square-root intrinsics without fast-math flags.
 
@@ -255,6 +255,8 @@ $tests = './Catalyst.CCSC/Catalyst.CCSC.Tests'
 ```
 
 Set `CATALYST_MATHEMATICS` to the optional original source directory for the second run. The original generic library runs on .NET only. The standalone run compares concrete and generic vectors, generic normalization, interface transforms and color interpolation using scalar batch boundaries. The script reports median time, calling-thread managed allocation per batch and process collection counts. Inspect `artifacts/math/O2/math.o` separately for native imports and vector instructions. Tiering, hardware and system load affect timings.
+
+On Darwin ARM64 with LLVM tools on PATH, add `-VerifyCode` to compare instruction words in the three shared concrete and generic loops. Run it separately for O2 and Oz. This compares the current object at one optimization level, without requiring a particular instruction count. Native checksums separately verify observable results. The bounds workload uses signed and unsigned generic specializations with an independent scalar reference.
 
 ## Member lowering
 

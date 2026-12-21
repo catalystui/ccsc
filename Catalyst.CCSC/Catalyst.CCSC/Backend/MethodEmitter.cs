@@ -429,7 +429,7 @@ namespace Catalyst.CCSC.Backend {
                     return Expression(conversion.Operand);
                 case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IConditionalOperation choice } when SourceCompiler.IsObject(op.Type):
                     return Expression(choice);
-                case IConversionOperation { IsImplicit: true, Conversion.IsReference: true } upcast when SourceCompiler.IsObject(upcast.Type) && SourceCompiler.IsObject(upcast.Operand.Type):
+                case IConversionOperation { Conversion.IsImplicit: true, Conversion.IsReference: true } upcast when SourceCompiler.IsObject(upcast.Type) && SourceCompiler.IsObject(upcast.Operand.Type):
                     return Expression(upcast.Operand);
                 case IConversionOperation cast when !cast.IsChecked && cast.OperatorMethod == null:
                     if (op.Type is IPointerTypeSymbol && cast.Operand.ConstantValue is { HasValue: true, Value: null }) {

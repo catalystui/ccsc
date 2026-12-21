@@ -108,6 +108,7 @@ internal static class MathBench {
             int u = (k & 31) - 16;
             int v = (k & 15) - 8;
             sum += name switch {
+                "Bounds" => (x < 103 ? -25 : x > 178 ? 50 : x - 128) + (x < 64 ? 64 : x > 160 ? 160 : x),
                 "Transform" => x + 3 * y + (seed >= 0 ? 1 : -1) * (u + 3 * v) / 8.0,
                 "Move2" => x + 3 * y + (u + 3 * v) / 8.0,
                 "Dot3" => x * u + y * v + (k & 63) * ((k >> 5) & 31),
@@ -210,6 +211,10 @@ internal static class MathBench {
         Compare("Blend4", MathKernels.Blend4);
         Compare("Transform", InterfaceMath.Transform);
         Compare("ColorBlend", InterfaceMath.ColorBlend);
+        double bounds = Reference("Bounds", count, seed);
+        Kernel bound = Marshal.GetDelegateForFunctionPointer<Kernel>(NativeLibrary.GetExport(library, "GenericBounds"));
+        Measure("CCSC generic Bounds", bound, count, seed, bounds);
+        Measure(".NET generic Bounds", GenericMath.GenericBounds, count, seed, bounds);
         double normalized = Normalized(count, seed);
         Kernel normalize = Marshal.GetDelegateForFunctionPointer<Kernel>(NativeLibrary.GetExport(library, "GenericNormalize2"));
         Measure("CCSC generic Normalize2", normalize, count, seed, normalized);

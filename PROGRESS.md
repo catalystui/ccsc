@@ -5,7 +5,7 @@ or garbage collector. See the [documentation](docs/lang/en-US/index.md) for buil
 
 ## Planned roadmap
 
-Phase 12 has an implemented subset under review. Phase 13 is next on the roadmap. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
+The [Phase 12B refinement](#phase-12b) is under review. Documentation and code style are next, before Phase 13. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
 
 | Phase | Planned work |
 | --- | --- |
@@ -1545,3 +1545,47 @@ A temporary scaling workload defined N distinct single-int structs, used each in
 | 1,000 | 0.86 | 212 | 1,752,291 | 32,232 |
 
 Phase 13 can build on the closed numeric path. Keep native-width arithmetic target-dependent and validate conversion boundaries before broadening numeric support.
+
+## Phase 12B
+
+### Specialization correctness
+
+The Phase 12 compiler at `9a05b2e` returned 2 for a generic argument constrained to Parent passed to overloaded Choice constructors. The original binding selected Choice(Parent). Closing T with Child changed overload resolution because the original check only covered names. The frontend now retains applicable implicit reference views, records declaration identities independently of mapped line numbers and checks additional operation targets after rebinding. Constrained calls can resolve to a concrete implementation. The ARM64 O2 probe changed from returning 2 to returning 1.
+
+[Specialization.cs](Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Specialization.cs) covers construction, competing implicit conversions, an overloaded method, indexer and operator, nested type parameters, a generic override and an explicit generic interface implementation. Nested types are assembled under closed containing classes. The specialization queue revisits virtual slots with known method arguments as new concrete types are discovered. Eligible ordinary methods on closed types are deferred. A separate probe with an unused expanding member on a reachable sealed generic type optimized to a single return.
+
+The numeric subset adds primitive minimum and maximum, including floating-point NaN propagation and signed-zero tie breaking, and narrowing after supported small-integer generic unary operations. MeasureMath exports the generic kernels on Windows and adds independently checked signed and unsigned bounds. It can compare ARM64 instruction words with LLVM tools. The original Catalyst sources remain .NET references. Record structs, broader numeric contracts, rounding, clamping and enums still prevent direct compilation of the complete library.
+
+### Verification and measurements
+
+Repeat the Phase 12 PowerShell procedure above. For Darwin ARM64 instruction comparisons after publishing, use the following commands with LLVM 23 on PATH.
+
+```powershell
+foreach ($level in 'O2','Oz') {
+    & "$tests/MeasureMath.ps1" -Compiler $compiler -Optimization $level -VerifyCode
+}
+```
+
+The Release build succeeded. NativeAOT published with trimming and debug module warnings. On Apple M4 Max macOS ARM64, .NET SDK 11.0.101 and runtime 11.0.1, 313 tests passed, zero failed and three Windows-only cases were skipped. Existing parameterized tests gained additional differential cases. All six levels passed for the binding fixture. A temporary native comparison checked all pairs of ten floating-point inputs at both widths and all six levels, including signed zeros, NaNs, infinities, subnormals and extreme finite values. The 40 portable modules verified on both layouts and produced 120 cross-target objects for Linux i386, Linux x64 and Windows x64. Only Darwin ARM64 executed natively. The Windows export changes await native Windows validation.
+
+Normal, ASan and TSan dispatch runs completed without reported sanitizer errors. Guarded heap verification covered 4,096 lengths, two counter faults and 157 allocation failures. Batch allocation remained at two acquisitions, two releases and 768 peak bytes. Of 468 Phase 12 portable IR and object hashes, 437 matched. Changes affected the two expanded generic programs and VirtualRegions. The synthetic backend retained 36 instruction bytes without dispatch data or indirect calls. Inheritance retained 720 instruction bytes and 88 constant bytes. Extra LLVM jump threading, scalar replacement and O3 passes did not remove the 16-byte mixed ownership frame.
+
+The three shared kernel bodies matched instruction for instruction in separate concrete and generic objects at O2 and Oz. Instruction counts in Move2, Dot3 and Blend4 order were 109, 122 and 98 at O2 and 25, 28 and 27 at Oz. Combined-module Oz outlining changed the counts to 14, 13 and 9 on both sides. The O2 generic object including normalization and bounds used 2,096 instruction bytes, four-lane SIMD, no calls, no stack adjustment and no undefined imports.
+
+Median CPU ns per iteration in the temporary Phase 12 native driver, three warmups and seven batches of 1,048,576 with seed 1847, host cc O2 with dead stripping and C controls compiled with contraction disabled, were as follows.
+
+| ARM64 O2 | Move2 | Dot3 | Blend4 |
+| --- | ---: | ---: | ---: |
+| CCSC concrete | 0.878 | 0.898 | 0.875 |
+| CCSC generic | 0.877 | 0.906 | 0.890 |
+| Apple Clang 21 default | 0.836 | 0.839 | 0.826 |
+| Apple Clang 21 generic CPU | 0.890 | 0.905 | 0.892 |
+| Apple Clang 21 apple-m4 | 0.834 | 0.837 | 0.828 |
+
+The tuned C object used 295 four-lane instruction forms and 22 stack references versus 125 and zero for generic-CPU C and 117 and zero for concrete CCSC. CPU tuning and unrolling account for much of the observed difference on this host. Clang and CCSC also use different LLVM versions. CCSC retains its target policy and strict floating-point settings. Complete O2 driver sizes were 33,624 bytes for C, 33,632 concrete and 33,664 generic. The generic object grew from 2,624 to 2,960 bytes with the extra bounds kernel. Managed benchmark runs measured zero managed allocation or collections for the generic kernels. The bounds kernel measured 0.907 ns per iteration versus 1.665 on .NET with tiering disabled in the optional Catalyst run.
+
+The Phase 12 scaling workload produced 100, 500 and 1,000 internal definitions in 0.13, 0.45 and 0.93 seconds with 100, 155 and 206 MiB peak RSS. At 1,000 the portable IR was 1,710,291 bytes and the object remained 32,232 bytes. The earlier 0.86 second run does not establish a stable timing baseline. A second generated family used distinct single-int structs inside nested wrappers, an abstract generic base, a sealed generic implementation, diamond interfaces and two calls to the same generic reader per export. At 25, 100 and 250 families the compiler emitted 75, 300 and 750 internal definitions. The 250-family run took 0.43 seconds and 137 MiB peak RSS with 650,849 IR bytes and an 8,232-byte object. Cold startup affected the smallest run.
+
+### Remaining work
+
+Discovery still begins conservatively with non-generic declarations. Some ordinary members, initializers and potential interface implementations enter analysis even when unreachable. The syntax reconstruction approach checks more bindings but is not a complete proof of equivalence for arbitrary conversion chains, compound updates and implicit operations. Nested declarations inside structs, open runtime method types, general specialization sharing and complete checked numeric contracts remain unsupported. Further work includes alias-sensitive mixed-result scalar replacement, more precise dispatch through repeated calls and broader expansion analysis. Keep the next pass focused on documenting the binding and ownership invariants and clarifying the specialization code before extending the language.
