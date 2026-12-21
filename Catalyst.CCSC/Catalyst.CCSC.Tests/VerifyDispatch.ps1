@@ -46,8 +46,13 @@ $guard = $guard -replace '(?ms)^define internal [^\n]*@ccsc\.monitor\.(Wait|Puls
 }
 $guard += "`ndeclare void @checked_enroll()`ndeclare void @checked_select()`ndeclare void @checked_retire()`n"
 foreach ($kind in 'normal','address','thread') {
-    foreach ($name in 'Guard','Bench') {
-        $source = if ($name -eq 'Guard') { $guard } else { $ir }
+    foreach ($name in 'Guard','Bench','Virtual') {
+        $source = switch ($name) {
+            'Guard' { $guard }
+            'Virtual' { (Get-Content -Raw "$d/virtual-arm64-apple-darwin.ll").Replace("`r`n", "`n") }
+            default { $ir }
+        }
+        $caller = if ($name -eq 'Virtual') { "$d/Virtual.c" } else { "$programs/Dispatch$name.c" }
         $flags = @('-O2')
         if ($kind -ne 'normal') {
             $source = $source -replace '(?m)^(define .*)\{$', ('$1 sanitize_' + $kind + ' {')
@@ -55,7 +60,7 @@ foreach ($kind in 'normal','address','thread') {
         }
         $exe = "$d/$kind$name"
         Set-Content "$exe.ll" $source
-        /usr/bin/clang "-mmacosx-version-min=14.4" @flags "$exe.ll" "$programs/Dispatch$name.c" -o $exe
+        /usr/bin/clang "-mmacosx-version-min=14.4" @flags "$exe.ll" $caller -o $exe
         & $exe
         if ($kind -eq 'normal' -and $name -eq 'Guard') {
             foreach ($fault in '1','2') {

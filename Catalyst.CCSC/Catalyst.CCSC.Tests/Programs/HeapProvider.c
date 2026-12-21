@@ -13,6 +13,7 @@ extern int heap_local_pair(int), heap_sequence(int,int), heap_overlap(int), heap
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
 extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
 
+extern int node_unbounded(int,unsigned);
 extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int);
 
 extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
@@ -225,8 +226,8 @@ int main(void) {
         check(26);
         (void)node_shared(n, 1847);
         printf("shared %d: %d calls, %zu peak bytes\n", n, acquired, peak);
-        assert(peak == 16 * 17);
-        check(16);
+        assert(!peak && !total);
+        check(0);
         (void)node_cycles(n, 1847);
         printf("cycles %d: %d calls, %zu peak bytes\n", n, acquired, peak);
         assert(!peak && !total);
@@ -278,7 +279,7 @@ int main(void) {
        returns. The harness owns and disposes the abandoned allocations. */
     for (counter_fault = 1; counter_fault <= 2; counter_fault++) {
         if (setjmp(failure) == 0) {
-            if (counter_fault == 1) (void)node_shared(2, 0);
+            if (counter_fault == 1) (void)node_unbounded(2, 0);
             else (void)many_edges(2, 0);
             abort();
         }
@@ -288,7 +289,7 @@ int main(void) {
         check(2);
     }
     counter_fault = 0;
-    int (*cases[])(int,unsigned) = {node_unique, node_shared, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_variable, many_loops, nested_owner, borrow_region};
+    int (*cases[])(int,unsigned) = {node_unique, node_unbounded, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_variable, many_loops, nested_owner, borrow_region};
     fail_at = 1;
     if (setjmp(failure) == 0) {
         (void)HistorySum(4096);

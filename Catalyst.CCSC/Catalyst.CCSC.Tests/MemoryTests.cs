@@ -127,6 +127,23 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-O3")]
         [DataRow("-Os")]
         [DataRow("-Oz")]
+        public async Task PolymorphicStorageMatchesRoslyn(string optimization) {
+            await CompareValues("Polymorphism", optimization, [ "Exact", "Either", "Other", "Once", "Multi", "Mixed", "History" ]);
+            string ir = File.ReadAllText(PathInOutput("values.ll"));
+            Assert.DoesNotContain("ccsc.heap", ir);
+            Assert.Contains("dispatch.true", ir);
+            await CompareValues("Construction", optimization, [ "Read", "Nested" ]);
+            await CompareValues("VirtualRegions", optimization, [ "Sum" ]);
+            Assert.Contains("ccsc.heap.release", File.ReadAllText(PathInOutput("values.ll")));
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
         public async Task InheritanceMatchesRoslyn(string optimization) {
             await CompareValues("Inheritance", optimization, [ "Add", "Dispatch", "Identity", "Construct", "Factory", "Implicit", "Ownership", "Hiding", "Reassign" ]);
             string ir = File.ReadAllText(PathInOutput("values.ll"));
@@ -278,6 +295,33 @@ namespace Catalyst.CCSC.Tests {
                             """);
                     }
                 }
+            }
+            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+        }
+
+        [TestMethod]
+        [DataRow("-O0")]
+        [DataRow("-O1")]
+        [DataRow("-O2")]
+        [DataRow("-O3")]
+        [DataRow("-Os")]
+        [DataRow("-Oz")]
+        public async Task VirtualWorkerCapture(string optimization) {
+            string obj = PathInOutput(OperatingSystem.IsWindows() ? "worker.obj" : "worker.o");
+            Assert.AreEqual(0, await Program.Main([ ProgramFile("VirtualWorkers.cs"), optimization, "-o", obj ]));
+            string caller = PathInOutput("workers.c");
+            File.WriteAllText(caller, """
+                extern int Capture(int), MonitorAlias(int), Inherited(int);
+                int main(void) {
+                    for (int i = -128; i < 128; i++) {
+                        int expected = i > 0 ? 3 : 7;
+                        if (Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
+                    }
+                    return 0;
+                }
+                """);
+            if (optimization == "-O2" && Environment.GetEnvironmentVariable("CCSC_DISPATCH_IR") is { Length: > 0 } directory) {
+                File.Copy(caller, Path.Combine(directory, "Virtual.c"), true);
             }
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
@@ -581,6 +625,13 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(wake, bound);
             if (Environment.GetEnvironmentVariable("CCSC_DISPATCH_IR") is { Length: > 0 } directory) {
                 File.WriteAllText(Path.Combine(directory, triple + ".ll"), bound);
+                Assert.AreEqual(0, await Program.Main([ ProgramFile("VirtualWorkers.cs"), "--ir-only", "-o", ir ]));
+                using LLVMModuleRef workers = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
+                workers.Target = triple;
+                emitter.GetMethod("BindThreads", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                    .Invoke(null, [ workers, triple, 8u ]);
+                Assert.IsTrue(workers.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out error), error);
+                File.WriteAllText(Path.Combine(directory, "virtual-" + triple + ".ll"), workers.PrintToString());
             }
         }
 
@@ -821,7 +872,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("abstract class A {} class B { static A F()=>new A(); }", "abstract type", "CS0144")]
         [DataRow("class A {} class B:A { static B F(A a)=>(B)a; }", "conversion", "CCSC1001")]
         [DataRow("using System.Threading; abstract class A { public int X; public abstract void Step(); } class B:A { public override void Step(){ X++; } static void F(){B b=new B(); A a=b; Thread t=new(a.Step);t.Start();b.X++;t.Join();} }", "unsynchronized", "CCSC1004")]
-        [DataRow("class N {} abstract class A {public abstract N F(N n);} class B:A {public override N F(N n)=>n;} class C:A {public override N F(N n)=>new N(); static N Test(bool b){ A a=b?new B():new C();return a.F(new N());}}", "virtual result lifetime", "CCSC1002")]
+        [DataRow("using System.Threading; abstract class W { public int X; public abstract void Run(); } class A:W {public override void Run(){}} class B:W {public override void Run(){X++;} static void F(bool b){W w=b?new A():new B();Thread t=new(w.Run);t.Start();w.X++;t.Join();}}", "unsynchronized", "CCSC1004")]
+        [DataRow("class N {public int X;} abstract class A {public abstract N Child {get;set;}} class B:A { public override N Child {get;set;} static int F(){A a=new B(); N n=a.Child;return n.X;} }", "non-null", "CCSC1002")]
         [DataRow("abstract class S : System.Exception {}", "single inheritance", "CCSC1001")]
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]
         [DataRow("class C {} struct S { C value; static void Leak(ref S s) { s.value = new C(); } }", "borrowed structure", "CCSC1002")]
@@ -1191,13 +1243,13 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("reuse.take", graph);
             Assert.Contains("node.drop", module.GetNamedFunction("nested_owner").PrintToString());
             string borrow = module.GetNamedFunction("borrow_region").PrintToString();
-            Assert.Contains("[32 x", borrow);
+            Assert.Contains("result.items = alloca [1 x", borrow);
             Assert.Contains("node.overflow", borrow);
             Assert.DoesNotContain("node.retain", graph);
             Assert.Contains("trace.sweep", module.GetNamedFunction("frame_root").PrintToString());
             Assert.Contains("heap.replacement", module.GetNamedFunction("replace_variable").PrintToString());
             string replacement = module.GetNamedFunction("replace_owner").PrintToString();
-            Assert.Contains("[8 x", replacement);
+            Assert.Contains("result.items = alloca [1 x", replacement);
             Assert.DoesNotContain("ccsc.heap", replacement);
             string dag = module.GetNamedFunction("many_edges").PrintToString();
             Assert.Contains("node.enqueue", dag);
@@ -1207,7 +1259,12 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("node.retain", sites);
             Assert.DoesNotContain("trace.", sites);
             string unique = module.GetNamedFunction("node_unique").PrintToString();
-            string shared = module.GetNamedFunction("node_shared").PrintToString();
+            string shared = module.GetNamedFunction("node_unbounded").PrintToString();
+            string bounded = module.GetNamedFunction("node_shared").PrintToString();
+            Assert.Contains("[32 x", bounded);
+            Assert.DoesNotContain("ccsc.heap", bounded);
+            Assert.DoesNotContain("node.", bounded);
+            Assert.DoesNotContain("trace.", bounded);
             string cycles = module.GetNamedFunction("node_cycles").PrintToString();
             Assert.Contains("node.drop", unique);
             Assert.DoesNotContain("node.retain", unique);

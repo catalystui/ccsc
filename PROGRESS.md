@@ -1361,3 +1361,66 @@ foreach ($name in 'Inheritance','Choice') {
 The closed-world candidate set can retain unnecessary slots and sibling implementations. Alias-sensitive target refinement and smaller result buffers could reduce indirect calls and frame usage. Mixed fresh and borrowed virtual results, dynamically transferred virtual owners, certain nested base-constructor results, reference-bearing virtual automatic properties and multiple possible worker entries remain restricted. Broader polymorphic graphs and native Windows and Linux execution need stabilization.
 
 Phase 11 design can reuse identity, resolved targets and effect propagation. Interface mapping and representation require their own approval. Generic specialization must resolve concrete layouts before slot selection. Suspension requires storage and ownership that outlive a returning frame and cover all completion paths. No interface, generic or asynchronous metadata is reserved.
+
+## Phase 10B — polymorphic ownership and storage from `da2104f`
+
+### Implemented subset
+
+The earlier dispatch planner widened most factory and parameter receivers to every instantiated sibling. A worklist now joins concrete constructions at by-value bindings, fields and ordinary method returns. Unknown sources widen the result. Simple forwarding returns reuse the original arguments. Conditional getters and setters can use the selection already evaluated by the caller. A common inherited implementation needs only one call. The planner omits unneeded table entries and can bound a nonvirtual factory result by the layouts it produces. The common prefix includes a dispatch pointer even when a subclass introduces the family's first indirect slot.
+
+Mixed virtual calls preserve the selected reference, including the identity of a borrowed argument. Compatible single-site virtual chains can transfer an owner to the caller. A nested allocation supplied to a base constructor can live in the caller's construction result. Virtual automatic properties support class references through backing-field read and write summaries. A method group can capture a selection of fresh frame objects before the source binding changes. A direct private worker entry uses the captured receiver's immutable slot. Concurrent effects include all candidate methods. Synchronized entries still need one stable monitor context.
+
+The previous planner kept a bounded array even when callers could only observe the final head. A closed set of scalar consumers with no predecessor reads can now reuse one slot. This reduced the replacement and borrowing destinations from eight and 32 nodes respectively to one node each. The borrowing frame fell from 624 to 112 bytes on Darwin ARM64. The separate borrower chain still used 16 acquisitions with 272 peak requested bytes. A variable extent without the established bound still takes the dynamic path. Disjoint constructions can reuse compatible storage subject to the complete layout and observable lifetime, including outstanding joins.
+
+A leaf reference can already survive indefinitely as a scalar snapshot in the History probe. For a single immutable chain with a periodic head reset and a separate saved cursor, two periods suffice when the cursor only takes the head, clears or advances down its own suffix. At each new period the compiler chooses the array outside the saved suffix. The original Shared workload reserves 32 nodes (512 payload bytes) and one index. At 1,024 and 1,048,576 iterations it went from 16 acquisitions and releases with 272 peak provider bytes to zero. This removes per-node count updates and release traversal. The previous Unique workload still uses 26 acquisitions and 416 peak bytes at seed 1. Other seeds can suppress all resets and grow the chain without a fixed bound. Mutable graphs and other historical roots still use checked counts, traversal or collective retirement where required.
+
+### Measurements
+
+Apple M4 Max, macOS ARM64, .NET SDK 11.0.101, LLVM 23 and Apple Clang. The measurements below compare the preserved Phase 10 compiler with the Phase 10B publish before the final conservative common-prefix sizing guard. Original Inheritance, Choice, Integration and Independent inputs were compiled independently at all six levels. The linked column uses the original ClassBench.c inheritance driver, system linkage and `cc -O2 -Wl,-dead_strip`. Values are bytes.
+
+| Level | Inheritance object before | After | Linked before | After |
+| --- | ---: | ---: | ---: | ---: |
+| O0 | 10808 | 11152 | 36136 | 36072 |
+| O1 | 4064 | 2976 | 34696 | 34424 |
+| O2 | 4048 | 2632 | 34696 | 34424 |
+| O3 | 4096 | 2664 | 34696 | 34424 |
+| Os | 4032 | 2616 | 34696 | 34424 |
+| Oz | 4184 | 2880 | 34792 | 34424 |
+
+O2 Inheritance text fell from 1,068 to 720 bytes, constant dispatch data from 168 to 88 bytes including padding, surviving tables from five to four and pointer relocations from 19 to ten. Total relocation records fell from 55 to 25. The repeated baseline counted eleven `blr` calls and two `br` tail branches. The remaining `blr` selects the store behavior in Ownership. Neither object imported an external symbol. The five-instruction Factory uses `lsl`, `cmp`, `csneg`, `add`, `ret` with no stack frame. The new exact factory probe used addition and return. The conditional factory probe used multiplication, addition, comparison, conditional selection and return.
+
+Medians in ns per call or loop step follow one warmup and seven alternating samples with matching checksums. The inheritance driver used four million calls and the chain driver used 1,048,576 steps with seed 1847 except Unique (seed 1). These are local CPU-clock measurements.
+
+| O2 workload | Before | After |
+| --- | ---: | ---: |
+| Inherited addition | 0.767 | 0.767 |
+| Virtual calls and indexers | 7.226 | 1.022 |
+| Factory | 1.530 | 0.783 |
+| Ownership | 2.039 | 1.535 |
+| Replacement | 3.980 | 1.078 |
+| Borrowing | 1.918 | 1.925 |
+| Shared suffix | 2.100 | 2.552 |
+| Unique | 1.464 | 1.444 |
+
+The shared suffix exchanged provider activity for a larger fixed frame and slower execution. No speedup is claimed for that tradeoff or for small differences on unchanged code. On the previous unpredictable factory input stream, the checksum was 2068359198 throughout. CCSC measured 1.891 then 0.770 ns, the C function pointer control 1.705, the C++ virtual control 1.970 and optimized .NET 3.520. The latter controls use the Phase 10 harness and linkage. No NativeAOT application comparison was established. The hierarchy stress input from Phase 10 measured a median 0.07 seconds both ways including startup, with median peak resident bytes of 111083520 and 111181824.
+
+### Evidence and open work
+
+The Release suite grew from 287 to 300 passes with zero failures and three Windows-only skips. The new cases include Roslyn differential checks, native capture and monitor checks, and diagnostics for a possible conflicting override and unguarded nullable read. The guarded provider covered 4,096 lengths, two counter faults and 157 injected allocation failures at O0 and O2. The input-dependent reset case preserves the counted fallback checks. AddressSanitizer covered inheritance and the new polymorphic probes including 57,376 paired dynamic acquisitions and releases with eight peak blocks. Dispatch verification includes AddressSanitizer and ThreadSanitizer on the target-bound inherited and polymorphic worker methods. These runs cover the exercised schedules only.
+
+The final Release build passed and NativeAOT publish retained the Roslyn trim and Apple debug-map warnings. The final Inheritance, Choice and Integration objects matched the measured Phase 10B objects at every optimization level. Compared with the original baseline, 26 of 29 existing programs had identical portable IR and native objects at every level, including Classes, Automatic, Generations, Choice and Dispatch. Independent gained a fallback fixture. The other changed programs were Inheritance and Integration.
+
+Across seven standalone arithmetic runs the baseline and final primitive, struct, class and ordinary factory medians were 0.769/1.058, 0.759/1.056, 0.765/1.059 and 0.766/1.058 ns. The C control shifted from 0.773 to 1.059 ns between sessions. At 1,048,576 messages the median of three dispatch runs moved from 194.82 to 245.81 ns/message with byte-identical objects. These separate sessions cannot isolate a compiler effect.
+
+The portable checks covered 33 modules, both integral pointer layouts and 99 objects for i386 Linux, x64 Linux and x64 Windows. Worker binding also covered ARM64 Linux and Darwin ARM64. Only macOS ARM64 was executed natively. Windows and Linux native loading, linking and synchronization remain unverified. Use the existing native host toolchain for the first three PowerShell commands below. The final command requires macOS ARM64.
+
+```powershell
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+$env:CCSC_DISPATCH_IR = (New-Item -ItemType Directory -Force artifacts/phase10b/reproduce).FullName
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release --no-build
+pwsh -NoProfile -File Catalyst.CCSC/Catalyst.CCSC.Tests/VerifyDispatch.ps1 -OutputDirectory $env:CCSC_DISPATCH_IR
+```
+
+This remains a subset. Symbol-wide joins can conflate instances and call contexts. General path-correlated property, indexer and recursive virtual-return inference, globally minimal tables, incompatible dynamic destinations, deeper base-published graphs, arbitrary mutable suffix retirement, whole-call-chain stack budgeting and independently retiring shared storage remain open. The conservative fallbacks are implementation limits. Preserving aliases through their final use and every worker through its final join are semantic requirements.
+
+For Phase 11, resolve each interface member against each candidate concrete type through Roslyn, including inherited and explicit implementations. Reuse the same identity, effect union and destination checks. Separate interface slot mapping from class override roots and consider a private object pointer with a shared witness table only where a direct call cannot be proven. Representation still needs approval. Specialize generic receivers before computing layouts. Future asynchronous summaries need to distinguish synchronous completion from suspension and carry surviving owners until every completion path is covered. No interface, generic or async metadata has been added.

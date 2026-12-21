@@ -56,7 +56,9 @@ A virtual method, property or indexer selects the most-derived applicable overri
 
 A nondelegating class constructor runs its instance initializers in declaration order, then calls the selected base constructor before executing its own body. The base call can be implicit or written as `base(...)`. Delegation with `this(...)` runs each initializer once. An override called during base construction can observe derived initializers before the derived constructor body has run. Object initializer assignments follow construction.
 
-Virtual calls support compatible borrowing or fresh caller-owned results. The compiler rejects incompatible result lifetimes, transferred dynamic owners and unsupported nested result layouts. Virtual automatic properties cannot store reference-bearing values. A worker method group must resolve to one concrete entry on a stable receiver. Base and derived aliases of a published root must share the same synchronization identity through the last required join.
+A virtual factory may return an argument on one path and construct a new object on another. The result keeps the selected identity. A write through a borrowed result changes the original object. A write through a fresh result leaves it alone. Compatible virtual factories may also transfer a dynamically sized chain to the caller. CCSC diagnoses incompatible destination layouts, ownership policies and lifetimes.
+
+Virtual automatic properties can hold source-class references. A setter keeps the assigned object reachable through the receiver. Read a possibly null result into a local and check it before dereferencing. A derived constructor may pass a fresh object to a base constructor that stores it when the caller can reserve the child's complete storage. A base constructor that itself publishes another result graph can still require an unsupported layout.
 
 Class layout is private. Interfaces, runtime type discovery, checked downcasts and class references in exported or imported native signatures remain unsupported.
 
@@ -64,7 +66,7 @@ Class layout is private. Interfaces, runtime type discovery, checked downcasts a
 
 Instance field and auto-property initializers run in declaration order in the nondelegating constructor. A constructor can delegate with `this(...)`. The delegated body finishes first. Object initializers then perform their assignments in source order. Target-typed `new` uses the constructor selected by Roslyn. A struct's `default` skips construction.
 
-Properties and indexers support explicit bodies, expression bodies and accessible `get`, `set` and `init` accessors. An automatic instance property or a property using `field` has a private backing field. Static computed properties need no new storage. Automatic static properties, runtime type initialization and base constructor calls are unsupported.
+Properties and indexers support explicit bodies, expression bodies and accessible `get`, `set` and `init` accessors. An automatic instance property or a property using `field` has a private backing field. Static computed properties need no new storage. Automatic static properties and runtime type initialization are unsupported.
 
 For `a[i] += b`, CCSC evaluates the receiver and indices once, reads the old value, evaluates the right side, applies the bound operation and conversions, then stores the result. Named indices evaluate in source order. A ref getter supplies an address. A ref property or indexer can forward an interior of a borrowed receiver through helpers. The owner must survive every use. Returning an interior of a local object, including one passed as an index argument, is rejected. Reassigning a parameter can invalidate the borrowing proof. Readonly structs and readonly receivers retain value semantics, including defensive copies for mutating calls.
 
@@ -245,6 +247,8 @@ A repeated clear can enable a private cache. Its budget limits idle storage only
 ## Joined workers
 
 Use a local `System.Threading.Thread` with a parameterless source method returning `void`. Supply a static method, a method on a stable fresh local receiver, a fixed `ThreadStart` or a parameterless lambda that only forwards to a static source procedure. A fixed local `ThreadStart`, `Action` or scalar-result `Func<T>` can call a parameterless method group directly on the caller. Explicit `Start()` creates a native worker. See the [worked examples](../examples/index.md#joined-workers).
+
+A virtual method group can select among multiple implementations. The group captures the receiver when created. Reassigning the local before `Start()` does not redirect the worker. This requires provably live, non-null local storage. A monitored callback additionally requires a stable shared monitor context across all aliases and possible entries. Every possible implementation contributes to the concurrent access checks.
 
 Declare the thread in a block. Mutually exclusive branches can start the same worker. Each path can start it at most once. Every started path must join exactly once before leaving the block. Both arms of an `if` can join independently. Use `Join()` or an infinite `Join(-1)` as a statement. A private or internal static void method with one by-value thread parameter and only that join in its body can forward completion, as in `private static void Finish(Thread t) => t.Join();`. A loop may repeat the complete lifetime or perform work inside it. Workers may start and join other workers. A return, break or continue must preserve every outstanding join.
 

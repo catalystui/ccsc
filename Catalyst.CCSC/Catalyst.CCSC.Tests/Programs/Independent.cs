@@ -52,6 +52,23 @@ public static class Independent {
         return saved == head ? sum : sum + 1;
     }
 
+    // The reset interval is unknown. Retain the counted fallback and
+    // exercise it under allocation and counter fault injection.
+    [CCSC.NativeExport("node_unbounded")]
+    public static int Unbounded(int n, uint seed) {
+        Link? head = null, saved = null;
+        while (n-- > 0) {
+            head = new Link { Next = head, Value = n };
+            if ((n & 1) != 0) {
+                saved = head;
+            }
+            if ((n & seed) == 0) {
+                head = null;
+            }
+        }
+        return saved == null ? -1 : saved.Value;
+    }
+
     [CCSC.NativeExport("node_cycles")]
     public static int Cycles(int n, uint seed) {
         Link? head = null, saved = null;

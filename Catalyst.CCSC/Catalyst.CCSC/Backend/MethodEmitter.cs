@@ -41,7 +41,7 @@ namespace Catalyst.CCSC.Backend {
             if (!symbol.IsStatic) {
                 parameters = [ .. parameters, Pointer ];
             }
-            if (fresh) {
+            if (fresh || plans[symbol].OptionalDestination) {
                 parameters = [ .. parameters, Pointer ];
             }
             LLVMValueRef declared = module.AddFunction(name, LLVMTypeRef.CreateFunction(result, parameters));
@@ -55,6 +55,7 @@ namespace Catalyst.CCSC.Backend {
         internal void EmitBody(SourceMethod method, ObjectPlan plan) {
             IMethodSymbol symbol = method.Symbol;
             IOperation? body = method.Body ?? method.Initializers.FirstOrDefault().Value;
+            _callbacks.Clear();
             function = functions[symbol];
             _method = symbol;
             _plan = plan;
@@ -156,6 +157,11 @@ namespace Catalyst.CCSC.Backend {
                     foreach (IVariableDeclarationOperation declaration in group.Declarations) {
                         foreach (IVariableDeclaratorOperation variable in declaration.Declarators) {
                             if (variable.GetVariableInitializer() is { } initializer) {
+                                if (_plan.CallbackBindings.TryGetValue(variable.Symbol, out ObjectPlan.Callback? callback)) {
+                                    LLVMValueRef instance = Expression(callback.Instance!);
+                                    LLVMValueRef callbackTarget = CallbackTarget(callback);
+                                    _callbacks.Add(callback, (callbackTarget, plans[callback.Method].MonitoredEntry ? EntryReceiver(callback) : instance));
+                                }
                                 if (_plan.Elided.Contains(variable.Symbol) || _plan.InitiallyEmpty.Contains(variable.Symbol)) {
                                     continue;
                                 }
