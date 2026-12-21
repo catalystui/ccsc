@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $programs = "$PSScriptRoot/Programs"
 $out = (New-Item -ItemType Directory -Force "$PSScriptRoot/../../artifacts/math/$Optimization").FullName
-$sources = @("$programs/MathVectors.cs", "$programs/MathKernels.cs", "$programs/InterfaceMath.cs")
+$sources = @("$programs/MathVectors.cs", "$programs/MathKernels.cs", "$programs/InterfaceMath.cs", "$programs/GenericMath.cs")
 $obj = "$out/math.o"
 $arguments = $sources + @("-$Optimization", "--emit-ir", "$out/math.ll", "-o", $obj)
 if ($Compiler.EndsWith('.dll')) {

@@ -87,6 +87,18 @@ internal static class MathBench {
         return sum;
     }
 
+    private static double Normalized(int count, int seed) {
+        double sum = 0;
+        for (int i = 0; i < count; i++) {
+            float x = (i + seed) & 255;
+            float y = i & 31;
+            float square = x * x + y * y;
+            float scale = square == 0 ? 0 : (float)(1.0 / Math.Sqrt(square));
+            sum += x * scale + 3 * (y * scale);
+        }
+        return sum;
+    }
+
     private static double Reference(string name, int count, int seed) {
         double sum = 0;
         for (int i = 0; i < count; i++) {
@@ -174,6 +186,15 @@ internal static class MathBench {
             if (contract) {
                 return;
             }
+            Kernel generic = name switch {
+                "Move2" => GenericMath.GenericMove2,
+                "Dot3" => GenericMath.GenericDot3,
+                "Blend4" => GenericMath.GenericBlend4,
+                _ => throw new ArgumentException(name)
+            };
+            Kernel specialized = Marshal.GetDelegateForFunctionPointer<Kernel>(NativeLibrary.GetExport(library, "Generic" + name));
+            Measure("CCSC generic " + name, specialized, count, seed, expected);
+            Measure(".NET generic " + name, generic, count, seed, expected);
 #if CATALYST
             Kernel original = name switch {
                 "Move2" => Original.MathKernels.Move2,
@@ -189,9 +210,13 @@ internal static class MathBench {
         Compare("Blend4", MathKernels.Blend4);
         Compare("Transform", InterfaceMath.Transform);
         Compare("ColorBlend", InterfaceMath.ColorBlend);
+        double normalized = Normalized(count, seed);
+        Kernel normalize = Marshal.GetDelegateForFunctionPointer<Kernel>(NativeLibrary.GetExport(library, "GenericNormalize2"));
+        Measure("CCSC generic Normalize2", normalize, count, seed, normalized);
+        Measure(".NET generic Normalize2", GenericMath.GenericNormalize2, count, seed, normalized);
 #if CATALYST
         Measure(".NET Catalyst Color128", Color, count, seed, Reference("Blend4", count, seed));
-        Measure(".NET Catalyst Normalize2", Normalize2, count, seed, Normalize2(count, seed));
+        Measure(".NET Catalyst Normalize2", Normalize2, count, seed, normalized);
         Measure(".NET Catalyst Range", Contains, count, seed, Contains(count, seed));
         Measure(".NET Catalyst Angle", Rotate, count, seed, Rotate(count, seed));
 #endif

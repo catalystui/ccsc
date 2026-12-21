@@ -128,6 +128,8 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("-Os")]
         [DataRow("-Oz")]
         public async Task InterfaceDispatchMatchesRoslyn(string optimization) {
+            await CompareValues("Generics", optimization, [ "Arithmetic", "Standard", "Numeric", "Contracts", "Instances", "Nested", "Recursive", "Overloads", "Addresses" ]);
+            Assert.DoesNotContain("Unused", File.ReadAllText(PathInOutput("values.ll")));
             await CompareValues("Interfaces", optimization, [ "Direct", "Factory", "Either", "Identity", "Explicit", "Diamond", "Dynamic", "Value", "Remap", "Ownership", "Overloads" ]);
             Assert.DoesNotContain("ccsc.heap", File.ReadAllText(PathInOutput("values.ll")));
             string ir = PathInOutput("backend.ll");
@@ -157,7 +159,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.heap", ir);
             Assert.Contains("dispatch.true", ir);
             await CompareValues("Construction", optimization, [ "Read", "Nested" ]);
-            await CompareValues("VirtualRegions", optimization, [ "Sum", "SumInterface" ]);
+            await CompareValues("VirtualRegions", optimization, [ "Sum", "SumInterface", "GenericSum" ]);
             Assert.Contains("ccsc.heap.release", File.ReadAllText(PathInOutput("values.ll")));
         }
 
@@ -335,11 +337,11 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("VirtualWorkers.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, """
-                extern int Capture(int), MonitorAlias(int), Inherited(int), InterfaceCapture(int), InterfaceMonitor(int);
+                extern int Capture(int), MonitorAlias(int), Inherited(int), InterfaceCapture(int), InterfaceMonitor(int), GenericCapture(int);
                 int main(void) {
                     for (int i = -128; i < 128; i++) {
                         int expected = i > 0 ? 3 : 7;
-                        if (InterfaceMonitor(i) != expected + 1 || InterfaceCapture(i) != expected || Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
+                        if (GenericCapture(i) != i || InterfaceMonitor(i) != expected + 1 || InterfaceCapture(i) != expected || Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
                     }
                     return 0;
                 }
@@ -900,7 +902,10 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("class N {public int X;} abstract class A {public abstract N Child {get;set;}} class B:A { public override N Child {get;set;} static int F(){A a=new B(); N n=a.Child;return n.X;} }", "non-null", "CCSC1002")]
         [DataRow("interface I { int Run() => 3; }", "abstract instance", "CCSC1001")]
         [DataRow("interface I {} class C { [CCSC.NativeImport(\"accept\")] static extern void Accept(I value); }", "internal by-value", "CCSC1001")]
-        [DataRow("interface I<T> {}", "non-generic", "CCSC1001")]
+        [DataRow("interface I<T> {} class C { static void M<T>() where T:struct {} static void F()=>M<C>(); }", "non-nullable value type", "CS0453")]
+        [DataRow("class B { public int M()=>1; } class D:B { public new int M()=>2; } class C { static int Get<T>(T x) where T:B => x.M(); public static int F()=>Get(new D()); }", "change the bound", "CCSC1001")]
+        [DataRow("struct Box<T> {} class C { static void M<T>()=>M<Box<T>>(); public static void F()=>M<int>(); }", "Expanding generic", "CCSC1001")]
+        [DataRow("using System.Numerics; class C { static T Narrow<T>(int i) where T:INumber<T> => T.CreateChecked(i); public static byte F(int i)=>Narrow<byte>(i); }", "Cannot preserve", "CCSC1001")]
         [DataRow("interface I {} struct S:I {} class C {static I Get()=>new S();}", "boxing", "CCSC1001")]
         [DataRow("abstract class S : System.Exception {}", "single inheritance", "CCSC1001")]
         [DataRow("struct S { int x; S(int a) { int b; x=b; } }", "unassigned", "CS0165")]

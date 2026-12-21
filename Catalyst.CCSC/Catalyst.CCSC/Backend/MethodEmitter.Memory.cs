@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -67,9 +68,17 @@ namespace Catalyst.CCSC.Backend {
             if (entries.Length == 1) {
                 return entries[0];
             }
+            // Trailing absent slots cannot be addressed for this concrete type.
+            int used = Array.FindLastIndex(entries, entry => !entry.IsNull) + 1;
+            if (used == 0) {
+                return LLVMValueRef.CreateConstNull(Pointer);
+            }
+            if (used < entries.Length) {
+                Array.Resize(ref entries, used);
+            }
             string key = string.Join(";", entries.Select(entry => entry.Name));
             if (!_tables.TryGetValue(key, out LLVMValueRef global)) {
-                LLVMTypeRef layout = context.GetStructType(table.Select(_ => Pointer).ToArray(), false);
+                LLVMTypeRef layout = context.GetStructType(entries.Select(_ => Pointer).ToArray(), false);
                 global = module.AddGlobal(layout, "ccsc.dispatch");
                 global.Linkage = LLVMLinkage.LLVMPrivateLinkage;
                 global.IsGlobalConstant = true;
@@ -1502,6 +1511,20 @@ namespace Catalyst.CCSC.Backend {
                 return RunWorker(worker, invocation);
             }
             IMethodSymbol callee = invocation.TargetMethod;
+            if (callee is { IsStatic: true, Name: "Sqrt", Parameters: [ { Type: { } input } ] } &&
+                input.SpecialType is SpecialType.System_Single or SpecialType.System_Double &&
+                SymbolEqualityComparer.Default.Equals(input, callee.ReturnType) &&
+                (SymbolEqualityComparer.Default.Equals(input, callee.ContainingType) ||
+                    callee.ContainingType.DeclaringSyntaxReferences.Length == 0 &&
+                    SymbolEqualityComparer.Default.Equals(callee.ContainingType, _compilation.GetTypeByMetadataName(input.SpecialType == SpecialType.System_Single ? "System.MathF" : "System.Math")))) {
+                LLVMValueRef argument = Expression(invocation.Arguments[0].Value);
+                string name = input.SpecialType == SpecialType.System_Single ? "llvm.sqrt.f32" : "llvm.sqrt.f64";
+                LLVMValueRef intrinsic = module.GetNamedFunction(name);
+                if (intrinsic.Handle == 0) {
+                    intrinsic = module.AddFunction(name, LLVMTypeRef.CreateFunction(argument.TypeOf, [ argument.TypeOf ]));
+                }
+                return builder.BuildCall2(intrinsic.GlobalValueType, intrinsic, [ argument ]);
+            }
             if (SourceCompiler.IsThreadingType(callee.ContainingType, "Interlocked", _compilation) ||
                 SourceCompiler.IsThreadingType(callee.ContainingType, "Volatile", _compilation) ||
                 callee.Name == "MemoryBarrier" && SourceCompiler.IsThreadingType(callee.ContainingType, "Thread", _compilation)) {
@@ -1572,7 +1595,7 @@ namespace Catalyst.CCSC.Backend {
                     target = DispatchTarget(site is IInvocationOperation monitored && _plan.MonitorCalls.Contains(monitored) ? Load(Pointer, receiver) : receiver, callee);
                     // Inlining a factory can expose the stored function pointer
                     // as a select. Give LLVM direct callees on both arms.
-                    if (targets.Length == 2 && site is IInvocationOperation && !callee.ReturnsVoid) {
+                    if (targets.Length == 2 && site is IInvocationOperation or IPropertyReferenceOperation && !callee.ReturnsVoid) {
                         condition = Equal(target, functions[targets[0]]);
                     }
                 }
@@ -1603,8 +1626,7 @@ namespace Catalyst.CCSC.Backend {
             List<IMethodSymbol> table = dispatch.Slots(callee.ContainingType)!;
             LLVMValueRef target = Load(Pointer, receiver);
             if (table.Count > 1) {
-                IMethodSymbol root = DispatchPlan.Root(callee);
-                int index = table.FindIndex(slot => SymbolEqualityComparer.Default.Equals(slot, root));
+                int index = dispatch.SlotIndex(table, callee);
                 target = Load(Pointer, Element(Pointer, target, Index(context.Int32Type, index)));
             }
             return target;

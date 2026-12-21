@@ -25,7 +25,7 @@ CCSC uses existing C# syntax wherever possible. Unsafe contexts are implicit, al
 | Compiler-directed object storage and borrowing | Implemented for the subset below |
 | Single inheritance, abstract classes and virtual dispatch | [Implemented subset](#inheritance) |
 | Interfaces | [Implemented subset](#interfaces) |
-| Compile-time generics | Planned |
+| Compile-time generics | [Implemented subset](#generics) |
 
 Implemented features may retain limitations within the currently supported subset. Unsupported constructs produce compiler diagnostics rather than falling back to managed execution.
 
@@ -64,7 +64,7 @@ Class and interface layouts are private. Runtime type discovery, checked downcas
 
 ## Interfaces
 
-Ordinary non-generic source interfaces can declare abstract instance methods, properties and indexers. A class can implement several contracts. Interfaces can inherit multiple contracts, including a shared base. Roslyn binds overloads and selects the implementation for each declaration. An explicit implementation belongs to that interface, even when another member has the same signature. A derived override participates in virtual dispatch. A hidden method leaves the inherited mapping in place unless the derived class reimplements the contract.
+Source interfaces can declare abstract instance methods, properties and indexers. A class can implement several contracts. Interfaces can inherit multiple contracts, including a shared base. Roslyn binds overloads and selects the implementation for each declaration. An explicit implementation belongs to that interface, even when another member has the same signature. A derived override participates in virtual dispatch. A hidden method leaves the inherited mapping in place unless the derived class reimplements the contract.
 
 ```csharp
 interface IReader { int Read(); }
@@ -91,7 +91,28 @@ Implicit class-to-interface and derived-to-base interface conversions preserve i
 
 A joined worker captures its selected receiver when the method group is formed. Reassigning the local afterward leaves that capture intact. A stable interface alias shares the same monitor as its object. [Worker restrictions](#joined-workers) still apply.
 
-Structs can declare implementations and use their concrete members with ordinary value semantics. A conversion that needs boxing is unsupported. The subset excludes generic interfaces, default bodies, static interface members, events, runtime type queries, checked downcasts and native interface signatures. Existing restrictions on reference-bearing virtual properties and escaping storage apply.
+Structs can declare implementations and use their concrete members with ordinary value semantics. A conversion that needs boxing is unsupported. The subset excludes default bodies, static interface members other than supported static abstract contracts, events, runtime type queries, checked downcasts and native interface signatures. Existing restrictions on reference-bearing virtual properties and escaping storage apply.
+
+## Generics
+
+CCSC specializes ordinary source classes, structs, interfaces and methods for concrete type arguments. Roslyn checks inference, overloads, accessibility and constraints before specialization. Explicit arguments, multiple parameters, nested constructions, generic inheritance and ordinary recursive calls are supported within the existing member and storage rules.
+
+```csharp
+using System.Numerics;
+
+public static class Arithmetic {
+    private static T Add<T>(T left, T right) where T : INumber<T> => left + right;
+
+    public static int AddInts(int x, int y) => Add(x, y);
+    public static float AddFloats(float x, float y) => Add<float>(x, y);
+}
+```
+
+Use non-generic wrappers for native entry points. A closed method can use supported ref, out and in parameters, fields, constructors, properties, indexers, conversions, operators and constrained calls. Constraints do not add runtime storage or enable boxing. A closed reference still follows ordinary object lifetime and worker rules.
+
+Numeric support includes primitive arithmetic and comparisons, selected static identities, user-defined static abstract methods and operators, and square roots of float and double. Numeric creation supports conversions proven safe by the compiler, including integer to floating point, floating-point width changes and explicit truncating integer conversions. Checked narrowing that might require an exception is rejected. Full managed numeric interfaces are unavailable.
+
+Open or expanding specializations, dynamically dispatched generic methods, nested type declarations in generic compilations, generic native signatures and conversions requiring boxing are unsupported. A specialization can be rejected when closing the type would change the selected member or make its declarations ambiguous.
 
 ## Members
 
@@ -117,7 +138,7 @@ An ordinary `struct` is a value. It can contain primitive fields, finite nested 
 
 Embedded references use the existing [storage planner](../assumptions/index.md#implications-for-phase-7-and-later-language-work). A bounded factory can supply fresh referents through caller storage. Copying the returned value does not allocate another graph. If a nullable field cannot be proved non-null, copy it to a local and guard that local before dereferencing it. The planner can reject a safe program when a reference is written through a borrowed receiver, a repeated factory needs unbounded caller storage or a shared worker can observe a structure inside a class.
 
-The subset excludes generic, partial, ref and record structures, primary constructors, explicit layout, fixed buffers, pointer and ref fields, arrays of structures, nullable value types, boxing, runtime type tests and pattern matching. Structure `sizeof`, `stackalloc` and native signatures remain unsupported. See [layout and linkage](../compiler-reference/index.md#structure-layout).
+The subset excludes partial, ref and record structures, primary constructors, explicit layout, fixed buffers, pointer and ref fields, arrays of structures, nullable value types, boxing, runtime type tests and pattern matching. Structure `sizeof`, `stackalloc` and native signatures remain unsupported. See [layout and linkage](../compiler-reference/index.md#structure-layout).
 
 ## Memory Management
 
@@ -327,7 +348,7 @@ Use `if`, `else`, `while`, `for`, `break`, and `continue`. A `for` loop executes
 
 ## Procedures and Functions
 
-Non-generic static methods support forward references, direct and mutual recursion, overloads, and calls across source files. Roslyn resolves names, conversions, and accessibility. Arguments are evaluated once from left to right in written order, including named arguments.
+Static methods support forward references, direct and mutual recursion, overloads, and calls across source files. Roslyn resolves names, conversions, and accessibility. Arguments are evaluated once from left to right in written order, including named arguments.
 
 ## Pointers and References
 
@@ -347,6 +368,6 @@ Reference locals bind to storage: ordinary assignment writes through the referen
 
 ## Current Limitations
 
-Runtime-checked downcasts, generic methods and types, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
+Runtime-checked downcasts, optional parameters, general managed objects, pinning, spans, checked arithmetic, and managed exceptions are not currently supported. See [Assumptions](../assumptions/index.md) for the intended execution model.
 
 Unsupported constructs produce diagnostics rather than silently falling back to managed execution.

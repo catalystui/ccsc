@@ -236,6 +236,14 @@ A single target can use a direct call. Eligible conditional constructions reuse 
 
 Effect analysis joins possible implementations before planning reclamation. Connected result slots agree on the private calling convention for mixed borrowed and fresh returns. Transferred regions retain a common owner cell. Captured method groups use the declared slot and the saved receiver.
 
+### Compile-time specialization
+
+Roslyn first binds the original source. A compilation-local queue tracks constructed symbols using Roslyn symbol equality. Requests can arise from explicit type arguments, inferred calls, members and method groups. The frontend builds closed Roslyn syntax nodes, retaining source annotations, and rebinds them before the ordinary operation pipeline. It checks annotated source member references against the original selection. Generated identifiers encode the definition and length-delimited argument identities. Specializations have internal linkage.
+
+Discovery starts conservatively at non-generic type declarations. Eligible private static helpers and generic methods are deferred. A requested type can bring additional ordinary members into analysis. LLVM removes unreachable internal definitions. Exact recursion reuses queued symbols and the frontend diagnoses repeated structural argument growth. Fully entry-driven analysis and general sharing of equivalent bodies remain open.
+
+The dispatcher can use two direct paths for a property with two proven implementations. Matching implementation columns can share a dispatch slot. Trailing unused entries are omitted from each concrete table. Floating-point square roots lower to LLVM square-root intrinsics without fast-math flags.
+
 ### Mathematics measurements
 
 After a Release build, use PowerShell from the repository root with .NET 11 and a configured native compiler.
@@ -246,7 +254,7 @@ $tests = './Catalyst.CCSC/Catalyst.CCSC.Tests'
 & "$tests/MeasureMath.ps1" -Optimization O2 -Tiered -Mathematics $env:CATALYST_MATHEMATICS
 ```
 
-Set `CATALYST_MATHEMATICS` to the optional original source directory for the second run. The original generic library runs on .NET only. The standalone run compares concrete vectors, interface transforms and color interpolation using scalar batch boundaries. The script reports median time, calling-thread managed allocation per batch and process collection counts. Inspect `artifacts/math/O2/math.o` separately for native imports and vector instructions. Tiering, hardware and system load affect timings.
+Set `CATALYST_MATHEMATICS` to the optional original source directory for the second run. The original generic library runs on .NET only. The standalone run compares concrete and generic vectors, generic normalization, interface transforms and color interpolation using scalar batch boundaries. The script reports median time, calling-thread managed allocation per batch and process collection counts. Inspect `artifacts/math/O2/math.o` separately for native imports and vector instructions. Tiering, hardware and system load affect timings.
 
 ## Member lowering
 

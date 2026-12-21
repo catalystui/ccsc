@@ -5,12 +5,12 @@ or garbage collector. See the [documentation](docs/lang/en-US/index.md) for buil
 
 ## Planned roadmap
 
-Phase 11 has an implemented subset under review. Phase 12 is next. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
+Phase 12 has an implemented subset under review. Phase 13 is next on the roadmap. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
 
 | Phase | Planned work |
 | --- | --- |
 | 11 | [Source interface subset](#phase-11) under review |
-| 12 | Compile-time generic specialization |
+| 12 | [Compile-time specialization subset](#phase-12) under review |
 | 13 | Native-sized integers, enums, additional primitive types and conversions |
 | 14 | Arrays, spans, slicing and contiguous memory |
 | 15 | Strings, character encodings and string optimization |
@@ -1483,3 +1483,65 @@ Before implementation the three concrete CCSC loops measured 0.878, 0.902 and 0.
 Ordinary vectors and the constrained struct control measured zero managed bytes. A shared interface box cost 24 bytes per batch. Both the local conversion loop and the escaping interface control measured 24 MiB per batch, with 21 process-wide generation-zero collections over seven batches each. The class interface kernels measured zero or 24 bytes per batch. Allocation is sensitive to JIT and escape behavior. These observations do not identify the source of GC activity in an application.
 
 For Phase 12, specialize by complete closed type identity and reuse the existing member mapping before choosing storage. Prioritize constrained direct struct calls and preserve numeric operators and floating-point semantics. Original vector record structs, generic numeric contracts, static abstract members and enums exceed the current language subset. Their individual support requires future scope. Further work includes reducing connected table padding, improving joined target precision and scalarizing remaining mixed ownership temporaries.
+
+## Phase 12
+
+### Closed source generics
+
+From `38e182c`, the [language subset](docs/lang/en-US/language-reference/index.md#generics) includes ordinary generic types and methods, inference, overloads, nested constructions, recursive methods, constraints, generic inheritance, interface implementations, static abstract operations, numeric identities and selected numeric conversions. See the [specialization pipeline](docs/lang/en-US/compiler-reference/index.md#compile-time-specialization). Storage, worker and ABI checks operate on closed bodies. No generic runtime or new package is required.
+
+The frontend rebinds symbol-directed syntax nodes. A changed overload or hidden member can require rejection. The implementation conservatively visits ordinary members of requested types. It does not guarantee minimal discovery from exports alone. The expansion check detects repeated structural growth. More coverage is needed for complex recursive substitutions, implicit conversions and overload changes, especially constructors and operators. General cross-specialization body folding, virtual generic methods and full numeric contracts remain open.
+
+The original Catalyst vectors and ranges use generic record structs. The color types also use records, generic contracts, rounding and clamping. Angle and quadrant depend on further language support including enums. Original files were used only for .NET comparison. The CCSC kernels use ordinary structs with equivalent arithmetic. Generic normalization uses a double square root and converts the scale back to float.
+
+### Verification and reproduction
+
+On Apple M4 Max Darwin ARM64 with SDK 11.0.101, .NET 11.0.1 and LLVM 23, Release build and NativeAOT publish succeeded. Publishing reported trimming and debug module warnings. The baseline passed 310 tests and the expanded run passed 313 with zero failures and the same three Windows-only skips. The suite includes seeded Roslyn differential checks, linked generic results, captured generic workers and expansion diagnostics. All six optimization levels were exercised. Portable verification covered 39 modules, both pointer layouts and 117 cross-target objects for i386 Linux, x64 Linux and x64 Windows. Target-bound workers also compiled for ARM64 Linux and Darwin. Native execution was limited to Darwin ARM64.
+
+Normal dispatch, AddressSanitizer and ThreadSanitizer completed without reported sanitizer errors. Guarded heap checks covered 4,096 lengths, two counter faults and 157 allocation failures. These checks do not establish sanitizer coverage of every generic body. The Mathematics comparisons also passed with seed -1847 and 16,384 iterations at all six levels.
+
+Run from the repository root with LLVM 23 on PATH. The dispatch script requires macOS ARM64. The optional environment variable points to the original Mathematics directory.
+
+```powershell
+$tests = './Catalyst.CCSC/Catalyst.CCSC.Tests'
+$env:CCSC_DISPATCH_IR = (New-Item -Force -ItemType Directory artifacts/phase12/dispatch).FullName
+dotnet build Catalyst.CCSC/Catalyst.CCSC.slnx -c Release
+dotnet run --project $tests -c Release --no-build
+dotnet publish Catalyst.CCSC/Catalyst.CCSC -c Release
+$compiler = './artifacts/publish/Catalyst.CCSC/release/ccsc'
+& "$tests/VerifyPortable.ps1" -Compiler $compiler
+& "$tests/VerifyHeap.ps1" -Compiler $compiler
+& "$tests/VerifyDispatch.ps1" -OutputDirectory $env:CCSC_DISPATCH_IR
+& "$tests/MeasureMath.ps1" -Optimization O2 -Mathematics $env:CATALYST_MATHEMATICS
+& "$tests/MeasureMath.ps1" -Optimization O2 -Mathematics $env:CATALYST_MATHEMATICS -Tiered
+foreach ($level in 'O0','O1','O2','O3','Os','Oz') {
+    & "$tests/MeasureMath.ps1" -Optimization $level -Seed -1847 -Count 16384
+}
+```
+
+### Code generation and measurements
+
+Comparing separate ARM64 objects for GenericMath and MathKernels with MathVectors, all instruction words in the three common kernels matched at O2 and Oz before linking. O2 emitted four-lane SIMD, with no calls, stack adjustments or undefined imports in GenericMath. Normalization also used vector square roots. The table reports instruction counts and median ns per iteration in the O2 .NET harness with tiering disabled, seed 1847, three warmups and seven batches of 1,048,576. The CCSC object was linked into a dynamic library with host cc.
+
+| Kernel | O2 / Oz instructions | CCSC concrete | CCSC generic | .NET generic | Original .NET |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Move2 | 109 / 25 | 0.874 | 0.881 | 1.749 | 1.801 |
+| Dot3 | 122 / 28 | 0.906 | 0.899 | 1.133 | 1.133 |
+| Blend4 | 98 / 27 | 0.873 | 0.875 | 2.533 | 2.537 |
+| Normalize2 | Separate generic kernel | — | 0.888 | 2.024 | 1.964 |
+
+The generic loops measured zero managed bytes and collections. The escaping managed interface control allocated 24 MiB per batch with 21 generation-zero collections across seven batches. A separate temporary C driver measured generic O2 CPU times of 0.875, 0.896 and 0.875 ns for the three shared loops. Host cc O2 controls with contraction disabled measured 0.825, 0.833 and 0.825 ns. Checksums matched. Small timing differences alone do not establish a speedup.
+
+O2 concrete and generic objects measured 2,040 and 2,624 bytes respectively. The latter includes normalization. With host cc O2 and dead stripping the three-loop executables measured 33,632 and 33,664 bytes, compared with 33,624 for C. Oz concrete and generic executables measured 33,664 and 33,696 bytes. These figures include the temporary driver, linkage and format overhead.
+
+The Phase 11 backend fixture fell from 160 to 36 instruction bytes at O2. Two-way property dispatch became direct paths and LLVM removed both tables, the indirect call and 32 bytes of data. Inheritance remained at 720 instruction and 88 constant bytes despite changed IR. Of 444 prior IR and object hashes, 399 matched. Differences were confined to Backends, Inheritance and the two extended worker and region programs. Further mixed-result scalar replacement remains open.
+
+A temporary scaling workload defined N distinct single-int structs, used each inside a generic holder and called the same generic identity function twice per exported wrapper. The published O2 compiler emitted exactly N internal definitions. On this host, single-run wall time, peak RSS, IR and object sizes were as follows. These runs include concurrent host activity and do not bound worst-case growth.
+
+| N | Seconds | Peak MiB | IR bytes | Object bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.12 | 100 | 174,589 | 3,432 |
+| 500 | 0.44 | 159 | 875,789 | 16,232 |
+| 1,000 | 0.86 | 212 | 1,752,291 | 32,232 |
+
+Phase 13 can build on the closed numeric path. Keep native-width arithmetic target-dependent and validate conversion boundaries before broadening numeric support.

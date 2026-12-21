@@ -16,7 +16,23 @@ sealed class Second : Work {
     public override void Run() { X += 7; }
     public override void Sync() { lock (this) { X += 7; } }
 }
+sealed class Worker<T> {
+    public T Value;
+    public T Saved;
+    public void Copy() {
+        Saved = Value;
+    }
+}
+
 public static class VirtualWorkers {
+    public static int GenericCapture(int n) {
+        Worker<int> worker = new Worker<int> { Value = n };
+        Thread t = new(worker.Copy);
+        t.Start();
+        t.Join();
+        return worker.Saved;
+    }
+
     public static int Inherited(int n) {
         First derived = new First { X = n };
         Work alias = derived;
