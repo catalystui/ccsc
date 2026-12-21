@@ -126,6 +126,17 @@ No additional context.
 - Phase 9: ordinary classes use the existing private storage model. Propagate possible null inputs from internal calls. Keep stable worker aliases on one canonical monitor and waiter context. Phase 9B approves automatic reclamation of ordinary storage. Keep owners explicit in compiler plans, follow aliases through the last observable use and preserve exit cleanup. Do not introduce programmer release requirements or implicit resource disposal. Phase 9C permits bounded caller arrays, periodic whole-graph reuse after proven root resets and lazy reuse of invariant exact regions. Preserve per-call bounds, alias isolation and zero-trip behavior. Shared retirement remains outside scope.
 - Phase 10: source classes use a common base prefix and one identity. Resolve slots by Roslyn override chains. Preserve the most-derived receiver through construction and join all possible call effects before retiring storage. Private dispatch pointers and constant tables are approved only for families that need dispatch. Phase 10B permits compatible mixed virtual results, transferred regions and captured worker targets. Account for the complete family prefix when sizing results. Preserve saved suffixes across periodic resets. See the language reference for limits.
 - Phase 11: interfaces and native interface dispatch without runtime type discovery.
-- Phase 12 (future): compile-time generic specialization.
+- Phase 12: compile-time generic specialization.
+- Phase 13: native-sized integers, enums, additional primitive types and conversions.
+- Phase 14: arrays, spans, slicing and contiguous memory.
+- Phase 15: strings, character encodings and string optimization.
+- Phase 16: delegates, function objects, lambdas and closure elimination.
+- Phase 17: async/await, compiler-directed continuations and asynchronous execution.
+- Phase 18: resource management, using statements and declarations, disposal and cleanup semantics.
+- Phase 19: additional modern C# language features.
+- Phase 20: cross-platform native optimization, interoperability and stabilization.
+
+### Current object contracts
+
 - Source classes with supported fields, constructors and instance methods support compiler-directed storage under the approved private layout and internal by-value borrowing/caller-result convention. Keep object provenance on Roslyn operations until storage selection. Do not expose the layout through the native ABI. See the language reference for supported constructions and escape checks.
 - On-demand heap backing is approved for invocation-owned regions, supported internal factory transfers and closed, thread-confined independent node domains. Keep provider binding after portable IR generation. See the compiler reference for the interim failure path. Diagnose lifetimes that require unsupported storage. Thread-confined bounded region counts and collective reclamation of closed groups are approved. Diagnose dereferences unless non-null is proven. Interfaces, generics, optional parameters, pinning, spans, exceptions, and runtime type discovery remain unsupported. Permanent exhaustion semantics, composite native ABI and interface representation require separate approval.

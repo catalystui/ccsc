@@ -3,6 +3,23 @@
 `ccsc` targets an unmanaged subset of C#. Generated code uses the host C calling convention and requires no .NET runtime
 or garbage collector. See the [documentation](docs/lang/en-US/index.md) for build and usage instructions.
 
+## Planned roadmap
+
+Phase 11 is next. Phase 10B follow-up work continues alongside the phases it affects. Each phase builds on the supported subset. The roadmap records planned work, with implementation status and verification recorded separately below.
+
+| Phase | Planned work |
+| --- | --- |
+| 11 | Interfaces and native interface dispatch without runtime type discovery |
+| 12 | Compile-time generic specialization |
+| 13 | Native-sized integers, enums, additional primitive types and conversions |
+| 14 | Arrays, spans, slicing and contiguous memory |
+| 15 | Strings, character encodings and string optimization |
+| 16 | Delegates, function objects, lambdas and closure elimination |
+| 17 | Async/await, compiler-directed continuations and asynchronous execution |
+| 18 | Resource management, using statements and declarations, disposal and cleanup semantics |
+| 19 | Additional modern C# language features |
+| 20 | Cross-platform native optimization, interoperability and stabilization |
+
 ## Supported today
 
 ### Compiler and output
@@ -724,7 +741,7 @@ llvm-objdump -dr "$d/O2.o"
 llvm-nm -u "$d/O2.o"
 ```
 
-## Planned features
+### Remaining Phase 7 decisions
 
 Composite native signatures, structure `sizeof` and `stackalloc`, and broader publication and reclamation require separate decisions. Asynchronous execution remains outside this pass.
 
