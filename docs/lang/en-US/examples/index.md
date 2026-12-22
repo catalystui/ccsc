@@ -2,9 +2,7 @@
 
 ## Hello World on Windows
 
-CCSC produces native code without requiring a managed execution environment. Programs may access native operating system functionality directly, without requiring managed bindings or runtime marshaling.
-
-For example, the following program writes a message directly to the Windows standard output handle:
+Save this program as `HelloWorldWindows.cs`. It asks Windows for the standard output handle, writes 15 bytes including the line ending and returns an exit code of zero if the full message was written.
 
 ```csharp
 using CCSC;
@@ -35,7 +33,7 @@ internal static class HelloWorldWindows {
 }
 ```
 
-Compile and execute the program:
+Build and run it from the directory containing the file.
 
 ```powershell
 ccsc HelloWorldWindows.cs --exe --entry start --lib kernel32.lib -Oz
@@ -61,10 +59,7 @@ Initial Windows x64 experiments demonstrate that CCSC can produce small native e
 
 The Mandelbrot renderer performs double-precision floating-point calculations across a 100 × 40 character grid with up to 100 iterations per point. It uses nested loops, function calls, pointers, and stack-allocated buffers to generate its output.
 
-These measurements represent initial local experiments, not guaranteed executable sizes or comprehensive performance benchmarks. Output size depends on the target, compiler configuration, linker, optimization level, application functionality, and linked dependencies.
-
-
-The locally tested Mandelbrot renderer used the explicitly linked static support library `libcmt.lib` to resolve stack probing; it did not rely on managed execution. Its source is not currently included in the repository.
+These sizes come from individual builds. The target, linker and libraries all affect the final size. The Mandelbrot build linked `libcmt.lib` for stack probing. Its source is unavailable in this repository.
 
 ## Structure copies
 
@@ -88,121 +83,7 @@ public static class Example {
 }
 ```
 
-`Copy()` returns 37. The two values have independent coordinates. If a field contains a class reference, both copies initially refer to the same object. Reassigning that field changes only its containing value. The [structure fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Structures.cs) exercises these cases alongside constructors, interior aliases and loop-carried copies.
-
-## Joined workers
-
-The caller initializes the work, hands it to one worker and reads the result after completion. The receiver remains in the caller's frame.
-
-```csharp
-using System.Threading;
-
-internal sealed class Work {
-    internal int Count;
-    internal int Result;
-
-    internal void Transfer() {
-        Result = Count * 2;
-    }
-}
-
-public static class Example {
-    public static int Twice(int n) {
-        Work work = new Work { Count = n };
-        Thread worker = new(work.Transfer);
-        worker.Start();
-        worker.Join();
-        return work.Result;
-    }
-}
-```
-
-The [threading fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Threads.cs) also demonstrates recursive traversal, nested workers, independent results and shared atomic increments. See the [language restrictions](../language-reference/index.md#joined-workers) and [measurement commands](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#phase-675).
-
-### Sending work to a persistent worker
-
-The producer publishes one value at a time. The worker consumes it before accepting another. Both sides test the predicate while holding the same lock. The producer waits for the final acknowledgement before closing the channel.
-
-```csharp
-using System.Threading;
-
-internal sealed class Slot {
-    internal int Value;
-    internal int Total;
-    internal bool Full;
-    internal bool Closed;
-
-    internal void Consume() {
-        while (true) {
-            lock (this) {
-                while (!Full && !Closed) {
-                    Monitor.Wait(this);
-                }
-                if (Closed) return;
-                Total += Value;
-                Full = false;
-                Monitor.Pulse(this);
-            }
-        }
-    }
-}
-
-public static class Example {
-    public static int Sum(int n) {
-        Slot slot = new Slot();
-        Thread worker = new(slot.Consume);
-        worker.Start();
-        for (int i = 0; i < n; i++) {
-            lock (slot) {
-                while (slot.Full) Monitor.Wait(slot);
-                slot.Value = i;
-                slot.Full = true;
-                Monitor.Pulse(slot);
-            }
-        }
-        lock (slot) {
-            while (slot.Full) Monitor.Wait(slot);
-            slot.Closed = true;
-            Monitor.Pulse(slot);
-        }
-        worker.Join();
-        return slot.Total;
-    }
-}
-```
-
-[Dispatch.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Dispatch.cs) shows the other execution choices. `Choose` calls a bound method directly or starts a worker and joins on alternative branches. `Contend` combines lexical locking and conditional acquisition. `Broadcast` wakes multiple waiters. `Bounded` queues two values, checks FIFO delivery and either drains or cancels pending values before joining. See [target requirements](../compiler-reference/index.md#native-workers).
-
-## Repository Examples and Tests
-
-The repository includes source programs demonstrating supported language features.
-
-| Example | Description |
-| --- | --- |
-| [Main0.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Main0.cs) | Minimal function returning zero. |
-| [LocalAssignments.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs) | Variables, assignments, scopes, and conversions. |
-| [PrimitiveControlFlow.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs) | Arithmetic, operators, branching, and loops. |
-| [Procedures.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Procedures.cs) | Function calls, recursion, and native interoperability. |
-| [Memory.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Memory.cs) | Pointers, references, indirect storage, and stack allocation. |
-| [HelloWorld.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs) | Native output through the C standard library. |
-| [HelloWorldWindows.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorldWindows.cs) | Native Windows output without C runtime initialization. |
-
-Run the verification suite from the repository root:
-
-```powershell
-dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release
-```
-
-Verification includes LLVM IR generation and validation, compiler diagnostics, native object generation, and execution through linked native callers.
-
-Native execution tests require an appropriate host C compiler. Set the `CC` environment variable to select an alternative configured toolchain where applicable.
-
-
-The tests exercise positive and negative source cases, portable IR reparsing, 32- and 64-bit pointer layouts, and linked native execution. On Windows, native tests can discover the installed C++ toolchain automatically. In Rider, use the Automatic test session platform. Floating-point remainder may require `-lm` on Linux.
-
-These checks do not establish complete language or platform coverage. No CI status is asserted here.
-
-For build requirements see [Getting Started](../getting-started/index.md).
+`Copy()` returns 37. The two values have independent coordinates. If a field contains a class reference, both copies initially refer to the same object. Reassigning that field changes only its containing value. The [structure fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Structures.cs) exercises these cases alongside constructors, references to fields and copies kept between loop iterations.
 
 ## Vector arithmetic
 
@@ -256,4 +137,111 @@ public static class Measurements {
 }
 ```
 
-The caller owns the gauge throughout the update. Returning a reference to a gauge constructed inside `Access` would outlive its storage.
+`slot` names the field itself, so adding `delta` updates `gauge.Reading`. This works because `Adjust` keeps the gauge alive. If `Access` created its own local gauge and returned a reference to its field, CCSC would reject the return.
+
+## Joined workers
+
+`Twice(6)` returns `12`. The caller sets `Count` before starting the worker and waits for `Join()` before reading `Result`. The two threads never need to update the same field at once.
+
+```csharp
+using System.Threading;
+
+internal sealed class Work {
+    internal int Count;
+    internal int Result;
+
+    internal void Transfer() {
+        Result = Count * 2;
+    }
+}
+
+public static class Example {
+    public static int Twice(int n) {
+        Work work = new Work { Count = n };
+        Thread worker = new(work.Transfer);
+        worker.Start();
+        worker.Join();
+        return work.Result;
+    }
+}
+```
+
+The [threading fixture](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Threads.cs) also demonstrates recursive traversal, nested workers, independent results and shared atomic increments. See the [language restrictions](../language-reference/index.md#joined-workers) and [measurement commands](https://github.com/catalystui/ccsc/blob/main/PROGRESS.md#phase-675).
+
+### Sending work to a persistent worker
+
+The shared slot holds one number. The producer waits while the slot is full, and the worker waits while it is empty. Each checks the condition again under the lock after waking. The producer waits for the last number to be consumed before closing the slot.
+
+```csharp
+using System.Threading;
+
+internal sealed class Slot {
+    internal int Value;
+    internal int Total;
+    internal bool Full;
+    internal bool Closed;
+
+    internal void Consume() {
+        while (true) {
+            lock (this) {
+                while (!Full && !Closed) {
+                    Monitor.Wait(this);
+                }
+                if (Closed) return;
+                Total += Value;
+                Full = false;
+                Monitor.Pulse(this);
+            }
+        }
+    }
+}
+
+public static class Example {
+    public static int Sum(int n) {
+        Slot slot = new Slot();
+        Thread worker = new(slot.Consume);
+        worker.Start();
+        for (int i = 0; i < n; i++) {
+            lock (slot) {
+                while (slot.Full) Monitor.Wait(slot);
+                slot.Value = i;
+                slot.Full = true;
+                Monitor.Pulse(slot);
+            }
+        }
+        lock (slot) {
+            while (slot.Full) Monitor.Wait(slot);
+            slot.Closed = true;
+            Monitor.Pulse(slot);
+        }
+        worker.Join();
+        return slot.Total;
+    }
+}
+```
+
+[Dispatch.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Dispatch.cs) also shows how to wake multiple workers, limit the queue to two values and decide whether to finish pending work before joining. See [target requirements](../compiler-reference/index.md#native-workers).
+
+## Repository Examples and Tests
+
+The repository includes source programs demonstrating supported language features.
+
+| Example | Description |
+| --- | --- |
+| [Main0.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Main0.cs) | Minimal function returning zero. |
+| [LocalAssignments.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/LocalAssignments.cs) | Variables, assignments, scopes, and conversions. |
+| [PrimitiveControlFlow.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/PrimitiveControlFlow.cs) | Arithmetic, operators, branching, and loops. |
+| [Procedures.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Procedures.cs) | Function calls, recursion, and native interoperability. |
+| [Memory.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/Memory.cs) | Pointers, references, indirect storage, and stack allocation. |
+| [HelloWorld.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorld.cs) | Native output through the C standard library. |
+| [HelloWorldWindows.cs](https://github.com/catalystui/ccsc/blob/main/Catalyst.CCSC/Catalyst.CCSC.Tests/Programs/HelloWorldWindows.cs) | Native Windows output without C runtime initialization. |
+
+Run the verification suite from the repository root.
+
+```powershell
+dotnet run --project Catalyst.CCSC/Catalyst.CCSC.Tests -c Release
+```
+
+The suite checks diagnostics, reads generated LLVM IR back in, verifies 32-bit and 64-bit layouts and runs linked programs on the host. A successful cross-compilation alone cannot confirm native behavior.
+
+Native tests need a host C compiler. Set `CC` to select one. Windows tests can discover the Visual Studio tools automatically. Use the Automatic test platform in Rider. Floating-point remainder can require `-lm` on Linux. See [Getting Started](../getting-started/index.md) for build requirements.

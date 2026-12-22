@@ -9,6 +9,11 @@
           "title": "Assumptions",
           "path": "/assumptions",
           "alignment": "block"
+        },
+        {
+          "title": "Architecture",
+          "path": "/architecture",
+          "alignment": "block"
         }
       ]
     },
