@@ -7,19 +7,23 @@
 #include <setjmp.h>
 #include <time.h>
 
-extern int replace_variable(int,unsigned);
-extern int heap_nested(int,int), heap_varying(int,int), node_dynamic(int,unsigned);
-extern int heap_local_pair(int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
+extern int replace_variable(int, unsigned);
+extern int heap_nested(int, int), heap_varying(int, int), node_dynamic(int, unsigned);
+extern int heap_local_pair(int), heap_sequence(int, int), heap_overlap(int), heap_stream_pair(int),
+           heap_batches(int, int);
 extern int heap_exact(int), heap_stream(int), heap_both(int), heap_shared(int);
-extern int heap_recursive(int,int), heap_graph(int,unsigned), heap_received(int);
+extern int heap_recursive(int, int), heap_graph(int, unsigned), heap_received(int);
 
-extern int node_unbounded(int,unsigned);
-extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int);
+extern int node_unbounded(int, unsigned);
+extern int node_unique(int, unsigned), node_shared(int, unsigned), node_cycles(int, unsigned), node_repeat(int);
 
-extern int many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
+extern int many_sites(int, unsigned), many_edges(int, unsigned), many_layouts(int, unsigned),
+           many_domains(int, unsigned), frame_root(int, unsigned), replace_owner(int, unsigned),
+           many_loops(int, unsigned), nested_owner(int, unsigned), borrow_region(int, unsigned);
 
-typedef struct {
-    unsigned char *data;
+typedef struct
+{
+    unsigned char* data;
     size_t bytes;
 } Block;
 
@@ -33,23 +37,29 @@ static int model, sweeping;
 static clock_t sample, elapsed;
 static unsigned samples;
 
-void test_event(int kind) {
+void test_event(int kind)
+{
     events[kind]++;
-    if (kind == 0) {
+    if (kind == 0)
+    {
         sweeping = 1;
         if (!(events[0] & 1023)) sample = clock();
-    } else if (kind == 1) visited++;
+    }
+    else if (kind == 1) visited++;
     else if (kind == 2) kept++;
     else if (kind == 3) dropped++;
-    else if (kind == 4 && sweeping) {
-        if (!(events[0] & 1023)) {
+    else if (kind == 4 && sweeping)
+    {
+        if (!(events[0] & 1023))
+        {
             elapsed += clock() - sample;
             samples++;
         }
-        if (model) {
+        if (model)
+        {
             assert(events[0] <= 4096);
-            assert(visited == kept && kept == expected[events[0]-1][0]);
-            assert(dropped == expected[events[0]-1][1]);
+            assert(visited == kept && kept == expected[events[0] - 1][0]);
+            assert(dropped == expected[events[0] - 1][1]);
         }
         visited = kept = dropped = sweeping = 0;
     }
@@ -57,11 +67,14 @@ void test_event(int kind) {
 
 /* A hub and its spoke always survive together. An interior root can
    preserve a prefix of one older chain across a head reset. */
-static void check_graph(unsigned seed) {
+static void check_graph(unsigned seed)
+{
     unsigned state = seed, current = 0, selected = 0, older = 0;
     unsigned budget = 1, allocated = 0, count = 0;
-    for (int n = 4095; n >= -1; n--) {
-        if (!budget) {
+    for (int n = 4095; n >= -1; n--)
+    {
+        if (!budget)
+        {
             unsigned live = 2 * (current + older);
             expected[count][0] = live;
             expected[count++][1] = allocated - live;
@@ -73,11 +86,13 @@ static void check_graph(unsigned seed) {
         allocated += 2;
         current++;
         state = state * 1664525u + 1013904223u;
-        if (state & 32) {
+        if (state & 32)
+        {
             selected = current;
             older = 0;
         }
-        if (!(n & 7)) {
+        if (!(n & 7))
+        {
             if (selected) older = selected;
             selected = current = 0;
         }
@@ -89,21 +104,24 @@ static void check_graph(unsigned seed) {
     model = 0;
 }
 
-void *test_acquire(uint64_t bytes) {
+void* test_acquire(uint64_t bytes)
+{
     assert(bytes && bytes <= SIZE_MAX - 32);
     if (++acquired == fail_at) return NULL;
     /* The instrumented 64-bit layout has a trailing byte count on Link
        and an eight-byte pending link/count on Fork. Corrupt the first
        node only after initialization, before its next ownership change. */
-    if (acquired == 2 && counter_fault) {
+    if (acquired == 2 && counter_fault)
+    {
         assert(live[0].data && live[0].bytes == (counter_fault == 1 ? 17 : 32));
         if (counter_fault == 1) live[0].data[16] = 0;
         else memset(live[0].data + 24, 0xff, 8);
     }
-    unsigned char *base = malloc((size_t)bytes + 32);
+    unsigned char* base = malloc((size_t)bytes + 32);
     assert(base && ((uintptr_t)base & 7) == 0);
     memset(base, 0xa5, (size_t)bytes + 32);
-    for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+    for (size_t i = 0; i < sizeof(live) / sizeof(*live); i++)
+    {
         if (live[i].data) continue;
         live[i].data = base + 16;
         live[i].bytes = (size_t)bytes;
@@ -116,16 +134,19 @@ void *test_acquire(uint64_t bytes) {
     abort();
 }
 
-void test_release(void *address) {
+void test_release(void* address)
+{
     assert(address);
-    for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+    for (size_t i = 0; i < sizeof(live) / sizeof(*live); i++)
+    {
         if (live[i].data != address) continue;
-        unsigned char *base = live[i].data - 16;
-        for (size_t j = 0; j < 16; j++) {
+        unsigned char* base = live[i].data - 16;
+        for (size_t j = 0; j < 16; j++)
+        {
             assert(base[j] == 0xa5 && base[16 + live[i].bytes + j] == 0xa5);
         }
         requested -= live[i].bytes;
-        volatile unsigned char *retired = live[i].data;
+        volatile unsigned char* retired = live[i].data;
         for (size_t j = 0; j < live[i].bytes; j++) retired[j] = 0xdd;
         live[i].data = NULL;
         released++;
@@ -135,12 +156,14 @@ void test_release(void *address) {
     abort();
 }
 
-void test_failure(void) {
+void test_failure(void)
+{
     assert(counter_fault ? acquired == 2 : fail_at && acquired == fail_at);
     longjmp(failure, 1);
 }
 
-static void check(int count) {
+static void check(int count)
+{
     assert(!requested && acquired == released && acquired == count);
     acquired = released = 0;
     peak = total = 0;
@@ -149,10 +172,13 @@ static void check(int count) {
 
 extern int Stress(int, int), HistorySum(int);
 
-int main(void) {
-    for (int n = 4096; n <= 1048576; n *= 16) {
+int main(void)
+{
+    for (int n = 4096; n <= 1048576; n *= 16)
+    {
         unsigned current = 817, saved = 817, cell = 7, alias = 7;
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < n; ++i)
+        {
             if (!(i & 7)) saved = current;
             if (!(i & 3)) alias = cell;
             current = (current + (unsigned)i) ^ 7;
@@ -165,9 +191,10 @@ int main(void) {
     check(0);
     assert(heap_exact(1) == 0 && peak == 24);
     check(1);
-    assert(heap_recursive(100,3) == 19800 && peak == 9600);
+    assert(heap_recursive(100, 3) == 19800 && peak == 9600);
     check(4);
-    for (int n = 1; n <= 4096; n++) {
+    for (int n = 1; n <= 4096; n++)
+    {
         int blocks = 0, sum = n * (n - 1) / 2;
         for (int i = n; i; i >>= 1) blocks++;
         assert(HistorySum(n) == sum);
@@ -195,7 +222,7 @@ int main(void) {
         check(blocks + 1);
         assert(heap_received(n) == sum * 2 + 3);
         check(blocks + 1);
-        (void) heap_graph(n, n);
+        (void)heap_graph(n, n);
         assert(acquired > 0 && acquired <= blocks);
         check(acquired);
     }
@@ -207,19 +234,23 @@ int main(void) {
     check(2);
     assert(heap_varying(1, 4) == 10 && peak == 96 && total == 240);
     check(4);
-    for (int rounds = 16; rounds <= 65536; rounds *= 16) {
+    for (int rounds = 16; rounds <= 65536; rounds *= 16)
+    {
         int consumed = 1;
-        for (int i = rounds - 1; i > 2; i--) {
+        for (int i = rounds - 1; i > 2; i--)
+        {
             if ((i & 3) != 1) consumed++;
         }
         assert(heap_batches(16, rounds) == 120 * consumed);
-        printf("batches %d: %d calls, %d releases, %zu allocated, %zu peak bytes\n", rounds, acquired, released, total, peak);
+        printf("batches %d: %d calls, %d releases, %zu allocated, %zu peak bytes\n", rounds, acquired, released, total,
+               peak);
         assert(peak_blocks == 2 && peak == 768 && total == 768);
         check(2);
     }
     /* Sample live requests inside every acquisition, before any exit cleanup.
        A million iterations must fit the same envelopes as a short run. */
-    for (int n = 1024; n <= 1048576; n *= 1024) {
+    for (int n = 1024; n <= 1048576; n *= 1024)
+    {
         (void)node_unique(n, 1);
         printf("unique %d: %d calls, %zu peak bytes\n", n, acquired, peak);
         assert(peak == 26 * 16);
@@ -240,24 +271,33 @@ int main(void) {
         assert(!peak && !total);
         check(0);
     }
-    for (unsigned seed = 0; seed < 64; seed++) {
+    for (unsigned seed = 0; seed < 64; seed++)
+    {
         check_graph(seed);
         check(acquired);
     }
-    int (*integrated[])(int,unsigned) = {many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region};
-    for (size_t i = 0; i < sizeof(integrated)/sizeof(*integrated); i++) {
+    int (*integrated[])(int, unsigned) = {
+        many_sites, many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner,
+        borrow_region
+    };
+    for (size_t i = 0; i < sizeof(integrated) / sizeof(*integrated); i++)
+    {
         size_t envelope = 0;
-        for (int n = 4096; n <= 1048576; n *= 256) {
+        for (int n = 4096; n <= 1048576; n *= 256)
+        {
             memset(events, 0, sizeof(events));
             elapsed = samples = 0;
             (void)integrated[i](n, 1847);
-            if (n == 1048576) {
-                printf("sweeps %u visits %u drops %u retains %u decrements %u", events[0], events[1], events[3], events[5], events[6]);
+            if (n == 1048576)
+            {
+                printf("sweeps %u visits %u drops %u retains %u decrements %u", events[0], events[1], events[3],
+                       events[5], events[6]);
                 if (samples) printf(" sampled %.1f ns/sweep", 1e9 * elapsed / CLOCKS_PER_SEC / samples);
                 puts("");
             }
             printf("integrated %zu %d: %d calls, %zu peak bytes\n", i, n, acquired, peak);
-            if (integrated[i] == replace_owner) {
+            if (integrated[i] == replace_owner)
+            {
                 assert(!peak && !total);
                 check(0);
                 assert(replace_owner(n, 1847) == replace_variable(n, 1847));
@@ -277,29 +317,38 @@ int main(void) {
     check(acquired);
     /* Intercept only the test copy's terminal trap. The production path never
        returns. The harness owns and disposes the abandoned allocations. */
-    for (counter_fault = 1; counter_fault <= 2; counter_fault++) {
-        if (setjmp(failure) == 0) {
+    for (counter_fault = 1; counter_fault <= 2; counter_fault++)
+    {
+        if (setjmp(failure) == 0)
+        {
             if (counter_fault == 1) (void)node_unbounded(2, 0);
             else (void)many_edges(2, 0);
             abort();
         }
-        for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+        for (size_t i = 0; i < sizeof(live) / sizeof(*live); i++)
+        {
             if (live[i].data) test_release(live[i].data);
         }
         check(2);
     }
     counter_fault = 0;
-    int (*cases[])(int,unsigned) = {node_unique, node_unbounded, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root, replace_variable, many_loops, nested_owner, borrow_region};
+    int (*cases[])(int, unsigned) = {
+        node_unique, node_unbounded, node_dynamic, many_sites, many_edges, many_layouts, many_domains, frame_root,
+        replace_variable, many_loops, nested_owner, borrow_region
+    };
     fail_at = 1;
-    if (setjmp(failure) == 0) {
+    if (setjmp(failure) == 0)
+    {
         (void)HistorySum(4096);
         abort();
     }
     assert(acquired == 1 && !released && !requested);
     acquired = 0;
     int failures = 1;
-    for (fail_at = 1; fail_at <= 3; fail_at++) {
-        if (setjmp(failure) == 0) {
+    for (fail_at = 1; fail_at <= 3; fail_at++)
+    {
+        if (setjmp(failure) == 0)
+        {
             (void)heap_sequence(32, 1);
             abort();
         }
@@ -307,26 +356,33 @@ int main(void) {
         acquired = released = 0;
         failures++;
     }
-    for (fail_at = 1; fail_at <= 2; fail_at++) {
-        if (setjmp(failure) == 0) {
+    for (fail_at = 1; fail_at <= 2; fail_at++)
+    {
+        if (setjmp(failure) == 0)
+        {
             (void)heap_batches(16, 32);
             abort();
         }
-        for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+        for (size_t i = 0; i < sizeof(live) / sizeof(*live); i++)
+        {
             if (live[i].data) test_release(live[i].data);
         }
         assert(!requested && released == acquired - 1);
         acquired = released = 0;
         failures++;
     }
-    for (size_t scenario = 0; scenario <= sizeof(cases)/sizeof(*cases); scenario++) {
-        for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++) {
-            if (setjmp(failure) == 0) {
-                if (!scenario) (void) heap_both(1024);
-                else (void) cases[scenario - 1](1024, 1847);
+    for (size_t scenario = 0; scenario <= sizeof(cases) / sizeof(*cases); scenario++)
+    {
+        for (fail_at = 1; fail_at <= (scenario == 3 ? 7 : 12); fail_at++)
+        {
+            if (setjmp(failure) == 0)
+            {
+                if (!scenario) (void)heap_both(1024);
+                else (void)cases[scenario - 1](1024, 1847);
                 abort();
             }
-            for (size_t i = 0; i < sizeof(live)/sizeof(*live); i++) {
+            for (size_t i = 0; i < sizeof(live) / sizeof(*live); i++)
+            {
                 if (live[i].data) test_release(live[i].data);
             }
             assert(!requested && released == acquired - 1);

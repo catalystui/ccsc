@@ -56,7 +56,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("region.objects", module.GetNamedFunction("History").PrintToString());
             Assert.Contains("ccsc.heap.acquire", module.GetNamedFunction("Chain").PrintToString());
             Assert.Contains("alloca { i8, i64, { i32, i32 }, { i8 } }", module.GetNamedFunction("Values").PrintToString());
-            foreach (int bits in new[] { 32, 64 }) {
+            foreach (int bits in new[] {
+                32, 64
+            }) {
                 module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
                 Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
                 LLVMValueRef slot = module.GetNamedFunction("Values").EntryBasicBlock.FirstInstruction;
@@ -69,7 +71,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.AreEqual(bits == 32 ? 24UL : 32UL, module.DataLayoutObject.ABISizeOfType(record));
             }
             CSharpCompilation compilation = CSharpCompilation.Create("StructureOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
-                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
@@ -77,10 +79,14 @@ namespace Catalyst.CCSC.Tests {
             string caller = PathInOutput("compare.c");
             using (StreamWriter writer = File.CreateText(caller)) {
                 writer.WriteLine("int main(void) {");
-                foreach (string name in new[] { "Values", "Share", "Order", "History", "Chain", "Identity", "Overlap" }) {
+                foreach (string name in new[] {
+                    "Values", "Share", "Order", "History", "Chain", "Identity", "Overlap"
+                }) {
                     Func<int, int> run = oracle.GetMethod(name)!.CreateDelegate<Func<int, int>>();
                     writer.WriteLine($"extern int {name}(int);");
-                    foreach (int n in new[] { -1, 0, 1, 2, 3, 7, 16, 63, 128, 4096 }) {
+                    foreach (int n in new[] {
+                        -1, 0, 1, 2, 3, 7, 16, 63, 128, 4096
+                    }) {
                         writer.WriteLine($"if ({name}({n}) != {run(n)}) return __LINE__;");
                     }
                 }
@@ -88,7 +94,7 @@ namespace Catalyst.CCSC.Tests {
             }
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -99,7 +105,7 @@ namespace Catalyst.CCSC.Tests {
         public async Task MemberValuesMatchRoslyn(string optimization) {
             await CompareValues("Members", optimization, [ "Calculate", "Primitive", "Update", "Order", "Condition", "Nested", "Aliases" ]);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -111,7 +117,9 @@ namespace Catalyst.CCSC.Tests {
             await CompareValues("Classes", optimization, [ "Primitive", "Structure", "Add", "Count", "Factory", "Alias", "SnapshotValue", "Ordered", "Different", "Repeated", "Guard", "Composition", "Copies", "Effects" ]);
             string ir = File.ReadAllText(PathInOutput("values.ll"));
             Assert.DoesNotContain("ccsc.heap", ir);
-            foreach (string name in new[] { "Add", "Alias", "Count", "Different", "Repeated" }) {
+            foreach (string name in new[] {
+                "Add", "Alias", "Count", "Different", "Repeated"
+            }) {
                 int start = ir.IndexOf($"define i32 @{name}(", StringComparison.Ordinal);
                 Assert.IsTrue(start >= 0);
                 string body = ir[start..ir.IndexOf("\n}", start, StringComparison.Ordinal)];
@@ -119,7 +127,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("call void", body);
             }
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -139,14 +147,14 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("unreachable_renderer", File.ReadAllText(ir));
             string caller = PathInOutput("backend.c");
             File.WriteAllText(caller, """
-                extern int Static(int,int), Runtime(int,int);
-                int main(void) {
-                    return Static(3,4) != 7 || Runtime(3,4) != 1927 || Runtime(4,3) != 2572;
-                }
-                """);
+                                      extern int Static(int,int), Runtime(int,int);
+                                      int main(void) {
+                                          return Static(3,4) != 7 || Runtime(3,4) != 1927 || Runtime(4,3) != 2572;
+                                      }
+                                      """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -163,7 +171,7 @@ namespace Catalyst.CCSC.Tests {
             await CompareValues("VirtualRegions", optimization, [ "Sum", "SumInterface", "GenericSum" ]);
             Assert.Contains("ccsc.heap.release", File.ReadAllText(PathInOutput("values.ll")));
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -184,7 +192,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("Uncalled", ir);
             Assert.DoesNotContain("ccsc.heap", ir);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -198,7 +206,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.heap", ir);
             Assert.Contains("result.items", ir);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -213,7 +221,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.monitor", ir);
             Assert.Contains("define internal void @\"ccsc.Automatic.Child$", ir);
         }
-
+        
         private async Task CompareValues(string program, string optimization, string[] names) {
             string source = ProgramFile(program + ".cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
@@ -222,12 +230,14 @@ namespace Catalyst.CCSC.Tests {
             using LLVMContextRef context = LLVMContextRef.Create();
             using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
             Assert.AreEqual("", module.DataLayout);
-            foreach (int bits in new[] { 32, 64 }) {
+            foreach (int bits in new[] {
+                32, 64
+            }) {
                 module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
                 Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
             }
             CSharpCompilation compilation = CSharpCompilation.Create(program + "Oracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
-                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
@@ -239,7 +249,9 @@ namespace Catalyst.CCSC.Tests {
                 foreach (string name in names) {
                     Func<int, int, int> run = oracle.GetMethod(name)!.CreateDelegate<Func<int, int, int>>();
                     writer.WriteLine($"extern int {name}(int, int);");
-                    foreach (int x in new[] { int.MinValue, -1, 0, 1, int.MaxValue }.Concat(Enumerable.Range(0, 128).Select(_ => random.Next(int.MinValue, int.MaxValue)))) {
+                    foreach (int x in new[] {
+                        int.MinValue, -1, 0, 1, int.MaxValue
+                    }.Concat(Enumerable.Range(0, 128).Select(_ => random.Next(int.MinValue, int.MaxValue)))) {
                         int y = random.Next(int.MinValue, int.MaxValue);
                         writer.WriteLine($"if ({name}({x}, {y}) != {run(x, y)}) return 1;");
                     }
@@ -248,7 +260,7 @@ namespace Catalyst.CCSC.Tests {
             }
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -263,7 +275,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
             Assert.DoesNotContain("ccsc.heap", File.ReadAllText(ir));
             CSharpCompilation compilation = CSharpCompilation.Create("GeometryOracle", [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)) ],
-                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new(OutputKind.DynamicallyLinkedLibrary));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
@@ -272,20 +284,22 @@ namespace Catalyst.CCSC.Tests {
             using (BinaryWriter data = new(File.Create(PathInOutput("pairs.bin"))))
             using (StreamWriter writer = File.CreateText(caller)) {
                 writer.WriteLine("""
-                    #include <stdio.h>
-                    #include <string.h>
-                    #include <math.h>
-                    int main(void) {
-                        FILE *pairs = fopen("pairs.bin", "rb");
-                        if (!pairs) return 1;
-                    """);
-                double[] edges = [ 0.0, -0.0, 1, -1, 2, -2, double.Epsilon, -double.Epsilon, double.MaxValue, double.MinValue,
-                    double.PositiveInfinity, double.NegativeInfinity, double.NaN, float.Epsilon, -float.Epsilon, float.MaxValue, float.MinValue ];
+                                 #include <stdio.h>
+                                 #include <string.h>
+                                 #include <math.h>
+                                 int main(void) {
+                                     FILE *pairs = fopen("pairs.bin", "rb");
+                                     if (!pairs) return 1;
+                                 """);
+                double[] edges = [
+                    0.0, -0.0, 1, -1, 2, -2, double.Epsilon, -double.Epsilon, double.MaxValue, double.MinValue,
+                    double.PositiveInfinity, double.NegativeInfinity, double.NaN, float.Epsilon, -float.Epsilon, float.MaxValue, float.MinValue
+                ];
                 Compare<int>("int", [ 0, 1, -1, 2, -2, int.MinValue, int.MaxValue, 65535, -65536 ], data.Write);
                 Compare<double>("double", edges, data.Write);
-                Compare<float>("float", edges.Select(n => (float)n).ToArray(), data.Write);
+                Compare<float>("float", edges.Select(n => (float) n).ToArray(), data.Write);
                 writer.WriteLine("return fclose(pairs); }");
-
+                
                 void Compare<T>(string type, T[] boundaries, Action<T> write) where T : unmanaged {
                     foreach (System.Reflection.MethodInfo method in oracle.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)) {
                         if (method.ReturnType != typeof(T) || method.Name == "Stress") {
@@ -309,23 +323,23 @@ namespace Catalyst.CCSC.Tests {
                         }
                         string nan = type == "int" ? "" : " && !(isnan(actual) && isnan(v[2]))";
                         writer.WriteLine($$"""
-                            extern {{type}} {{method.Name}}({{type}}, {{type}});
-                            for (int i = 0; i < {{COUNT}}; i++) {
-                                {{type}} v[3];
-                                if (fread(v, sizeof(v), 1, pairs) != 1) return 2;
-                                {{type}} actual = {{method.Name}}(v[0], v[1]);
-                                if (memcmp(&actual, v + 2, sizeof(actual)){{nan}}) {
-                                    fprintf(stderr, "{{method.Name}} pair %d\n", i);
-                                    return 3;
-                                }
-                            }
-                            """);
+                                           extern {{type}} {{method.Name}}({{type}}, {{type}});
+                                           for (int i = 0; i < {{COUNT}}; i++) {
+                                               {{type}} v[3];
+                                               if (fread(v, sizeof(v), 1, pairs) != 1) return 2;
+                                               {{type}} actual = {{method.Name}}(v[0], v[1]);
+                                               if (memcmp(&actual, v + 2, sizeof(actual)){{nan}}) {
+                                                   fprintf(stderr, "{{method.Name}} pair %d\n", i);
+                                                   return 3;
+                                               }
+                                           }
+                                           """);
                     }
                 }
             }
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -338,80 +352,80 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("VirtualWorkers.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, """
-                extern int Capture(int), MonitorAlias(int), Inherited(int), InterfaceCapture(int), InterfaceMonitor(int), GenericCapture(int);
-                int main(void) {
-                    for (int i = -128; i < 128; i++) {
-                        int expected = i > 0 ? 3 : 7;
-                        if (GenericCapture(i) != i || InterfaceMonitor(i) != expected + 1 || InterfaceCapture(i) != expected || Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
-                    }
-                    return 0;
-                }
-                """);
+                                      extern int Capture(int), MonitorAlias(int), Inherited(int), InterfaceCapture(int), InterfaceMonitor(int), GenericCapture(int);
+                                      int main(void) {
+                                          for (int i = -128; i < 128; i++) {
+                                              int expected = i > 0 ? 3 : 7;
+                                              if (GenericCapture(i) != i || InterfaceMonitor(i) != expected + 1 || InterfaceCapture(i) != expected || Capture(i) != expected || MonitorAlias(i) != 2 * expected + 1 || Inherited(i) != i + 4) return 1;
+                                          }
+                                          return 0;
+                                      }
+                                      """);
             if (optimization == "-O2" && Environment.GetEnvironmentVariable("CCSC_DISPATCH_IR") is { Length: > 0 } directory) {
                 File.Copy(caller, Path.Combine(directory, "Virtual.c"), true);
             }
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task InheritedWorkerMonitor() {
             string source = PathInOutput("InheritanceWorker.cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "workers.obj" : "workers.o");
             File.WriteAllText(source, """
-                using System.Threading;
-                abstract class Work {
-                    public int X;
-                    public abstract void Step();
-                }
-                sealed class Derived : Work {
-                    public override void Step() { lock (this) { X += 11; } }
-                }
-                public class Program {
-                    public static int Run(int n) {
-                        Derived d = new Derived { X = n };
-                        Work a = d;
-                        Thread t = new(a.Step);
-                        t.Start();
-                        lock (d) { d.X++; }
-                        t.Join();
-                        return d.X;
-                    }
-                }
-                """);
+                                      using System.Threading;
+                                      abstract class Work {
+                                          public int X;
+                                          public abstract void Step();
+                                      }
+                                      sealed class Derived : Work {
+                                          public override void Step() { lock (this) { X += 11; } }
+                                      }
+                                      public class Program {
+                                          public static int Run(int n) {
+                                              Derived d = new Derived { X = n };
+                                              Work a = d;
+                                              Thread t = new(a.Step);
+                                              t.Start();
+                                              lock (d) { d.X++; }
+                                              t.Join();
+                                              return d.X;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, "extern int Run(int); int main(void) { for (int i = 0; i < 500; i++) if (Run(i) != i + 12) return 1; return 0; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task SeparateWorkerProperties() {
             string source = PathInOutput("Workers.cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "workers.obj" : "workers.o");
             File.WriteAllText(source, """
-                using System.Threading;
-                public class Worker {
-                    private int Value { get; set; }
-                    private void Advance() => Value++;
-                    public static int Pair(int n) {
-                        Worker a = new() { Value = n };
-                        Worker b = new() { Value = n + 3 };
-                        Thread x = new(a.Advance);
-                        Thread y = new(b.Advance);
-                        x.Start();
-                        y.Start();
-                        y.Join();
-                        x.Join();
-                        return a.Value + b.Value;
-                    }
-                }
-                """);
+                                      using System.Threading;
+                                      public class Worker {
+                                          private int Value { get; set; }
+                                          private void Advance() => Value++;
+                                          public static int Pair(int n) {
+                                              Worker a = new() { Value = n };
+                                              Worker b = new() { Value = n + 3 };
+                                              Thread x = new(a.Advance);
+                                              Thread y = new(b.Advance);
+                                              x.Start();
+                                              y.Start();
+                                              y.Join();
+                                              x.Join();
+                                              return a.Value + b.Value;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, "extern int Pair(int); int main(void) { return Pair(10) != 25; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task WorkerStorageIsDemandDriven() {
             string source = PathInOutput("Storage.cs"), ir = PathInOutput("storage.ll");
@@ -461,7 +475,7 @@ namespace Catalyst.CCSC.Tests {
             File.WriteAllText(caller, "extern int Direct(int); int main(void) { return Direct(0) || Direct(4096) != 8390656; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -473,42 +487,42 @@ namespace Catalyst.CCSC.Tests {
             string source = PathInOutput("choices.cs"), ir = PathInOutput("choices.ll");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "choices.obj" : "choices.o");
             File.WriteAllText(source, """
-                using System.Threading;
-                class Box {
-                    internal double Value;
-                    internal void Add() { Value++; }
-                    internal void Work() {
-                        Monitor.Enter(this);
-                        lock (this) {
-                            Value++;
-                            Monitor.Pulse(this);
-                        }
-                        Monitor.Exit(this);
-                    }
-                }
-                public class Example {
-                    private static void Finish(Thread worker) => worker.Join();
-                    public static int Run(int n) {
-                        Box a = new Box();
-                        Box b = new Box();
-                        Thread t = new(a.Add);
-                        lock (a) { a.Value = 1; }
-                        if (n < 0) {
-                            if (n == -1) { return 7; }
-                            t.Start();
-                        } else {
-                            t.Start();
-                        }
-                        b.Value++;
-                        Finish(t);
-                        lock (a) { a.Value++; }
-                        Thread u = new(a.Work);
-                        u.Start();
-                        u.Join();
-                        return a.Value == 4 && b.Value == 1 ? 1 : 0;
-                    }
-                }
-                """);
+                                      using System.Threading;
+                                      class Box {
+                                          internal double Value;
+                                          internal void Add() { Value++; }
+                                          internal void Work() {
+                                              Monitor.Enter(this);
+                                              lock (this) {
+                                                  Value++;
+                                                  Monitor.Pulse(this);
+                                              }
+                                              Monitor.Exit(this);
+                                          }
+                                      }
+                                      public class Example {
+                                          private static void Finish(Thread worker) => worker.Join();
+                                          public static int Run(int n) {
+                                              Box a = new Box();
+                                              Box b = new Box();
+                                              Thread t = new(a.Add);
+                                              lock (a) { a.Value = 1; }
+                                              if (n < 0) {
+                                                  if (n == -1) { return 7; }
+                                                  t.Start();
+                                              } else {
+                                                  t.Start();
+                                              }
+                                              b.Value++;
+                                              Finish(t);
+                                              lock (a) { a.Value++; }
+                                              Thread u = new(a.Work);
+                                              u.Start();
+                                              u.Join();
+                                              return a.Value == 4 && b.Value == 1 ? 1 : 0;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, optimization, "--emit-ir", ir, "-o", obj ]));
             string text = File.ReadAllText(ir);
             Assert.AreEqual(2, text.Split("call void @ccsc.monitor.Enter(").Length);
@@ -518,7 +532,7 @@ namespace Catalyst.CCSC.Tests {
             File.WriteAllText(caller, "extern int Run(int); int main(void) { return Run(-1)!=7 || Run(-2)!=1 || Run(0)!=1; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task NestedWaitReacquiresBeforeRelease() {
             string source = PathInOutput("nested.cs");
@@ -527,107 +541,107 @@ namespace Catalyst.CCSC.Tests {
                 Assert.Inconclusive("Address waits require macOS 14.4.");
             }
             File.WriteAllText(source, """
-                using System.Threading;
-                class Box {
-                    internal int Phase;
-                    internal void Wake() {
-                        lock (this) {
-                            while (Phase == 0) Monitor.Wait(this);
-                            Phase = 2;
-                            Monitor.Pulse(this);
-                            Monitor.Pulse(this);
-                            Phase = 3;
-                        }
-                    }
-                }
-                public class Example {
-                    public static int Run() {
-                        Box a = new Box();
-                        Thread t = new(a.Wake);
-                        lock (a) { Monitor.PulseAll(a); }
-                        t.Start();
-                        Monitor.Enter(a);
-                        lock (a) {
-                            a.Phase = 1;
-                            Monitor.Pulse(a);
-                            while (a.Phase == 1) Monitor.Wait(a);
-                        }
-                        int result = a.Phase;
-                        Monitor.Exit(a);
-                        t.Join();
-                        return result;
-                    }
-                }
-                """);
+                                      using System.Threading;
+                                      class Box {
+                                          internal int Phase;
+                                          internal void Wake() {
+                                              lock (this) {
+                                                  while (Phase == 0) Monitor.Wait(this);
+                                                  Phase = 2;
+                                                  Monitor.Pulse(this);
+                                                  Monitor.Pulse(this);
+                                                  Phase = 3;
+                                              }
+                                          }
+                                      }
+                                      public class Example {
+                                          public static int Run() {
+                                              Box a = new Box();
+                                              Thread t = new(a.Wake);
+                                              lock (a) { Monitor.PulseAll(a); }
+                                              t.Start();
+                                              Monitor.Enter(a);
+                                              lock (a) {
+                                                  a.Phase = 1;
+                                                  Monitor.Pulse(a);
+                                                  while (a.Phase == 1) Monitor.Wait(a);
+                                              }
+                                              int result = a.Phase;
+                                              Monitor.Exit(a);
+                                              t.Join();
+                                              return result;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Run(void); int main(void) { for(int i=0;i<256;i++) if(Run()!=3)return 1; return 0; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task LocalDispatchDoesNotPullInProviders() {
             string source = PathInOutput("local.cs"), ir = PathInOutput("local.ll");
             File.WriteAllText(source, """
-                using System;
-                class Box {
-                    internal int Value;
-                    internal void Add() => Value++;
-                }
-                public class Local {
-                    public static int Run() {
-                        Box gate = new();
-                        Box target = new Box();
-                        Action add = target.Add;
-                        lock (gate) {
-                            gate.Value = 1;
-                            add();
-                        }
-                        return gate.Value + target.Value;
-                    }
-                }
-                """);
+                                      using System;
+                                      class Box {
+                                          internal int Value;
+                                          internal void Add() => Value++;
+                                      }
+                                      public class Local {
+                                          public static int Run() {
+                                              Box gate = new();
+                                              Box target = new Box();
+                                              Action add = target.Add;
+                                              lock (gate) {
+                                                  gate.Value = 1;
+                                                  add();
+                                              }
+                                              return gate.Value + target.Value;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
             string text = File.ReadAllText(ir);
             Assert.DoesNotContain("ccsc.monitor.", text);
             Assert.DoesNotContain("ccsc.thread.", text);
             Assert.DoesNotContain("ccsc.heap.", text);
         }
-
+        
         [TestMethod]
         public async Task BranchReleaseKeepsWorkerJoin() {
             string source = PathInOutput("branch.cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "branch.obj" : "branch.o");
             File.WriteAllText(source, """
-                using System.Threading;
-                class Box {
-                    internal int Value;
-                    internal void Run() { lock (this) { Value++; } }
-                }
-                public class Local {
-                    public static int Run() {
-                        Box b = new Box();
-                        Thread t = new(b.Run);
-                        t.Start();
-                        for (int i = 0; i < 3; i++) {
-                            lock (b) {
-                                if (i == 0) continue;
-                                if (i == 2) break;
-                                b.Value++;
-                            }
-                        }
-                        t.Join();
-                        b.Run();
-                        return b.Value;
-                    }
-                }
-                """);
+                                      using System.Threading;
+                                      class Box {
+                                          internal int Value;
+                                          internal void Run() { lock (this) { Value++; } }
+                                      }
+                                      public class Local {
+                                          public static int Run() {
+                                              Box b = new Box();
+                                              Thread t = new(b.Run);
+                                              t.Start();
+                                              for (int i = 0; i < 3; i++) {
+                                                  lock (b) {
+                                                      if (i == 0) continue;
+                                                      if (i == 2) break;
+                                                      b.Value++;
+                                                  }
+                                              }
+                                              t.Join();
+                                              b.Run();
+                                              return b.Value;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Run(void); int main(void) { return Run() != 3; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("x86_64-pc-windows-msvc", "SleepConditionVariableSRW", "WakeConditionVariable")]
         [DataRow("aarch64-unknown-linux-gnu", "syscall", "i64 98,")]
@@ -661,7 +675,7 @@ namespace Catalyst.CCSC.Tests {
                 File.WriteAllText(Path.Combine(directory, "virtual-" + triple + ".ll"), workers.PrintToString());
             }
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -697,7 +711,7 @@ namespace Catalyst.CCSC.Tests {
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("x86_64-pc-windows-msvc", "CreateThread", "WaitForSingleObject")]
         [DataRow("aarch64-unknown-linux-gnu", "pthread_create", "pthread_join")]
@@ -727,7 +741,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.Contains(triple.Contains("linux") ? "@pthread_join(i64" : "@pthread_join(ptr", text);
             }
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -740,10 +754,14 @@ namespace Catalyst.CCSC.Tests {
             string ir = PathInOutput("threads.ll");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Threads.cs"), optimization, "--emit-ir", ir, "-o", obj ]));
             string text = File.ReadAllText(ir);
-            foreach (string part in new[] { "ccsc.thread.start", "ccsc.thread.join", "atomicrmw add", "cmpxchg", "fence seq_cst", "acquire", "release" }) {
+            foreach (string part in new[] {
+                "ccsc.thread.start", "ccsc.thread.join", "atomicrmw add", "cmpxchg", "fence seq_cst", "acquire", "release"
+            }) {
                 Assert.Contains(part, text);
             }
-            foreach (string part in new[] { "pthread_", "CreateThread", "ccsc.heap", "target triple", "target datalayout" }) {
+            foreach (string part in new[] {
+                "pthread_", "CreateThread", "ccsc.heap", "target triple", "target datalayout"
+            }) {
                 Assert.DoesNotContain(part, text);
             }
             string caller = PathInOutput("caller.c");
@@ -765,7 +783,7 @@ namespace Catalyst.CCSC.Tests {
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O2")]
@@ -790,12 +808,14 @@ namespace Catalyst.CCSC.Tests {
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task ObjectPlacementIsVisibleInPortableIr() {
             string ir = PathInOutput("objects.ll");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Objects.cs"), "--ir-only", "-o", ir ]));
-            foreach (int bits in new[] { 32, 64 }) {
+            foreach (int bits in new[] {
+                32, 64
+            }) {
                 using LLVMContextRef context = LLVMContextRef.Create();
                 using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
                 Assert.IsTrue(string.IsNullOrEmpty(module.DataLayout));
@@ -843,7 +863,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("load ", function.PrintToString());
             }
         }
-
+        
         [TestMethod]
         [DataRow("Objects.cs", "Objects.Region(3); Objects.Reentrant();")]
         [DataRow("Lifetimes.cs", "Lifetimes.Shared(1200); Lifetimes.Cycles(50);")]
@@ -861,7 +881,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, header.CorHeaderTableDirectory.Size);
             Assert.AreNotEqual(0, header.ExceptionTableDirectory.Size);
         }
-
+        
         [TestMethod]
         [DataRow("struct S { public int x; } class C { S s; static ref int Leak() { C c = new C(); return ref c.s.x; } }", "interior address", "CCSC1002")]
         [DataRow("class C { public int x; } struct S { C value; static int F() { S s=default; return s.value.x; } }", "non-null", "CCSC1002")]
@@ -1001,7 +1021,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(expected, errors.ToString());
             Assert.IsFalse(File.Exists(ir));
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1060,7 +1080,7 @@ namespace Catalyst.CCSC.Tests {
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1111,7 +1131,7 @@ namespace Catalyst.CCSC.Tests {
                                       """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1123,89 +1143,89 @@ namespace Catalyst.CCSC.Tests {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "stable.obj" : "stable.o");
             string[] inputs = [ ProgramFile("Stability.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs") ];
             Assert.AreEqual(0, await Program.Main([ .. inputs, optimization, "-o", obj ]));
-
+            
             // Compile the identical source under CLR object identity and lifetime semantics.
             string oracle = """
-                namespace CCSC {
-                    public sealed class NativeExportAttribute(string name) : System.Attribute {}
-                }
-                public static class Oracle {
-                    public static int[] Run(int n, uint seed) => [
-                        Graphs.Check(n), Graphs.LoopScope(n), Graphs.FieldOwner(n), Graphs.Snapshots(n), Graphs.Loop(n),
-                        Graphs.NestedGraphs(n), Graphs.Bounded(n), Graphs.SeparateGroups(n), Graphs.Wrapped(n),
-                        Graphs.Overwrite(n), Graphs.RecursiveGraph(n), Graphs.Branches(n), Graphs.SlidingCycle(n), Graphs.Churn(n, seed),
-                        Stability.Projection(n), Stability.Unobserved(n), Stability.Provenance(n), Stability.Configuration(n),
-                        Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed), Stability.RuntimeLength(n), Stability.Changing(n, seed),
-                        Stability.Packing(n), Stability.Overlap(n, seed), Stability.ResetChain(n), Reachability.Topology(n, seed), Reachability.Computed(n), Reachability.MixedRoots(n, seed), Reachability.NarrowLength(n), Reachability.SingleRoot(n, seed)
-                    ];
-                    public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n), Stability.Changing(n, seed), Reachability.Topology(n, seed)];
-                }
-                """;
+                            namespace CCSC {
+                                public sealed class NativeExportAttribute(string name) : System.Attribute {}
+                            }
+                            public static class Oracle {
+                                public static int[] Run(int n, uint seed) => [
+                                    Graphs.Check(n), Graphs.LoopScope(n), Graphs.FieldOwner(n), Graphs.Snapshots(n), Graphs.Loop(n),
+                                    Graphs.NestedGraphs(n), Graphs.Bounded(n), Graphs.SeparateGroups(n), Graphs.Wrapped(n),
+                                    Graphs.Overwrite(n), Graphs.RecursiveGraph(n), Graphs.Branches(n), Graphs.SlidingCycle(n), Graphs.Churn(n, seed),
+                                    Stability.Projection(n), Stability.Unobserved(n), Stability.Provenance(n), Stability.Configuration(n),
+                                    Stability.Observe(n, seed), Stability.Window(n, seed), Stability.Ranges(n), Stability.Copies(n, seed), Stability.RuntimeLength(n), Stability.Changing(n, seed),
+                                    Stability.Packing(n), Stability.Overlap(n, seed), Stability.ResetChain(n), Reachability.Topology(n, seed), Reachability.Computed(n), Reachability.MixedRoots(n, seed), Reachability.NarrowLength(n), Reachability.SingleRoot(n, seed)
+                                ];
+                                public static int[] Stress(int n, uint seed) => [Stability.Window(n, seed), Stability.Observe(n, seed), Stability.Configuration(n), Stability.Changing(n, seed), Reachability.Topology(n, seed)];
+                            }
+                            """;
             CSharpCompilation compilation = CSharpCompilation.Create("OwnershipOracle",
                 [ CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[0])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[1])), CSharpSyntaxTree.ParseText(File.ReadAllText(inputs[2])), CSharpSyntaxTree.ParseText(oracle) ],
-                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new(OutputKind.DynamicallyLinkedLibrary));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
             Type type = System.Reflection.Assembly.Load(image.ToArray()).GetType("Oracle")!;
             Func<int, uint, int[]> reference = type.GetMethod("Run")!.CreateDelegate<Func<int, uint, int[]>>();
             Func<int, uint, int[]> stress = type.GetMethod("Stress")!.CreateDelegate<Func<int, uint, int[]>>();
-
+            
             string caller = PathInOutput("compare.c");
             File.WriteAllText(caller, """
-                #include <stdio.h>
-                #include <stdint.h>
-                #ifdef _WIN32
-                #include <windows.h>
-                #define WORKER DWORD WINAPI
-                #else
-                #include <pthread.h>
-                #define WORKER void *
-                #endif
-                extern int graphs(int), loop_scope(int), field_owner(int), snapshots(int), graph_loop(int), nested_graphs(int),
-                    bounded(int), separate_groups(int), wrapped(int), overwrite(int), recursive_graph(int), branches(int), sliding_cycle(int),
-                    churn(int,unsigned), projection(int), unobserved(int), provenance(int), configuration(int), observe(int,unsigned),
-                    window(int,unsigned), ranges(int), copies(int,unsigned), runtime_length(int), changing(int,unsigned), packing(int), overlap(int,unsigned), reset_chain(int),
-                    topology(int,unsigned), computed(int), mixed_roots(int,unsigned), narrow_length(int), single_root(int,unsigned);
-                static int results[4][5];
-                static WORKER run(void *arg) {
-                    int k = (int)(uintptr_t)arg, n = 500000 + k;
-                    results[k][0] = window(n, k);
-                    results[k][1] = observe(n, k);
-                    results[k][2] = configuration(n);
-                    results[k][3] = changing(n, k);
-                    results[k][4] = topology(n, k);
-                    return 0;
-                }
-                int main(void) {
-                    if (runtime_length(INT32_MIN)!=0 || runtime_length(INT32_MAX)!=-1 || runtime_length(256)!=32640) return 3;
-                    unsigned seed = 1847;
-                    for (int i = 0; i < 4096; ++i) {
-                        seed = seed * 1664525u + 1013904223u;
-                        int n = (int)((seed >> 8) % 562) - 50;
-                        int values[] = {graphs(n),loop_scope(n),field_owner(n),snapshots(n),graph_loop(n),nested_graphs(n),bounded(n),
-                            separate_groups(n),wrapped(n),overwrite(n),recursive_graph(n),branches(n),sliding_cycle(n),churn(n,seed),
-                            projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed),runtime_length(n),changing(n,seed),
-                            packing(n),overlap(n,seed),reset_chain(n),topology(n,seed),computed(n),mixed_roots(n,seed),narrow_length(n),single_root(n,seed)};
-                        for (size_t j = 0; j < sizeof(values)/sizeof(values[0]); ++j) printf("%d%c",values[j],j+1==sizeof(values)/sizeof(values[0])?'\n':' ');
-                    }
-                #ifdef _WIN32
-                    HANDLE threads[4];
-                    for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,run,(void*)i,0,NULL))) return 1;
-                    if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
-                    for (int i=0;i<4;i++) CloseHandle(threads[i]);
-                #else
-                    pthread_t threads[4];
-                    for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,run,(void*)i)) return 1;
-                    for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
-                #endif
-                    for (int i=0;i<4;i++) printf("%d %d %d %d %d\n", results[i][0],results[i][1],results[i][2],results[i][3],results[i][4]);
-                    if (computed(INT32_MAX)!=132385 || computed(INT32_MIN)!=100000) return 4;
-                    for (unsigned s=0;s<16;s++)
-                        for (int n=1;n<=255;n++) printf("%d\n",topology(n,s));
-                    return 0;
-                }
-                """);
+                                      #include <stdio.h>
+                                      #include <stdint.h>
+                                      #ifdef _WIN32
+                                      #include <windows.h>
+                                      #define WORKER DWORD WINAPI
+                                      #else
+                                      #include <pthread.h>
+                                      #define WORKER void *
+                                      #endif
+                                      extern int graphs(int), loop_scope(int), field_owner(int), snapshots(int), graph_loop(int), nested_graphs(int),
+                                          bounded(int), separate_groups(int), wrapped(int), overwrite(int), recursive_graph(int), branches(int), sliding_cycle(int),
+                                          churn(int,unsigned), projection(int), unobserved(int), provenance(int), configuration(int), observe(int,unsigned),
+                                          window(int,unsigned), ranges(int), copies(int,unsigned), runtime_length(int), changing(int,unsigned), packing(int), overlap(int,unsigned), reset_chain(int),
+                                          topology(int,unsigned), computed(int), mixed_roots(int,unsigned), narrow_length(int), single_root(int,unsigned);
+                                      static int results[4][5];
+                                      static WORKER run(void *arg) {
+                                          int k = (int)(uintptr_t)arg, n = 500000 + k;
+                                          results[k][0] = window(n, k);
+                                          results[k][1] = observe(n, k);
+                                          results[k][2] = configuration(n);
+                                          results[k][3] = changing(n, k);
+                                          results[k][4] = topology(n, k);
+                                          return 0;
+                                      }
+                                      int main(void) {
+                                          if (runtime_length(INT32_MIN)!=0 || runtime_length(INT32_MAX)!=-1 || runtime_length(256)!=32640) return 3;
+                                          unsigned seed = 1847;
+                                          for (int i = 0; i < 4096; ++i) {
+                                              seed = seed * 1664525u + 1013904223u;
+                                              int n = (int)((seed >> 8) % 562) - 50;
+                                              int values[] = {graphs(n),loop_scope(n),field_owner(n),snapshots(n),graph_loop(n),nested_graphs(n),bounded(n),
+                                                  separate_groups(n),wrapped(n),overwrite(n),recursive_graph(n),branches(n),sliding_cycle(n),churn(n,seed),
+                                                  projection(n),unobserved(n),provenance(n),configuration(n),observe(n,seed),window(n,seed),ranges(n),copies(n,seed),runtime_length(n),changing(n,seed),
+                                                  packing(n),overlap(n,seed),reset_chain(n),topology(n,seed),computed(n),mixed_roots(n,seed),narrow_length(n),single_root(n,seed)};
+                                              for (size_t j = 0; j < sizeof(values)/sizeof(values[0]); ++j) printf("%d%c",values[j],j+1==sizeof(values)/sizeof(values[0])?'\n':' ');
+                                          }
+                                      #ifdef _WIN32
+                                          HANDLE threads[4];
+                                          for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,run,(void*)i,0,NULL))) return 1;
+                                          if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
+                                          for (int i=0;i<4;i++) CloseHandle(threads[i]);
+                                      #else
+                                          pthread_t threads[4];
+                                          for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,run,(void*)i)) return 1;
+                                          for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
+                                      #endif
+                                          for (int i=0;i<4;i++) printf("%d %d %d %d %d\n", results[i][0],results[i][1],results[i][2],results[i][3],results[i][4]);
+                                          if (computed(INT32_MAX)!=132385 || computed(INT32_MIN)!=100000) return 4;
+                                          for (unsigned s=0;s<16;s++)
+                                              for (int n=1;n<=255;n++) printf("%d\n",topology(n,s));
+                                          return 0;
+                                      }
+                                      """);
             using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
             uint seed = 1847;
             for (int i = 0; i < 4096; i++) {
@@ -1244,13 +1264,13 @@ namespace Catalyst.CCSC.Tests {
                     if ((state & 2048) != 0) {
                         saved = 0;
                     }
-                    int expected = (contents[left] << 16) | (contents[right] << 8) | saved;
+                    int expected = contents[left] << 16 | contents[right] << 8 | saved;
                     Assert.AreEqual(expected.ToString(), rows.ReadLine(), $"{optimization}, seed={initial}, prefix={i}");
                 }
             }
             Assert.IsNull(rows.ReadLine());
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1333,27 +1353,29 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("heap.allocation.error", stream);
             Assert.AreEqual(IntPtr.Zero, module.FirstGlobal.Handle);
             string text = File.ReadAllText(ir);
-            foreach (string absent in new[] { "@malloc", "@HeapAlloc", "owners.", "region.counts", "atomic", "region.search", "region.root", "global_ctors" }) {
+            foreach (string absent in new[] {
+                "@malloc", "@HeapAlloc", "owners.", "region.counts", "atomic", "region.search", "region.root", "global_ctors"
+            }) {
                 Assert.DoesNotContain(absent, text);
             }
             string oracle = """
-                namespace CCSC {
-                    public sealed class NativeExportAttribute(string name) : System.Attribute {}
-                }
-                public static class HeapOracle {
-                    public static int[] Run(int n, uint seed) => [
-                        Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n),
-                        Heap.Sequence(n, (int)(seed % 3) - 1), Heap.Overlap(n), Heap.StreamPair(n), Heap.Batches(n, (int)(seed & 7)),
-                        Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed),
-                        Integration.Many(n, seed), Integration.Dag(n, seed), Integration.Graph(n, seed), Integration.Mixed(n, seed),
-                        Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed), Integration.VariableReplace(n, seed),
-                        Independent.Dynamic(n, seed), Heap.Varying(n, (int)(seed & 7)), Heap.Nested(n, (int)(seed % 3) - 1)
-                    ];
-                }
-                """;
+                            namespace CCSC {
+                                public sealed class NativeExportAttribute(string name) : System.Attribute {}
+                            }
+                            public static class HeapOracle {
+                                public static int[] Run(int n, uint seed) => [
+                                    Heap.Exact(n), Heap.Stream(n), Heap.Graph(n, seed), Heap.Recursive(n, 2), Heap.Both(n), Heap.Shared(n), Heap.Received(n),
+                                    Heap.Sequence(n, (int)(seed % 3) - 1), Heap.Overlap(n), Heap.StreamPair(n), Heap.Batches(n, (int)(seed & 7)),
+                                    Independent.Unique(n, seed), Independent.Shared(n, seed), Independent.Cycles(n, seed), Independent.Repeat(n), Independent.Branches(n, seed),
+                                    Integration.Many(n, seed), Integration.Dag(n, seed), Integration.Graph(n, seed), Integration.Mixed(n, seed),
+                                    Integration.Frame(n, seed), Integration.Replace(n, seed), Integration.Loops(n, seed), Integration.Nested(n, seed), Integration.Borrow(n, seed), Integration.VariableReplace(n, seed),
+                                    Independent.Dynamic(n, seed), Heap.Varying(n, (int)(seed & 7)), Heap.Nested(n, (int)(seed % 3) - 1)
+                                ];
+                            }
+                            """;
             CSharpCompilation compilation = CSharpCompilation.Create("HeapReference",
                 [ CSharpSyntaxTree.ParseText(File.ReadAllText(source)), CSharpSyntaxTree.ParseText(File.ReadAllText(independent)), CSharpSyntaxTree.ParseText(File.ReadAllText(integration)), CSharpSyntaxTree.ParseText(oracle) ],
-                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+                [ MetadataReference.CreateFromFile(typeof(object).Assembly.Location) ], new(OutputKind.DynamicallyLinkedLibrary));
             using MemoryStream image = new();
             Microsoft.CodeAnalysis.Emit.EmitResult emitted = compilation.Emit(image);
             Assert.IsTrue(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
@@ -1361,50 +1383,50 @@ namespace Catalyst.CCSC.Tests {
             Func<int, uint, int[]> reference = type.GetMethod("Run")!.CreateDelegate<Func<int, uint, int[]>>();
             string caller = PathInOutput("heap.c");
             File.WriteAllText(caller, """
-                #include <stdio.h>
-                #include <stdint.h>
-                #ifdef _WIN32
-                #include <windows.h>
-                #define WORKER DWORD WINAPI
-                #else
-                #include <pthread.h>
-                #define WORKER void *
-                #endif
-                extern int node_dynamic(int,unsigned), heap_varying(int,int), heap_nested(int,int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
-                extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
-                extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
-                extern int replace_variable(int,unsigned), many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
-                static unsigned sums[4], independent[4];
-                static WORKER work(void *arg) {
-                    int k = (int)(uintptr_t)arg;
-                    int n = 250000+k;
-                    independent[k] = (unsigned)node_unique(1000000,1)+(unsigned)node_shared(1000000,1847)+(unsigned)node_cycles(1000000,1847)+(unsigned)node_repeat(100000);
-                    independent[k] += (unsigned)many_layouts(250000,1847)+(unsigned)many_domains(250000,1847)+(unsigned)many_loops(250000,0);
-                    sums[k] = (unsigned)heap_exact(n) + (unsigned)heap_stream(n);
-                    return 0;
-                }
-                int main(void) {
-                    unsigned seed = 1847;
-                    for (int i=0;i<4096;i++) {
-                        seed = seed * 1664525u + 1013904223u;
-                        int n = (int)((seed >> 8) % 524) - 8;
-                        printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed),replace_variable(n,seed),node_dynamic(n,seed),heap_varying(n,(int)(seed&7)),heap_nested(n,(int)(seed%3)-1));
-                    }
-                #ifdef _WIN32
-                    HANDLE threads[4];
-                    for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,work,(void*)i,0,NULL))) return 1;
-                    if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
-                    for (int i=0;i<4;i++) CloseHandle(threads[i]);
-                #else
-                    pthread_t threads[4];
-                    for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,work,(void*)i)) return 1;
-                    for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
-                #endif
-                    for (unsigned i=1;i<4;i++) if (independent[i] != independent[0]) return 4;
-                    for (unsigned i=0;i<4;i++) if (sums[i] != (250000u+i)*(249999u+i)) return 3;
-                    return 0;
-                }
-                """);
+                                      #include <stdio.h>
+                                      #include <stdint.h>
+                                      #ifdef _WIN32
+                                      #include <windows.h>
+                                      #define WORKER DWORD WINAPI
+                                      #else
+                                      #include <pthread.h>
+                                      #define WORKER void *
+                                      #endif
+                                      extern int node_dynamic(int,unsigned), heap_varying(int,int), heap_nested(int,int), heap_sequence(int,int), heap_overlap(int), heap_stream_pair(int), heap_batches(int,int);
+                                      extern int heap_exact(int), heap_stream(int), heap_graph(int,unsigned), heap_recursive(int,int), heap_both(int), heap_shared(int), heap_received(int);
+                                      extern int node_unique(int,unsigned), node_shared(int,unsigned), node_cycles(int,unsigned), node_repeat(int), node_branch(int,unsigned);
+                                      extern int replace_variable(int,unsigned), many_sites(int,unsigned), many_edges(int,unsigned), many_layouts(int,unsigned), many_domains(int,unsigned), frame_root(int,unsigned), replace_owner(int,unsigned), many_loops(int,unsigned), nested_owner(int,unsigned), borrow_region(int,unsigned);
+                                      static unsigned sums[4], independent[4];
+                                      static WORKER work(void *arg) {
+                                          int k = (int)(uintptr_t)arg;
+                                          int n = 250000+k;
+                                          independent[k] = (unsigned)node_unique(1000000,1)+(unsigned)node_shared(1000000,1847)+(unsigned)node_cycles(1000000,1847)+(unsigned)node_repeat(100000);
+                                          independent[k] += (unsigned)many_layouts(250000,1847)+(unsigned)many_domains(250000,1847)+(unsigned)many_loops(250000,0);
+                                          sums[k] = (unsigned)heap_exact(n) + (unsigned)heap_stream(n);
+                                          return 0;
+                                      }
+                                      int main(void) {
+                                          unsigned seed = 1847;
+                                          for (int i=0;i<4096;i++) {
+                                              seed = seed * 1664525u + 1013904223u;
+                                              int n = (int)((seed >> 8) % 524) - 8;
+                                              printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",heap_exact(n),heap_stream(n),heap_graph(n,seed),heap_recursive(n,2),heap_both(n),heap_shared(n),heap_received(n),heap_sequence(n,(int)(seed%3)-1),heap_overlap(n),heap_stream_pair(n),heap_batches(n,(int)(seed&7)),node_unique(n,seed),node_shared(n,seed),node_cycles(n,seed),node_repeat(n),node_branch(n,seed),many_sites(n,seed),many_edges(n,seed),many_layouts(n,seed),many_domains(n,seed),frame_root(n,seed),replace_owner(n,seed),many_loops(n,seed),nested_owner(n,seed),borrow_region(n,seed),replace_variable(n,seed),node_dynamic(n,seed),heap_varying(n,(int)(seed&7)),heap_nested(n,(int)(seed%3)-1));
+                                          }
+                                      #ifdef _WIN32
+                                          HANDLE threads[4];
+                                          for (uintptr_t i=0;i<4;i++) if (!(threads[i]=CreateThread(NULL,0,work,(void*)i,0,NULL))) return 1;
+                                          if (WaitForMultipleObjects(4,threads,TRUE,INFINITE)!=WAIT_OBJECT_0) return 2;
+                                          for (int i=0;i<4;i++) CloseHandle(threads[i]);
+                                      #else
+                                          pthread_t threads[4];
+                                          for (uintptr_t i=0;i<4;i++) if (pthread_create(&threads[i],NULL,work,(void*)i)) return 1;
+                                          for (int i=0;i<4;i++) if (pthread_join(threads[i],NULL)) return 2;
+                                      #endif
+                                          for (unsigned i=1;i<4;i++) if (independent[i] != independent[0]) return 4;
+                                          for (unsigned i=0;i<4;i++) if (sums[i] != (250000u+i)*(249999u+i)) return 3;
+                                          return 0;
+                                      }
+                                      """);
             using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
             uint seed = 1847;
             for (int i = 0; i < 4096; i++) {
@@ -1414,7 +1436,7 @@ namespace Catalyst.CCSC.Tests {
             }
             Assert.IsNull(rows.ReadLine());
         }
-
+        
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1427,30 +1449,30 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ ProgramFile("HeapInput.cs"), optimization, "-o", obj ]));
             string caller = PathInOutput("input.c");
             File.WriteAllText(caller, """
-                #include <stdlib.h>
-                static int count, consumed, remaining;
-                extern void reverse_samples(void);
-                int read_sample(void) {
-                    if (consumed > count) abort();
-                    int index = consumed++;
-                    return index < count ? index ^ 1847 : -1;
-                }
-                void write_sample(int value) {
-                    if (consumed != count+1 || remaining == 0 || value != ((--remaining) ^ 1847)) abort();
-                }
-                int main(void) {
-                    for (int i=0;i<3;i++) {
-                        count = remaining = i == 0 ? 0 : i == 1 ? 1 : 1000000;
-                        consumed = 0;
-                        reverse_samples();
-                        if (consumed != count+1 || remaining != 0) return 1;
-                    }
-                    return 0;
-                }
-                """);
+                                      #include <stdlib.h>
+                                      static int count, consumed, remaining;
+                                      extern void reverse_samples(void);
+                                      int read_sample(void) {
+                                          if (consumed > count) abort();
+                                          int index = consumed++;
+                                          return index < count ? index ^ 1847 : -1;
+                                      }
+                                      void write_sample(int value) {
+                                          if (consumed != count+1 || remaining == 0 || value != ((--remaining) ^ 1847)) abort();
+                                      }
+                                      int main(void) {
+                                          for (int i=0;i<3;i++) {
+                                              count = remaining = i == 0 ? 0 : i == 1 ? 1 : 1000000;
+                                              consumed = 0;
+                                              reverse_samples();
+                                              if (consumed != count+1 || remaining != 0) return 1;
+                                          }
+                                          return 0;
+                                      }
+                                      """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         [DataRow(true, 8)]
         [DataRow(false, 4)]
@@ -1479,84 +1501,84 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("@HeapAlloc", text);
             }
         }
-
+        
         [TestMethod]
         public async Task ReleaseDeepSharedGraphIteratively() {
             string source = PathInOutput("deep.cs");
             string ir = PathInOutput("deep.ll");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "deep.obj" : "deep.o");
             File.WriteAllText(source, """
-                class Vertex { public Vertex Left, Right; public int Value; }
-                public class Tree {
-                    [CCSC.NativeExport("deep")]
-                    public static int Run(int n, int cut) {
-                        Vertex root = null;
-                        while (n-- > 0) {
-                            root = new Vertex { Left = root, Right = root, Value = n };
-                            if (n == cut) root = null;
-                        }
-                        if (root == null) return -1;
-                        Vertex child = root.Left;
-                        return child != null && child == root.Right ? child.Value : -2;
-                    }
-                }
-                """);
+                                      class Vertex { public Vertex Left, Right; public int Value; }
+                                      public class Tree {
+                                          [CCSC.NativeExport("deep")]
+                                          public static int Run(int n, int cut) {
+                                              Vertex root = null;
+                                              while (n-- > 0) {
+                                                  root = new Vertex { Left = root, Right = root, Value = n };
+                                                  if (n == cut) root = null;
+                                              }
+                                              if (root == null) return -1;
+                                              Vertex child = root.Left;
+                                              return child != null && child == root.Right ? child.Value : -2;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "-O0", "--emit-ir", ir, "-o", obj ]));
             string text = File.ReadAllText(ir);
             Assert.Contains("node.pending", text);
             Assert.DoesNotContain("trace.", text);
             string caller = PathInOutput("deep.c");
             File.WriteAllText(caller, """
-                extern int deep(int,int);
-                int main(void) {
-                    return deep(1000000,-1)!=1 || deep(1000000,0)!=-1 || deep(2,1)!=-2;
-                }
-                """);
+                                      extern int deep(int,int);
+                                      int main(void) {
+                                          return deep(1000000,-1)!=1 || deep(1000000,0)!=-1 || deep(2,1)!=-2;
+                                      }
+                                      """);
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task PositiveGuardStillRequiresDynamicStorage() {
             string source = PathInOutput("guarded.cs"), ir = PathInOutput("guarded.ll");
             File.WriteAllText(source, """
-                class Node { public Node Next; public int Value; }
-                public class Example {
-                    public static int Build(int n) {
-                        if (n <= 0) return 0;
-                        Node head = null;
-                        for (int i = 0; i < n; i++) head = new Node { Next = head, Value = i };
-                        int sum = 0;
-                        while (head != null) { sum += head.Value; head = head.Next; }
-                        return sum;
-                    }
-                }
-                """);
+                                      class Node { public Node Next; public int Value; }
+                                      public class Example {
+                                          public static int Build(int n) {
+                                              if (n <= 0) return 0;
+                                              Node head = null;
+                                              for (int i = 0; i < n; i++) head = new Node { Next = head, Value = i };
+                                              int sum = 0;
+                                              while (head != null) { sum += head.Value; head = head.Next; }
+                                              return sum;
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
             string text = File.ReadAllText(ir);
             Assert.Contains("call ptr @ccsc.heap.acquire", text);
             Assert.DoesNotContain("heap.used", text);
             Assert.DoesNotContain("region.objects", text);
         }
-
+        
         [TestMethod]
         public async Task DynamicFactoriesForwardAndDiscardRepeatedResults() {
             string source = PathInOutput("forward.cs");
             string ir = PathInOutput("forward.ll");
             File.WriteAllText(source, """
-                class C {
-                    C next;
-                    static C Build(int n) {
-                        C h = null;
-                        while (n-- > 0) h = new C { next = h };
-                        return h;
-                    }
-                    static C Forward(int n) => Build(n);
-                    [CCSC.NativeExport("discard")]
-                    static void Discard(int n) {
-                        while (n-- > 0) Forward(n);
-                    }
-                }
-                """);
+                                      class C {
+                                          C next;
+                                          static C Build(int n) {
+                                              C h = null;
+                                              while (n-- > 0) h = new C { next = h };
+                                              return h;
+                                          }
+                                          static C Forward(int n) => Build(n);
+                                          [CCSC.NativeExport("discard")]
+                                          static void Discard(int n) {
+                                              while (n-- > 0) Forward(n);
+                                          }
+                                      }
+                                      """);
             Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
             using LLVMContextRef context = LLVMContextRef.Create();
             using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
@@ -1565,7 +1587,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("@ccsc.heap.release", discard);
             Assert.DoesNotContain("node.", discard);
         }
-
+        
         [TestMethod]
         [DataRow(1, "i8")]
         [DataRow(253, "i8")]
@@ -1580,22 +1602,22 @@ namespace Catalyst.CCSC.Tests {
                 observe.Append($"if(a{i}!=null) sum+=a{i}.Value;");
             }
             File.WriteAllText(source, $$"""
-                class Node { public Node Next; public int Value; }
-                public class Demo {
-                    public static int Run(int n) {
-                        Node head=null;
-                        int sum=0;
-                        {{bindings}}
-                        while(n-->0) {
-                            head=new Node { Next=head, Value=n };
-                            {{retain}}
-                            if(head!=null && (n&1)==0) head=head.Next;
-                        }
-                        {{observe}}
-                        return sum;
-                    }
-                }
-                """);
+                                        class Node { public Node Next; public int Value; }
+                                        public class Demo {
+                                            public static int Run(int n) {
+                                                Node head=null;
+                                                int sum=0;
+                                                {{bindings}}
+                                                while(n-->0) {
+                                                    head=new Node { Next=head, Value=n };
+                                                    {{retain}}
+                                                    if(head!=null && (n&1)==0) head=head.Next;
+                                                }
+                                                {{observe}}
+                                                return sum;
+                                            }
+                                        }
+                                        """);
             Assert.AreEqual(0, await Program.Main([ source, "--ir-only", "-o", ir ]));
             string text = File.ReadAllText(ir);
             Assert.Contains("node.overflow", text);
@@ -1603,31 +1625,35 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("trace.", text);
             Assert.DoesNotContain("reuse.", text);
         }
-
+        
         [TestMethod]
         public async Task StorageSupportFollowsReachability() {
             string ir = PathInOutput("minimal.ll");
             string source = PathInOutput("unreachable.cs");
             File.WriteAllText(source, """
-                class Node { public Node Next; }
-                public class Demo {
-                    public static int Double(int n) => n+n;
-                    private static int Unused(int n) {
-                        Node head = null;
-                        while (n-- > 0) head = new Node { Next = head };
-                        return head == null ? 0 : 1;
-                    }
-                }
-                """);
-            foreach (string input in new[] { source, ProgramFile("PrimitiveControlFlow.cs"), ProgramFile("Objects.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs"), ProgramFile("OwnershipBench.cs") }) {
+                                      class Node { public Node Next; }
+                                      public class Demo {
+                                          public static int Double(int n) => n+n;
+                                          private static int Unused(int n) {
+                                              Node head = null;
+                                              while (n-- > 0) head = new Node { Next = head };
+                                              return head == null ? 0 : 1;
+                                          }
+                                      }
+                                      """);
+            foreach (string input in new[] {
+                source, ProgramFile("PrimitiveControlFlow.cs"), ProgramFile("Objects.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs"), ProgramFile("OwnershipBench.cs")
+            }) {
                 Assert.AreEqual(0, await Program.Main([ input, "--ir-only", "-o", ir ]));
                 string text = File.ReadAllText(ir);
-                foreach (string absent in new[] { "ccsc.heap.", "heap.head", "heap.limit", "heap.used", "heap.allocation", "global_ctors", "global_dtors", "@malloc", "@free", "@HeapAlloc" }) {
+                foreach (string absent in new[] {
+                    "ccsc.heap.", "heap.head", "heap.limit", "heap.used", "heap.allocation", "global_ctors", "global_dtors", "@malloc", "@free", "@HeapAlloc"
+                }) {
                     Assert.DoesNotContain(absent, text, input);
                 }
             }
         }
-
+        
         [TestMethod]
         public async Task ObservedGraphAndComputedExtent() {
             string ir = PathInOutput("reachable.ll");
@@ -1648,17 +1674,21 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(1, computed.Split("call i32").Length - 1);
             Assert.AreEqual(2, File.ReadAllText(ir).Split("region.objects = alloca { i32, ptr }, i32 %").Length - 1);
         }
-
+        
         [TestMethod]
         public async Task StabilizedStorageLayouts() {
             string ir = PathInOutput("stable.ll");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Stability.cs"), "--ir-only", "-o", ir ]));
-            foreach (int bits in new[] { 32, 64 }) {
+            foreach (int bits in new[] {
+                32, 64
+            }) {
                 using LLVMContextRef context = LLVMContextRef.Create();
                 using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
                 module.DataLayout = $"e-p:{bits}:{bits}-i64:{bits}";
                 Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
-                string Function(string name) => module.GetNamedFunction(name).PrintToString();
+                string Function(string name) {
+                    return module.GetNamedFunction(name).PrintToString();
+                }
                 Assert.DoesNotContain("getelementptr", Function("projection"));
                 Assert.Contains("select i1", Function("projection"));
                 Assert.DoesNotContain("object.", Function("unobserved"));
@@ -1684,7 +1714,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.AreEqual(6UL * (ulong) (bits / 8), module.DataLayoutObject.ABISizeOfType(array));
             }
         }
-
+        
         [TestMethod]
         [DataRow(63)]
         [DataRow(64)]
@@ -1712,21 +1742,25 @@ namespace Catalyst.CCSC.Tests {
             File.WriteAllText(caller, $"extern int check_slots(int); int main(void) {{return check_slots(4096)!={owners * (8191 - owners) / 2};}}");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task WindowsEntryTermination() {
             if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) {
                 Assert.Inconclusive("Requires a Windows x64 loader and linker.");
             }
             string source = PathInOutput("Entry.cs");
-            foreach (bool explicitExit in new[] { true, false }) {
+            foreach (bool explicitExit in new[] {
+                true, false
+            }) {
                 string exe = PathInOutput(explicitExit ? "exit.exe" : "return.exe");
                 string import = explicitExit ? "[CCSC.NativeImport(\"ExitProcess\")] static extern void Exit(uint code);" : "";
                 string body = explicitExit ? "Exit(37u);" : "";
                 File.WriteAllText(source, $"class Entry {{ {import} [CCSC.NativeExport(\"start\")] static void Start() {{ {body} }} }}");
-                string[] libraries = explicitExit ? [ "--lib", "kernel32.lib" ] : [];
+                string[] libraries = explicitExit ? [ "--lib", "kernel32.lib" ] : [ ];
                 Assert.AreEqual(0, await Program.Main([ source, "--exe", "--entry", "start", .. libraries, "-Oz", "-o", exe ]));
-                using System.Diagnostics.Process child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = false })!;
+                using System.Diagnostics.Process child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) {
+                    UseShellExecute = false
+                })!;
                 using System.Threading.CancellationTokenSource timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
                 try {
@@ -1745,7 +1779,7 @@ namespace Catalyst.CCSC.Tests {
                 }
             }
         }
-
+        
         [TestMethod]
         public async Task GraphStorageLiveness() {
             string ir = PathInOutput("graphs.ll");
@@ -1774,7 +1808,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("region.counts = alloca [4 x i8]", module.GetNamedFunction("graph_loop").PrintToString());
             Assert.DoesNotContain("region.objects", module.GetNamedFunction("snapshots").PrintToString());
         }
-
+        
         [TestMethod]
         public async Task ReadOnlyLoopOwnersPromoteToValues() {
             string ir = PathInOutput("bench.ll");
@@ -1789,7 +1823,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.IsTrue(module.TryRunPasses("default<O2>", default, options, out string error), error);
             Assert.DoesNotContain("alloca", shared.PrintToString());
         }
-
+        
         [TestMethod]
         [DataRow(255, 8)]
         [DataRow(256, 16)]
@@ -1817,12 +1851,14 @@ namespace Catalyst.CCSC.Tests {
             File.WriteAllText(caller, "extern int boundary(int); int main(void) { return boundary(0) != -1 || boundary(1000) != 999; }");
             await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
         }
-
+        
         [TestMethod]
         public async Task BoundedOwnershipIrAndLayout() {
             string ir = PathInOutput("lifetimes.ll");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("Lifetimes.cs"), "--ir-only", "-o", ir ]));
-            foreach (int bits in new[] { 32, 64 }) {
+            foreach (int bits in new[] {
+                32, 64
+            }) {
                 using LLVMContextRef context = LLVMContextRef.Create();
                 using LLVMModuleRef module = context.ParseIR(LLVMMemoryBufferRef.CreateWithContentsOfFile(ir));
                 Assert.IsTrue(module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
@@ -1861,7 +1897,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("alloca", module.GetNamedFunction("aliases").PrintToString());
             }
         }
-
+        
         [TestMethod]
         public async Task NativePointersAndAliasing() {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "memory.obj" : "memory.o");

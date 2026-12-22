@@ -114,7 +114,7 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
             if (method.ImplicitBase is { } parent && functions.ContainsKey(parent)) {
-                InvokeValues(parent, [], _this, default, SourceCompiler.Declaration(symbol));
+                InvokeValues(parent, [ ], _this, default, SourceCompiler.Declaration(symbol));
             }
             if (method.Delegation != null) {
                 Statement(method.Delegation);
@@ -328,7 +328,7 @@ namespace Catalyst.CCSC.Backend {
             ulong bits = Signed(kind) ? unchecked((ulong) Convert.ToInt64(value)) : Convert.ToUInt64(value);
             return LLVMValueRef.CreateConstInt(type, bits);
         }
-
+        
         private LLVMValueRef Expression(IOperation op) {
             if (op.ConstantValue is { HasValue: true, Value: null } && (op.Type == null || SourceCompiler.IsObject(op.Type))) {
                 return LLVMValueRef.CreateConstNull(Pointer);
@@ -422,9 +422,7 @@ namespace Catalyst.CCSC.Backend {
                     return OperatorCall(operation, unaryMethod, Expression(operation.Operand));
                 case IBinaryOperation { OperatorMethod: { } binaryMethod, IsChecked: false } operation:
                     LLVMValueRef firstOperand = Expression(operation.LeftOperand);
-                    return operation.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr
-                        ? ShortCircuit(operation, firstOperand)
-                        : OperatorCall(operation, binaryMethod, firstOperand, Expression(operation.RightOperand));
+                    return operation.OperatorKind is BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr ? ShortCircuit(operation, firstOperand) : OperatorCall(operation, binaryMethod, firstOperand, Expression(operation.RightOperand));
                 case IConversionOperation { IsImplicit: true, OperatorMethod: null } conversion when SourceCompiler.IsStruct(op.Type):
                     return Expression(conversion.Operand);
                 case IConversionOperation { IsImplicit: true, OperatorMethod: null, Operand: IConditionalOperation choice } when SourceCompiler.IsObject(op.Type):

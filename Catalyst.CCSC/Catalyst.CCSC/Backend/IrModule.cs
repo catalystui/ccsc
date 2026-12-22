@@ -98,7 +98,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                 }
                 return ir;
-
+                
                 void Verify() {
                     if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
                         throw new CompilationError($"error CCSC2002: Invalid LLVM IR: {error}");

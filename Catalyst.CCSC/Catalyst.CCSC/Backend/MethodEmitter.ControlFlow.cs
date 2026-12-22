@@ -99,7 +99,7 @@ namespace Catalyst.CCSC.Backend {
             builder.PositionAtEnd(end);
             ReleaseIteration(exiting: true);
             EndBindings(loop);
-
+            
             void ReleaseIteration(bool exiting = false) {
                 if (received == null) {
                     return;

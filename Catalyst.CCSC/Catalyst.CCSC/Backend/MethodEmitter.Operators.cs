@@ -17,7 +17,7 @@ namespace Catalyst.CCSC.Backend {
     internal sealed partial class MethodEmitter {
         
         internal bool UsesAtomics { get; private set; }
-
+        
         private unsafe LLVMValueRef Atomic(IInvocationOperation call) {
             UsesAtomics = true;
             IMethodSymbol method = call.TargetMethod;
@@ -28,7 +28,8 @@ namespace Catalyst.CCSC.Backend {
                 return LLVM.BuildFence(builder, order, 0, &name);
             }
             if (method.IsGenericMethod || method.Parameters.Length == 0 || !SourceCompiler.AtomicWord(method.Parameters[0].Type) ||
-                (access ? method.Name is not ("Read" or "Write") :
+                (access ?
+                    method.Name is not ("Read" or "Write") :
                     method.Name is not ("Add" or "Increment" or "Decrement" or "Exchange" or "CompareExchange" or "And" or "Or" or "Read"))) {
                 throw CompilationError.At(call.Syntax, $"Unsupported atomic overload '{method}'.");
             }
@@ -50,7 +51,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                     args[0] = cell;
                 } else if (value is IFieldReferenceOperation { Field.IsStatic: false } member && alignment <= 4 &&
-                    (SourceCompiler.IsObject(member.Instance?.Type) || member.Instance is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None })) {
+                           (SourceCompiler.IsObject(member.Instance?.Type) || member.Instance is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None })) {
                     args[0] = FieldAddress(member);
                 } else if (value is ILocalReferenceOperation { Local.RefKind: RefKind.None } or IParameterReferenceOperation { Parameter.RefKind: RefKind.None }) {
                     args[0] = Address(value);
@@ -81,7 +82,7 @@ namespace Catalyst.CCSC.Backend {
             LLVMValueRef old = LLVM.BuildAtomicRMW(builder, op, args[0], operand, order, 0);
             return op == LLVMAtomicRMWBinOpAdd ? builder.BuildAdd(old, operand) : old;
         }
-
+        
         private LLVMValueRef ConvertValue(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, SyntaxNode syntax) {
             if (from is IPointerTypeSymbol) {
                 return to is IPointerTypeSymbol ? value : builder.BuildPtrToInt(value, TypeOf(to, syntax));
@@ -106,9 +107,10 @@ namespace Catalyst.CCSC.Backend {
             return to.SpecialType == SpecialType.System_Double ? builder.BuildFPExt(value, type) : builder.BuildFPTrunc(value, type);
         }
         
-        private LLVMValueRef OperatorCall(IOperation site, IMethodSymbol method, params LLVMValueRef[] values) =>
-            InvokeOperator(site, method, values, NeedsResultStorage(method) ? Destination(site) : default);
-
+        private LLVMValueRef OperatorCall(IOperation site, IMethodSymbol method, params LLVMValueRef[] values) {
+            return InvokeOperator(site, method, values, NeedsResultStorage(method) ? Destination(site) : default);
+        }
+        
         private LLVMValueRef InvokeOperator(IOperation site, IMethodSymbol method, LLVMValueRef[] values, LLVMValueRef destination) {
             for (int i = 0; i < values.Length; i++) {
                 if (method.Parameters[i].RefKind != RefKind.None) {
@@ -119,7 +121,7 @@ namespace Catalyst.CCSC.Backend {
             }
             return InvokeValues(method, values, default, destination, site.Syntax);
         }
-
+        
         private LLVMValueRef Compound(ICompoundAssignmentOperation op) {
             if (op.OperatorMethod is { IsStatic: false } instance) {
                 LLVMValueRef receiver = Receiver(op.Target, instance);
@@ -142,11 +144,11 @@ namespace Catalyst.CCSC.Backend {
             int stage = 0;
             LLVMValueRef left = ConvertOperand(old, storageType, promoted, op.InConversion);
             LLVMValueRef right = Expression(op.Value);
-            LLVMValueRef result = op.OperatorMethod == null ? Binary(op.OperatorKind, left, right, promoted, op.Syntax) : Apply(symbol, [left, right]);
+            LLVMValueRef result = op.OperatorMethod == null ? Binary(op.OperatorKind, left, right, promoted, op.Syntax) : Apply(symbol, [ left, right ]);
             LLVMValueRef assigned = ConvertOperand(result, symbol.ReturnType, storageType, op.OutConversion);
             Write(target, assigned);
             return assigned;
-
+            
             LLVMValueRef Apply(IMethodSymbol method, LLVMValueRef[] arguments) {
                 LLVMValueRef destination = default;
                 if (NeedsResultStorage(method)) {
@@ -157,21 +159,21 @@ namespace Catalyst.CCSC.Backend {
                 }
                 return InvokeOperator(op, method, arguments, destination);
             }
-
+            
             LLVMValueRef ConvertOperand(LLVMValueRef value, ITypeSymbol from, ITypeSymbol to, CommonConversion conversion) {
                 if (conversion.MethodSymbol is not { } method) {
                     return ConvertValue(value, from, to, op.Syntax);
                 }
                 LLVMValueRef input = ConvertValue(value, from, method.Parameters[0].Type, op.Syntax);
-                LLVMValueRef converted = Apply(method, [input]);
+                LLVMValueRef converted = Apply(method, [ input ]);
                 return ConvertValue(converted, method.ReturnType, to, op.Syntax);
             }
         }
-
+        
         private LLVMValueRef Increment(IIncrementOrDecrementOperation op) {
             if (op.OperatorMethod is { IsStatic: false } instance) {
                 LLVMValueRef receiver = Receiver(op.Target, instance);
-                LLVMValueRef call = MemberCall(op, instance, [], receiver);
+                LLVMValueRef call = MemberCall(op, instance, [ ], receiver);
                 if (op.Type?.SpecialType == SpecialType.System_Void) {
                     return call;
                 }
@@ -192,7 +194,7 @@ namespace Catalyst.CCSC.Backend {
             Write(target, next);
             return op.IsPostfix ? old : next;
         }
-
+        
         private LLVMValueRef Binary(BinaryOperatorKind kind, LLVMValueRef left, LLVMValueRef right, ITypeSymbol operand, SyntaxNode syntax) {
             bool fp = Floating(operand.SpecialType);
             bool signed = Signed(operand.SpecialType);
