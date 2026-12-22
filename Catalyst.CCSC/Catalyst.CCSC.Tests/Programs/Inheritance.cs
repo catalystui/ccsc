@@ -1,101 +1,162 @@
 internal abstract class Operation {
+
     public int X;
+
     public abstract int Apply(int y);
+
     public virtual int Value { get => X; set => X = value; }
+
     public virtual int this[int i] { get => Value + i; set => Value = value - i; }
+
     public int Read(int y) => Apply(y);
+
     public int Hidden() => X;
+
 }
 
 internal class Addition : Operation {
+
     public int Y;
+
     public override int Apply(int y) => X + Y + y;
+
     public override int Value { get => base.Value + Y; set => base.Value = value + 1; }
+
     public new int Hidden() => Y;
+
 }
 
 internal sealed class Twice : Addition {
+
     public sealed override int Apply(int y) => base.Apply(y) * 2;
+
     public override int this[int i] { get => base[i] * 3; set => base[i] = value + 4; }
+
 }
 
 internal class Difference : Operation {
+
     public override int Apply(int y) => X - y;
+
 }
 
 internal abstract class Parent {
+
     protected int state = 11;
+
     public int Stamp;
+
     public int Field;
+
     protected Parent(int input) {
         Stamp = Observe();
         Field = input;
     }
+
     protected abstract int Observe();
+
     public int Original() => Field;
+
 }
 
 internal class Child : Parent {
+
     private int offset = 7;
+
     public new int Field;
+
     public Child(int x, int y) : this(x) { Field += y; }
+
     private Child(int x) : base(x + 1) { Field = x; }
+
     protected override int Observe() => state + offset + Field;
+
 }
 
 internal class Slot {
+
     public virtual int Number() => 1;
+
 }
 
 internal class HiddenSlot : Slot {
+
     public new virtual int Number() => 2;
+
 }
 
 internal class FinalSlot : HiddenSlot {
+
     public sealed override int Number() => 3;
+
 }
 
-internal sealed class Further : FinalSlot {}
+internal sealed class Further : FinalSlot { }
 
 internal struct View {
+
     public Operation Item;
+
 }
 
 internal sealed class Box {
+
     public int X;
+
 }
 
 internal abstract class Maker {
+
     public abstract Box Make(int n);
+
     public abstract Box Same(Box input);
+
     public abstract void Save(Box input);
+
     public Box Child;
+
 }
 
 internal sealed class Keep : Maker {
+
     public override Box Make(int n) => new Box { X = n };
+
     public override Box Same(Box input) => input;
+
     public override void Save(Box input) { Child = input; }
+
 }
 
 internal sealed class Ignore : Maker {
+
     public override Box Make(int n) => new Box { X = n + 1 };
+
     public override Box Same(Box input) => input;
-    public override void Save(Box input) {}
+
+    public override void Save(Box input) { }
+
 }
 
 internal class Seed {
+
     public int X;
+
     public Seed() { X = 7; }
+
     public virtual int Current { get; set; }
+
 }
 
 internal sealed class Seedling : Seed {
+
     public override int Current { get; set; }
+
 }
 
 public static class Inheritance {
+
     private static Box Pass(Maker m, int x) => m.Make(x);
+
     private static void Store(Maker m, Box input) => m.Save(input);
 
     public static int Implicit(int x, int y) {
@@ -134,6 +195,7 @@ public static class Inheritance {
     }
 
     private static int Invoke(Operation value, int x) => value.Apply(x);
+
     private static Operation Create(int x, int y) => x > y ? new Addition { X = x, Y = y } : new Difference { X = x };
 
     public static int Add(int x, int y) {
@@ -164,4 +226,5 @@ public static class Inheritance {
         Operation a = Create(x, y);
         return Invoke(a, y);
     }
+
 }

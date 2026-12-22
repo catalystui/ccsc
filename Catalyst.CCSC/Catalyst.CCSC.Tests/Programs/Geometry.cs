@@ -1,5 +1,7 @@
 internal readonly struct Point {
+
     public int X { get; }
+
     public int Y { get; }
 
     public Point(int x, int y) {
@@ -8,22 +10,35 @@ internal readonly struct Point {
     }
 
     public int this[int i] => i == 0 ? X : Y;
+
     public static Point operator +(Point a, Point b) => new(a.X + b.X, a.Y + b.Y);
+
     public static Point operator -(Point a, Point b) => new(a.X - b.X, a.Y - b.Y);
+
     public static Point operator -(Point a) => new(-a.X, -a.Y);
+
     public static Point operator ++(Point a) => a + new Point(1, 1);
+
     public static int operator *(Point a, Point b) => a.X * b.X + a.Y * b.Y;
+
     public int Cross(Point other) => X * other.Y - Y * other.X;
+
 }
 
 internal struct Step {
+
     public int Value;
+
     public void operator +=(int delta) => Value += delta;
+
     public void operator ++() => ++Value;
+
 }
 
 internal readonly struct Matrix {
+
     private readonly Point first;
+
     private readonly Point second;
 
     public Matrix(Point a, Point b) {
@@ -32,87 +47,135 @@ internal readonly struct Matrix {
     }
 
     public static Point operator *(Matrix m, Point p) => new(m.first * p, m.second * p);
+
     public int Determinant => first.Cross(second);
+
 }
 
 internal class Cell {
+
     private int value;
+
     public Cell(int n) => value = n;
+
     public ref int Slot => ref value;
+
     public ref int this[int unused] => ref Slot;
+
     public ref readonly int View => ref Slot;
+
     public static Cell Fresh => new(7);
+
 }
 
 internal class Snapshot {
+
     public Cell Value { get; }
+
     public Snapshot(int n) => Value = new Cell(n);
+
 }
 
 internal class Holder {
+
     public Cell Item { get; set; }
+
 }
 
 internal class Scratch {
+
     public int Value { get; set; }
+
 }
 
 internal struct Weight {
+
     public Cell Data;
+
     public Weight(int n) => Data = new Cell(n);
+
     public int Read() {
         Cell c = Data;
         return c == null ? 0 : c.View;
     }
+
     public static Change operator +(Weight a, int b) => new(a.Read() + b);
+
     public static implicit operator Weight(Change c) => new(c.Read() ^ 7);
+
 }
 
 internal struct Change {
+
     private Cell data;
+
     public Change(int n) => data = new Cell(n);
+
     public int Read() {
         Cell c = data;
         return c == null ? 0 : c.View;
     }
+
 }
 
 internal class ScaleBox {
+
     public Weight Value { get; set; }
+
 }
 
 internal struct Scale {
+
     public Weight Value { get; set; }
+
     public Weight this[int index] {
         get => Value;
         set => Value = value;
     }
+
 }
 
 internal readonly struct Real {
+
     public double Value { get; }
+
     public Real(double value) => Value = value;
+
     public static Real operator +(Real a, Real b) => new(a.Value + b.Value);
+
     public static Real operator *(Real a, Real b) => new(a.Value * b.Value);
+
     public static Real operator /(Real a, Real b) => new(a.Value / b.Value);
+
     public static Real operator %(Real a, Real b) => new(a.Value % b.Value);
+
 }
 
 internal readonly struct FloatPair {
+
     public float A { get; }
+
     public float B { get; }
+
     public FloatPair(float a, float b) {
         A = a;
         B = b;
     }
+
     public float Ratio => A / B;
+
     public float Residual => A % B;
+
     public float Norm => A * A + B * B;
+
 }
 
 public static class Geometry {
+
     public static int Dot(int x, int y) => new Point(x, y) * new Point(y, x);
+
     public static int Cross(int x, int y) => new Point(x, y).Cross(new Point(y, x));
+
     public static int Distance(int x, int y) {
         Point delta = new Point(x, y) - new Point(3, 5);
         return delta * delta;
@@ -151,7 +214,9 @@ public static class Geometry {
     }
 
     private static ref int Forward(Cell c) => ref c[0];
+
     private static ref int Again(Cell c) => ref Forward(c);
+
     public static int Borrow(int x, int y) {
         Cell c = new(x);
         ref int n = ref Again(c);
@@ -245,10 +310,17 @@ public static class Geometry {
     }
 
     public static double Divide(double x, double y) => (new Real(x) / new Real(y)).Value;
+
     public static double Residue(double x, double y) => (new Real(x) % new Real(y)).Value;
+
     public static double ProductSum(double x, double y) => (new Real(x) * new Real(y) + new Real(x)).Value;
+
     public static double Compare(double x, double y) => new Real(x).Value < new Real(y).Value ? x : y;
+
     public static float Ratio(float x, float y) => new FloatPair(x, y).Ratio;
+
     public static float Residual(float x, float y) => new FloatPair(x, y).Residual;
+
     public static float Norm(float x, float y) => new FloatPair(x, y).Norm;
+
 }

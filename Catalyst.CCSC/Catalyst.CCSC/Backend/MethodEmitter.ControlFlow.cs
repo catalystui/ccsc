@@ -8,21 +8,21 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Operations;
 
 namespace Catalyst.CCSC.Backend {
-    
+
     internal sealed partial class MethodEmitter {
-        
-        private readonly Dictionary<ILabelSymbol, LLVMBasicBlockRef> loopTargets = new(SymbolEqualityComparer.Default);
-        
+
+        private readonly Dictionary<ILabelSymbol, LLVMBasicBlockRef> _loopTargets = new(SymbolEqualityComparer.Default);
+
         private LLVMBasicBlockRef Block(string name) {
-            return context.AppendBasicBlock(function, name);
+            return context.AppendBasicBlock(_function, name);
         }
-        
+
         private void FallThrough(LLVMBasicBlockRef destination) {
             if (builder.InsertBlock.Terminator.Handle == 0) {
                 builder.BuildBr(destination);
             }
         }
-        
+
         private void EmitIf(IConditionalOperation statement) {
             LLVMValueRef condition = Expression(statement.Condition);
             LLVMBasicBlockRef thenBlock = Block("if.then");
@@ -39,7 +39,7 @@ namespace Catalyst.CCSC.Backend {
             }
             builder.PositionAtEnd(end);
         }
-        
+
         private void EmitLoop(ILoopOperation loop, IOperation? condition) {
             // A computed bound is available here, after its source evaluation.
             // Only outermost loops have a single-entry acquisition point.
@@ -54,9 +54,9 @@ namespace Catalyst.CCSC.Backend {
             bool releaseStep = received?.Exists(call => !_plan.ReusableResults.Contains(call)) == true;
             LLVMBasicBlockRef step = loop is IForLoopOperation ? Block("for.step") : releaseStep ? Block("loop.release") : test;
             LLVMBasicBlockRef end = Block("loop.end");
-            loopTargets.Add(loop.ContinueLabel, step);
-            loopTargets.Add(loop.ExitLabel, end);
-            
+            _loopTargets.Add(loop.ContinueLabel, step);
+            _loopTargets.Add(loop.ExitLabel, end);
+
             builder.BuildBr(test);
             builder.PositionAtEnd(test);
             foreach (ObjectPlan.IndependentDomain domain in _plan.Domains) {
@@ -99,7 +99,7 @@ namespace Catalyst.CCSC.Backend {
             builder.PositionAtEnd(end);
             ReleaseIteration(exiting: true);
             EndBindings(loop);
-            
+
             void ReleaseIteration(bool exiting = false) {
                 if (received == null) {
                     return;
@@ -115,10 +115,10 @@ namespace Catalyst.CCSC.Backend {
                     Store(LLVMValueRef.CreateConstNull(Pointer), owner);
                 }
             }
-            loopTargets.Remove(loop.ContinueLabel);
-            loopTargets.Remove(loop.ExitLabel);
+            _loopTargets.Remove(loop.ContinueLabel);
+            _loopTargets.Remove(loop.ExitLabel);
         }
-        
+
         private LLVMValueRef ShortCircuit(IBinaryOperation binary, LLVMValueRef left) {
             LLVMBasicBlockRef start = builder.InsertBlock;
             LLVMBasicBlockRef rhs = Block("logical.rhs");
@@ -142,7 +142,7 @@ namespace Catalyst.CCSC.Backend {
             result.AddIncoming([ left, right ], [ start, rhsEnd ], 2);
             return result;
         }
-        
+
         private LLVMValueRef ConditionalValue(IConditionalOperation op) {
             LLVMBasicBlockRef yes = Block("cond.true"), no = Block("cond.false"), end = Block("cond.end");
             LLVMValueRef condition = Expression(op.Condition);
@@ -163,7 +163,7 @@ namespace Catalyst.CCSC.Backend {
             result.AddIncoming([ first, second ], [ firstEnd, secondEnd ], 2);
             return result;
         }
-        
+
     }
-    
+
 }

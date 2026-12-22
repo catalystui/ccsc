@@ -1,7 +1,9 @@
 #nullable enable
 
 internal sealed class EntryNode {
+
     public int Value;
+
     public EntryNode? Next;
 
     public int Change(int delta) {
@@ -11,34 +13,48 @@ internal sealed class EntryNode {
         }
         return Value;
     }
+
 }
 
 internal sealed class Tiny {
+
     public byte Value;
+
 }
 
 internal sealed class Wide {
+
     public long Value;
+
 }
 
 internal sealed class Handle {
+
     public EntryNode? Child;
+
 }
 
 internal sealed class Config {
+
     public readonly int Code;
+
     public readonly Config? Parent;
 
     public Config(int code, Config? parent) {
         Code = code;
         Parent = parent;
     }
+
 }
 
 public static class Stability {
+
     private static readonly Config Root = new Config(37, null);
+
     private static readonly Config Alias = Root;
+
     private static readonly Config Linked = new Config(11, Alias);
+
     private static readonly Config Separate = new Config(37, null);
 
     private static int Project(EntryNode item, int x) => item.Value * 3 + x;
@@ -82,6 +98,7 @@ public static class Stability {
     }
 
     private static EntryNode? Child(EntryNode root) => root.Next;
+
     private static EntryNode? Leaf(EntryNode root) {
         EntryNode? child = Child(root);
         return child == null ? null : Child(child);
@@ -311,4 +328,5 @@ public static class Stability {
         }
         return (a == null ? 1 : a.Value) + (c == null ? 3 : c.Value);
     }
+
 }

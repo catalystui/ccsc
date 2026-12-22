@@ -9,9 +9,9 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-    
+
     internal static class NativeCaller {
-        
+
         internal static async Task<string> LinkAndRun(string directory, string? caller, string obj, CancellationToken token) {
             string exe = Path.Combine(directory, OperatingSystem.IsWindows() ? "caller.exe" : "caller");
             string? configuredCompiler = Environment.GetEnvironmentVariable("CC");
@@ -29,7 +29,7 @@ namespace Catalyst.CCSC.Tests {
             ProcessStartInfo execute = Command(exe);
             execute.RedirectStandardOutput = true;
             return await Run(execute);
-            
+
             async Task CompileWithVisualStudio() {
                 string vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                     "Microsoft Visual Studio", "Installer", "vswhere.exe");
@@ -52,7 +52,7 @@ namespace Catalyst.CCSC.Tests {
                 shell.Arguments = $"/d /v:off /s /c \"\"%CCSC_DEV_CMD%\" -no_logo -arch={arch} && cl /nologo {source}\"%CCSC_OBJECT%\" /Fe\"%CCSC_EXE%\" {string.Join(' ', crt)}\"";
                 await Run(shell);
             }
-            
+
             ProcessStartInfo Command(string program, params string[] args) {
                 ProcessStartInfo start = new(program) {
                     WorkingDirectory = directory, UseShellExecute = false
@@ -62,7 +62,7 @@ namespace Catalyst.CCSC.Tests {
                 }
                 return start;
             }
-            
+
             async Task<string> Run(ProcessStartInfo start) {
                 using Process process = Process.Start(start)!;
                 Task<string>? output = start.RedirectStandardOutput ? process.StandardOutput.ReadToEndAsync() : null;
@@ -80,7 +80,7 @@ namespace Catalyst.CCSC.Tests {
                 return output == null ? "" : await output;
             }
         }
-        
+
     }
-    
+
 }

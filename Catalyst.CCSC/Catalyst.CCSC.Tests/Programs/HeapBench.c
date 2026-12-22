@@ -234,14 +234,14 @@ int main(void)
 {
 
 #ifdef INTEGRATION
-int (*cases[])(int, unsigned) = {many_sites, 
+int (*cases[])(int, unsigned) = {many_sites,
 #ifndef REFERENCE_C
 many_edges, many_layouts, many_domains, frame_root, replace_owner, many_loops, nested_owner, borrow_region
 #endif
 };
 const char* names[] = {"sites", "edges", "layouts", "domains", "frame", "replace", "loops", "nested", "borrow"};
 #else
-int (*cases[])(int, unsigned) = {node_unique, 
+int (*cases[])(int, unsigned) = {node_unique,
 #ifndef REFERENCE_C
 node_shared, node_cycles
 #endif

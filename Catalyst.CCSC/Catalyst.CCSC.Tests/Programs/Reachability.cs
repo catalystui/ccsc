@@ -1,19 +1,27 @@
 #nullable enable
 
 internal sealed class PairNode {
+
     public int Value;
+
     public PairNode? Peer;
+
 }
 
 internal sealed class Bucket {
+
     public PairNode? Item;
+
 }
 
 internal sealed class Anchor {
+
     public Bucket? Child;
+
 }
 
 public static class Reachability {
+
     private static void Redirect(Anchor root, Bucket next) {
         root.Child = next;
     }
@@ -162,4 +170,5 @@ public static class Reachability {
         }
         return total;
     }
+
 }

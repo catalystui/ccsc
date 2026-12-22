@@ -1,45 +1,60 @@
 sealed class Point {
+
     public int X, Y;
 
     public Point(int x, int y) {
         X = x;
         Y = y;
     }
+
 }
 
 struct Pair {
+
     public int X, Y;
+
 }
 
 class Counter {
+
     public int Value;
 
     public void Increment() {
         Value++;
     }
+
 }
 
 class Empty { }
 
 class Snapshot {
+
     public int Value;
 
     public Snapshot(ref int value) {
         Value = value;
     }
+
 }
 
 class Envelope {
+
     public Counter Child;
+
 }
 
 struct Holder {
+
     public Counter Item;
+
 }
 
 sealed class Record {
+
     public Pair Data;
+
     public int Trace = 1;
+
     public int Extra { get; set; }
 
     public Record(int n) {
@@ -56,9 +71,11 @@ sealed class Record {
         get => Data.X + i;
         set => Data.X = value - i;
     }
+
 }
 
 public static class Classes {
+
     private static int Read(Point p) {
         if (p == null) {
             return 0;
@@ -125,6 +142,7 @@ public static class Classes {
     }
 
     static Point Create(int x, int y) => new Point(x, y);
+
     static Point Forward(int x, int y) => Create(x, y);
 
     public static int Factory(int x, int y) {
@@ -166,4 +184,5 @@ public static class Classes {
         }
         return total;
     }
+
 }

@@ -1,5 +1,6 @@
 // Keep the batch boundary scalar. Each lane contributes to the checksum.
 public static class MathKernels {
+
     public static double Move2(int count, int seed) {
         double sum = 0;
         for (int i = 0; i < count; i++) {
@@ -34,4 +35,5 @@ public static class MathKernels {
         }
         return sum;
     }
+
 }

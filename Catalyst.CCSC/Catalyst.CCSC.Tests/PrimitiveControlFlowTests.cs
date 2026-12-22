@@ -5,29 +5,31 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-    
+
     [TestClass]
     public sealed class PrimitiveControlFlowTests {
-        
+
         public TestContext TestContext { get; set; } = null!;
-        private DirectoryInfo output = null!;
+
+        private DirectoryInfo _output = null!;
+
         private string Source => Path.Combine(AppContext.BaseDirectory, "Programs", "PrimitiveControlFlow.cs");
-        
+
         [TestInitialize]
         public void Prepare() {
-            output = Directory.CreateTempSubdirectory();
+            _output = Directory.CreateTempSubdirectory();
         }
-        
+
         [TestCleanup]
         public void CleanUp() {
-            output.Delete(true);
+            _output.Delete(true);
         }
-        
+
         [TestMethod]
         public async Task PortableIrMatchesObjectSidecarAndAllocatesInEntry() {
-            string portable = Path.Combine(output.FullName, "portable.ll");
-            string sidecar = Path.Combine(output.FullName, "object.ll");
-            string obj = Path.Combine(output.FullName, "program.o");
+            string portable = Path.Combine(_output.FullName, "portable.ll");
+            string sidecar = Path.Combine(_output.FullName, "object.ll");
+            string obj = Path.Combine(_output.FullName, "program.o");
             Assert.AreEqual(0, await Program.Main([ Source, "--ir-only", "-o", portable ]));
             Assert.AreEqual(0, await Program.Main([ Source, "--emit-ir", sidecar, "-o", obj ]));
             string ir = await File.ReadAllTextAsync(portable, TestContext.CancellationToken);
@@ -45,7 +47,7 @@ namespace Catalyst.CCSC.Tests {
                 }
             }
         }
-        
+
         [TestMethod]
         [DataRow("if (x) return 1; return 0;", "CS0029")]
         [DataRow("return (x && true);", "CS0019")]
@@ -60,7 +62,7 @@ namespace Catalyst.CCSC.Tests {
         [DataRow("checked { x *= 2; } return x;", "CCSC1001")]
         [DoNotParallelize]
         public async Task RejectsInvalidOperations(string body, string code) {
-            string input = Path.Combine(output.FullName, "Invalid.cs");
+            string input = Path.Combine(_output.FullName, "Invalid.cs");
             await File.WriteAllTextAsync(input, $"class Invalid {{ static int F(int x) {{ {body} }} }}", TestContext.CancellationToken);
             TextWriter previous = Console.Error;
             using StringWriter errors = new();
@@ -73,12 +75,12 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(code, errors.ToString());
             Assert.IsFalse(File.Exists(Path.ChangeExtension(input, ".ll")));
         }
-        
+
         [TestMethod]
         public async Task NativeOperatorsAndLoops() {
-            string obj = Path.Combine(output.FullName, OperatingSystem.IsWindows() ? "program.obj" : "program.o");
+            string obj = Path.Combine(_output.FullName, OperatingSystem.IsWindows() ? "program.obj" : "program.o");
             Assert.AreEqual(0, await Program.Main([ Source, "-o", obj ]));
-            string caller = Path.Combine(output.FullName, "caller.c");
+            string caller = Path.Combine(_output.FullName, "caller.c");
             await File.WriteAllTextAsync(caller, """
                                                  #include <stdint.h>
                                                  #include <stdbool.h>
@@ -115,9 +117,9 @@ namespace Catalyst.CCSC.Tests {
                                                      return 0;
                                                  }
                                                  """, TestContext.CancellationToken);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
     }
-    
+
 }

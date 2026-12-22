@@ -1,12 +1,17 @@
 #nullable enable
 
 internal sealed class HeapNode {
+
     public long Value;
+
     public HeapNode? Next;
+
     public HeapNode? Back;
+
 }
 
 public static class Heap {
+
     private static int Sum(HeapNode? current) {
         int sum = 0;
         while (current != null) {
@@ -221,4 +226,5 @@ public static class Heap {
         }
         return second.Back == first ? Sum(second) + Sum(first) : -1;
     }
+
 }

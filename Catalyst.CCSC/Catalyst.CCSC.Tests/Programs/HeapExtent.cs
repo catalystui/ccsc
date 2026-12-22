@@ -1,12 +1,17 @@
 #nullable enable
 
 public sealed class Item {
+
     public long Value;
+
     public Item? Next;
+
     public Item? Other;
+
 }
 
 internal static class Extent {
+
     [CCSC.NativeExport("heap_exact")]
     internal static int Exact(int n) {
         Item? head = null;
@@ -20,4 +25,5 @@ internal static class Extent {
         }
         return sum;
     }
+
 }

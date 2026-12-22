@@ -1,30 +1,52 @@
 using System.Threading;
+
 interface IWork {
+
     void Run();
     void Sync();
+
 }
+
 abstract class Work : IWork {
+
     public int X;
+
     public abstract void Run();
+
     public abstract void Sync();
+
 }
+
 sealed class First : Work {
+
     public override void Run() { X += 3; }
+
     public override void Sync() { lock (this) { X += 3; } }
+
 }
+
 sealed class Second : Work {
+
     public override void Run() { X += 7; }
+
     public override void Sync() { lock (this) { X += 7; } }
+
 }
+
 sealed class Worker<T> {
+
     public T Value;
+
     public T Saved;
+
     public void Copy() {
         Saved = Value;
     }
+
 }
 
 public static class VirtualWorkers {
+
     public static int GenericCapture(int n) {
         Worker<int> worker = new Worker<int> { Value = n };
         Thread t = new(worker.Copy);
@@ -64,6 +86,7 @@ public static class VirtualWorkers {
         t.Join();
         return saved.X + w.X * 10;
     }
+
     public static int InterfaceMonitor(int n) {
         Work saved = n > 0 ? new First() : new Second();
         IWork alias = saved;
@@ -88,4 +111,5 @@ public static class VirtualWorkers {
         saved.Sync();
         return w.X;
     }
+
 }

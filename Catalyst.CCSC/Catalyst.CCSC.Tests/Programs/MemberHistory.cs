@@ -1,11 +1,15 @@
 #nullable enable
 
 internal class Sample {
+
     public int Value;
+
     public Sample? Next;
+
 }
 
 internal readonly struct Series {
+
     public Sample? this[int n] => Build(n);
 
     private static Sample? Build(int n) {
@@ -15,9 +19,11 @@ internal readonly struct Series {
         }
         return head;
     }
+
 }
 
 public static class MemberHistory {
+
     public static int HistorySum(int n) {
         Series series = default;
         Sample? sample = series[n];
@@ -28,4 +34,5 @@ public static class MemberHistory {
         }
         return total;
     }
+
 }

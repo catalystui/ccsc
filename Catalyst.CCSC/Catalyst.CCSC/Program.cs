@@ -10,51 +10,51 @@ using Catalyst.CCSC.Backend;
 using Catalyst.CCSC.Frontend;
 
 namespace Catalyst.CCSC {
-    
+
     /// <summary>
     /// The main entry point for the Catalyst C# Compiler (ccsc).
     /// </summary>
     public static class Program {
-        
+
         private static readonly Argument<string[]> _source = new("source") {
             Description = "C# source files to compile together.", Arity = ArgumentArity.ZeroOrMore
         };
-        
+
         private static readonly Option<string?> _output = new("--output", "-o") {
             Description = "Output path for the executable, native object or, with --ir-only, the LLVM IR."
         };
-        
+
         private static readonly Option<string?> _emitIr = new("--emit-ir") {
             Description = "Also write LLVM IR to this path."
         };
-        
+
         private static readonly Option<string?> _arch = new("--arch") {
             Description = "Object architecture (host or x64). Defaults to host."
         };
-        
+
         private static readonly Option<bool> _exe = new("--exe") {
             Description = "Link a CRT-free Windows x64 console executable."
         };
-        
+
         private static readonly Option<string?> _entry = new("--entry") {
             Description = "Exported parameterless void entry point for --exe."
         };
-        
+
         private static readonly Option<string[]> _libs = new("--lib") {
             Description = "Native import library for --exe (repeatable).", Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false
         };
-        
+
         private static readonly Option<bool>[] _levels = new[] {
                 "O0", "O1", "O2", "O3", "Os", "Oz"
             }
             .Select(level => new Option<bool>("-" + level) {
                 Description = $"Use the LLVM {level} optimization pipeline for native output."
             }).ToArray();
-        
+
         private static readonly Option<bool> _irOnly = new("--ir-only") {
             Description = "Write verified LLVM IR without generating a native object."
         };
-        
+
         /// <summary>
         /// The main entry point for the Catalyst C# Compiler (ccsc).
         /// </summary>
@@ -76,7 +76,7 @@ namespace Catalyst.CCSC {
             rootCommand.SetAction(RunRootCommandAsync);
             return await rootCommand.Parse(args).InvokeAsync();
         }
-        
+
         /// <summary>
         /// Compiles a source file to verified LLVM IR or a host-native object.
         /// </summary>
@@ -84,14 +84,14 @@ namespace Catalyst.CCSC {
         /// <param name="cancellationToken">The token for cancelling the command.</param>
         /// <returns>The command exit code.</returns>
         private static async Task<int> RunRootCommandAsync(ParseResult parseResult, CancellationToken cancellationToken) {
-            string[] sources = parseResult.GetValue(_source) ?? [ ];
+            string[] sources = parseResult.GetValue(_source) ?? [];
             string? ir = parseResult.GetValue(_emitIr);
             string? output = parseResult.GetValue(_output);
             string? arch = parseResult.GetValue(_arch);
             bool irOnly = parseResult.GetValue(_irOnly);
             bool exe = parseResult.GetValue(_exe);
             string? entry = parseResult.GetValue(_entry);
-            string[] libs = parseResult.GetValue(_libs) ?? [ ];
+            string[] libs = parseResult.GetValue(_libs) ?? [];
             Option<bool>[] selected = _levels.Where(o => parseResult.GetValue(o)).ToArray();
             TextWriter diagnostics = parseResult.InvocationConfiguration.Error;
             if (sources.Length == 0 && output == null && ir == null && arch == null && !irOnly && !exe && entry == null && libs.Length == 0 && selected.Length == 0) {
@@ -139,7 +139,7 @@ namespace Catalyst.CCSC {
                 if (output != null && inputs.Contains(output) || ir != null && inputs.Contains(ir) || paths.Equals(ir, output)) {
                     throw new CompilationError("error CCSC0002: Source, object and IR paths must be distinct.");
                 }
-                List<(string Path, string Text)> files = [ ];
+                List<(string Path, string Text)> files = [];
                 foreach (string input in sources) {
                     files.Add((input, await File.ReadAllTextAsync(input, cancellationToken)));
                 }
@@ -173,7 +173,7 @@ namespace Catalyst.CCSC {
             }
             return 1;
         }
-        
+
         private static void WriteOutput(string path, Action<string> write) {
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try {
@@ -183,7 +183,7 @@ namespace Catalyst.CCSC {
                 File.Delete(temp);
             }
         }
-        
+
     }
-    
+
 }

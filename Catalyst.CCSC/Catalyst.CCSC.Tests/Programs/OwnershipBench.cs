@@ -1,12 +1,17 @@
 #nullable enable
 
 internal sealed class Sample {
+
     public int Value;
+
     public Sample? Next;
+
 }
 
 public static class OwnershipBench {
+
     private static int Read(Sample item) => item.Value;
+
     private static Sample Make(int value) => new Sample { Value = value };
 
     [CCSC.NativeExport("bench_primitive")]
@@ -123,4 +128,5 @@ public static class OwnershipBench {
         }
         return first ^ second;
     }
+
 }

@@ -1,25 +1,36 @@
 interface ITransform {
+
     float Apply(float value);
+
 }
 
 interface IScale {
+
     float Factor { get; }
+
 }
 
 sealed class Forward : ITransform, IScale {
+
     public float Factor => 0.125f;
     float ITransform.Apply(float value) => value * Factor;
+
 }
 
 sealed class Reverse : ITransform {
+
     public float Apply(float value) => value * -0.125f;
+
 }
 
 interface IColor {
+
     float Blend(float t);
+
 }
 
 sealed class Color : IColor {
+
     public float Blend(float t) {
         float r = 1 - t;
         float g = 0.5f * t;
@@ -27,9 +38,11 @@ sealed class Color : IColor {
         float a = 1 - t;
         return r + 2 * g + 3 * b + 4 * a;
     }
+
 }
 
 public static class InterfaceMath {
+
     private static ITransform Select(bool forward) => forward ? new Forward() : new Reverse();
 
     public static double Transform(int count, int seed) {
@@ -52,4 +65,5 @@ public static class InterfaceMath {
         }
         return sum;
     }
+
 }

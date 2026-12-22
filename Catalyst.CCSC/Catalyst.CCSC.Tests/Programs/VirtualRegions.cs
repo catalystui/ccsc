@@ -1,14 +1,25 @@
 class Cell {
+
     public Cell Next;
+
     public int Value;
+
 }
+
 interface ICreator {
+
     Cell Build(int n);
+
 }
+
 abstract class Creator : ICreator {
+
     public abstract Cell Build(int n);
+
 }
+
 class Up : Creator {
+
     public override Cell Build(int n) {
         Cell h = null;
         while (n-- > 0) {
@@ -16,8 +27,11 @@ class Up : Creator {
         }
         return h;
     }
+
 }
+
 class Down : Creator {
+
     public override Cell Build(int n) {
         Cell h = null;
         while (n-- > 0) {
@@ -25,13 +39,19 @@ class Down : Creator {
         }
         return h;
     }
+
 }
+
 class Link<T> {
+
     public T Item;
+
     public Link<T> Next;
+
 }
 
 public static class VirtualRegions {
+
     private static Link<T> Make<T>(int n, T item) {
         Link<T> first = null;
         while (n-- > 0) {
@@ -71,4 +91,5 @@ public static class VirtualRegions {
         }
         return total;
     }
+
 }

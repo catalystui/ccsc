@@ -20,7 +20,7 @@ public static class LocalAssignments {
     }
 
     public static int Narrow(int x) {
-        short narrow = (short)x;
+        short narrow = (short) x;
         int wide = narrow;
         return wide;
     }

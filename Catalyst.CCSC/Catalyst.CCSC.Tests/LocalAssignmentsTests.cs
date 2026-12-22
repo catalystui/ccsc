@@ -5,25 +5,27 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-    
+
     [TestClass]
     public sealed class LocalAssignmentsTests {
-        
+
         public TestContext TestContext { get; set; } = null!;
-        private DirectoryInfo output = null!;
-        private string Source => Path.Combine(output.FullName, "LocalAssignments.cs");
-        
+
+        private DirectoryInfo _output = null!;
+
+        private string Source => Path.Combine(_output.FullName, "LocalAssignments.cs");
+
         [TestInitialize]
         public void Prepare() {
-            output = Directory.CreateTempSubdirectory();
+            _output = Directory.CreateTempSubdirectory();
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Programs", "LocalAssignments.cs"), Source);
         }
-        
+
         [TestCleanup]
         public void CleanUp() {
-            output.Delete(true);
+            _output.Delete(true);
         }
-        
+
         [TestMethod]
         public async Task IrOnlyWritesPortableModule() {
             Assert.AreEqual(0, await Program.Main([ Source, "--ir-only" ]));
@@ -35,7 +37,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.IsFalse(File.Exists(Path.ChangeExtension(Source, ".obj")));
             Assert.IsFalse(File.Exists(Path.ChangeExtension(Source, ".o")));
         }
-        
+
         [TestMethod]
         [DataRow("string s = null; return p;", "CCSC1001")]
         [DataRow("int x; return x;", "CS0165")]
@@ -47,7 +49,7 @@ namespace Catalyst.CCSC.Tests {
         [DoNotParallelize]
         public async Task InvalidBodyPreservesExistingOutput(string body, string expectedDiagnostic) {
             await File.WriteAllTextAsync(Source, $"class Test {{ static int F(int p) {{ {body} }} }}", TestContext.CancellationToken);
-            string path = Path.Combine(output.FullName, "existing.ll");
+            string path = Path.Combine(_output.FullName, "existing.ll");
             await File.WriteAllTextAsync(path, "previous output", TestContext.CancellationToken);
             TextWriter previous = Console.Error;
             using StringWriter diagnostics = new();
@@ -60,12 +62,12 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(expectedDiagnostic, diagnostics.ToString());
             Assert.AreEqual("previous output", await File.ReadAllTextAsync(path, TestContext.CancellationToken));
         }
-        
+
         [TestMethod]
         public async Task NativeCallerObservesScopeAndNumericSemantics() {
             string obj = Path.ChangeExtension(Source, OperatingSystem.IsWindows() ? ".obj" : ".o");
             Assert.AreEqual(0, await Program.Main([ Source, "-o", obj ]));
-            string caller = Path.Combine(output.FullName, "caller.c");
+            string caller = Path.Combine(_output.FullName, "caller.c");
             await File.WriteAllTextAsync(caller, """
                                                  #include <stdint.h>
                                                  extern int64_t Calculate(uint8_t, int32_t);
@@ -84,9 +86,9 @@ namespace Catalyst.CCSC.Tests {
                                                      return 0;
                                                  }
                                                  """, TestContext.CancellationToken);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
     }
-    
+
 }

@@ -1,12 +1,17 @@
 internal sealed class Cell {
+
     public int Value;
+
     public long Tag;
+
 }
 
 internal sealed class Token { }
 
 public static class Objects {
+
     private static readonly Token First = new();
+
     private static readonly Token Second = new();
 
     private static int Advance(ref int n) => ++n;
@@ -38,11 +43,17 @@ public static class Objects {
         alias.Value = n;
         return alias;
     }
+
     private static Cell Choose(bool first, Cell a, Cell b) => first ? a : b;
+
     private static Token Shared() => First;
+
     private static Cell Forward(int n) => Make(n);
+
     private static int Bump(Cell cell) => ++cell.Value;
+
     private static bool Same(Cell a, Cell b) => a == b;
+
     private static bool Same(Token a, Token b) => a == b;
 
     [CCSC.NativeExport("frame")]
@@ -105,4 +116,5 @@ public static class Objects {
 
     [CCSC.NativeExport("nested")]
     public static int Reentrant() => Nested(Make(5), 2);
+
 }

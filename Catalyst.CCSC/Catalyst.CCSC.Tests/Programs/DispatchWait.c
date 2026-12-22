@@ -35,7 +35,7 @@ int observe(_Atomic unsigned* word, uint64_t expected, size_t size, uint32_t fla
 #endif
     for (unsigned i = 0; i < limit; ++i)
     {
-        if (atomic_load_explicit(word, memory_order_relaxed) == 1) { 
+        if (atomic_load_explicit(word, memory_order_relaxed) == 1) {
 #ifdef ADAPT
     if (budget < 2048) budget *= 2;
 #endif

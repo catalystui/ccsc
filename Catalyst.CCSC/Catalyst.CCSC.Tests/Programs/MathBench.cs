@@ -12,6 +12,7 @@ using Point = Float2;
 #endif
 
 internal static class MathBench {
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate double Kernel(int count, int seed);
 
@@ -48,7 +49,9 @@ internal static class MathBench {
     }
 
     private readonly struct BlendValue : IColor {
+
         public float Blend(float t) => 5.75f - 1.75f * t;
+
     }
 
     private static IColor? _escaped;
@@ -93,7 +96,7 @@ internal static class MathBench {
             float x = (i + seed) & 255;
             float y = i & 31;
             float square = x * x + y * y;
-            float scale = square == 0 ? 0 : (float)(1.0 / Math.Sqrt(square));
+            float scale = square == 0 ? 0 : (float) (1.0 / Math.Sqrt(square));
             sum += x * scale + 3 * (y * scale);
         }
         return sum;
@@ -125,7 +128,7 @@ internal static class MathBench {
     private static double Boxing(int count, int seed) {
         double sum = 0;
         for (int i = 0; i < count; i++) {
-            Point point = (Point)Box(new Point((i + seed) & 255, i & 31));
+            Point point = (Point) Box(new Point((i + seed) & 255, i & 31));
             sum += point.X + point.Y;
         }
         return sum;
@@ -233,4 +236,5 @@ internal static class MathBench {
         Measure(".NET boxing control", Boxing, count, seed, Boxing(count, seed));
         NativeLibrary.Free(library);
     }
+
 }

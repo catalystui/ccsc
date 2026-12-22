@@ -2,16 +2,25 @@ using System;
 using System.Threading;
 
 internal struct Buffer {
+
     internal int First;
+
     internal int Second;
+
     internal int Count;
+
 }
 
 internal sealed class Channel {
+
     internal Buffer Queue;
+
     internal int Limit;
+
     internal int Total;
+
     internal int State;
+
     internal int Payload;
 
     internal void Add() {
@@ -85,9 +94,11 @@ internal sealed class Channel {
     internal void Double() {
         Total = Limit * 2;
     }
+
 }
 
 public static class Dispatch {
+
     public static int Contend(int n) {
         Channel c = new Channel { Limit = n };
         ThreadStart run = c.Add;
@@ -219,9 +230,10 @@ public static class Dispatch {
     public static int Narrow(int n) {
         byte a = 0;
         short b = 0;
-        Volatile.Write(ref a, (byte)n);
-        Volatile.Write(ref b, (short)n);
+        Volatile.Write(ref a, (byte) n);
+        Volatile.Write(ref b, (short) n);
         Thread.MemoryBarrier();
-        return Interlocked.Exchange(ref a, 0) + Interlocked.CompareExchange(ref b, 0, (short)n);
+        return Interlocked.Exchange(ref a, 0) + Interlocked.CompareExchange(ref b, 0, (short) n);
     }
+
 }

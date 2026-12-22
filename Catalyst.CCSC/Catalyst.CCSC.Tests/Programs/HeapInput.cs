@@ -1,6 +1,7 @@
 #nullable enable
 
 internal sealed class Sample {
+
     public int Value;
 
     public Sample(int value) {
@@ -8,9 +9,11 @@ internal sealed class Sample {
     }
 
     public Sample? Previous;
+
 }
 
 internal static class Input {
+
     [CCSC.NativeImport("read_sample")]
     private static extern int Read();
 
@@ -28,4 +31,5 @@ internal static class Input {
             head = head.Previous;
         }
     }
+
 }

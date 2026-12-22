@@ -12,31 +12,32 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-    
+
     [TestClass]
     public sealed class MemoryTests {
-        
+
         public TestContext TestContext { get; set; } = null!;
-        private DirectoryInfo output = null!;
-        
+
+        private DirectoryInfo _output = null!;
+
         private string PathInOutput(string name) {
-            return Path.Combine(output.FullName, name);
+            return Path.Combine(_output.FullName, name);
         }
-        
+
         private static string ProgramFile(string name) {
             return Path.Combine(AppContext.BaseDirectory, "Programs", name);
         }
-        
+
         [TestInitialize]
         public void Prepare() {
-            output = Directory.CreateTempSubdirectory();
+            _output = Directory.CreateTempSubdirectory();
         }
-        
+
         [TestCleanup]
         public void CleanUp() {
-            output.Delete(true);
+            _output.Delete(true);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -92,9 +93,9 @@ namespace Catalyst.CCSC.Tests {
                 }
                 writer.WriteLine("return 0; }");
             }
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -105,7 +106,7 @@ namespace Catalyst.CCSC.Tests {
         public async Task MemberValuesMatchRoslyn(string optimization) {
             await CompareValues("Members", optimization, [ "Calculate", "Primitive", "Update", "Order", "Condition", "Nested", "Aliases" ]);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -127,7 +128,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("call void", body);
             }
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -152,9 +153,9 @@ namespace Catalyst.CCSC.Tests {
                                           return Static(3,4) != 7 || Runtime(3,4) != 1927 || Runtime(4,3) != 2572;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -171,7 +172,7 @@ namespace Catalyst.CCSC.Tests {
             await CompareValues("VirtualRegions", optimization, [ "Sum", "SumInterface", "GenericSum" ]);
             Assert.Contains("ccsc.heap.release", File.ReadAllText(PathInOutput("values.ll")));
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -192,7 +193,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("Uncalled", ir);
             Assert.DoesNotContain("ccsc.heap", ir);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -206,7 +207,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.heap", ir);
             Assert.Contains("result.items", ir);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -221,7 +222,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.monitor", ir);
             Assert.Contains("define internal void @\"ccsc.Automatic.Child$", ir);
         }
-        
+
         private async Task CompareValues(string program, string optimization, string[] names) {
             string source = ProgramFile(program + ".cs");
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "values.obj" : "values.o");
@@ -258,9 +259,9 @@ namespace Catalyst.CCSC.Tests {
                 }
                 writer.WriteLine("return 0; }");
             }
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -299,7 +300,7 @@ namespace Catalyst.CCSC.Tests {
                 Compare<double>("double", edges, data.Write);
                 Compare<float>("float", edges.Select(n => (float) n).ToArray(), data.Write);
                 writer.WriteLine("return fclose(pairs); }");
-                
+
                 void Compare<T>(string type, T[] boundaries, Action<T> write) where T : unmanaged {
                     foreach (System.Reflection.MethodInfo method in oracle.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)) {
                         if (method.ReturnType != typeof(T) || method.Name == "Stress") {
@@ -337,9 +338,9 @@ namespace Catalyst.CCSC.Tests {
                     }
                 }
             }
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -364,9 +365,9 @@ namespace Catalyst.CCSC.Tests {
             if (optimization == "-O2" && Environment.GetEnvironmentVariable("CCSC_DISPATCH_IR") is { Length: > 0 } directory) {
                 File.Copy(caller, Path.Combine(directory, "Virtual.c"), true);
             }
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task InheritedWorkerMonitor() {
             string source = PathInOutput("InheritanceWorker.cs");
@@ -395,9 +396,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, "extern int Run(int); int main(void) { for (int i = 0; i < 500; i++) if (Run(i) != i + 12) return 1; return 0; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task SeparateWorkerProperties() {
             string source = PathInOutput("Workers.cs");
@@ -423,9 +424,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("workers.c");
             File.WriteAllText(caller, "extern int Pair(int); int main(void) { return Pair(10) != 25; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task WorkerStorageIsDemandDriven() {
             string source = PathInOutput("Storage.cs"), ir = PathInOutput("storage.ll");
@@ -473,9 +474,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("ccsc.heap", worker);
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Direct(int); int main(void) { return Direct(0) || Direct(4096) != 8390656; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -530,9 +531,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.heap", text);
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Run(int); int main(void) { return Run(-1)!=7 || Run(-2)!=1 || Run(0)!=1; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task NestedWaitReacquiresBeforeRelease() {
             string source = PathInOutput("nested.cs");
@@ -576,9 +577,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Run(void); int main(void) { for(int i=0;i<256;i++) if(Run()!=3)return 1; return 0; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task LocalDispatchDoesNotPullInProviders() {
             string source = PathInOutput("local.cs"), ir = PathInOutput("local.ll");
@@ -607,7 +608,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("ccsc.thread.", text);
             Assert.DoesNotContain("ccsc.heap.", text);
         }
-        
+
         [TestMethod]
         public async Task BranchReleaseKeepsWorkerJoin() {
             string source = PathInOutput("branch.cs");
@@ -639,9 +640,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, await Program.Main([ source, "-O2", "-o", obj ]));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int Run(void); int main(void) { return Run() != 3; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("x86_64-pc-windows-msvc", "SleepConditionVariableSRW", "WakeConditionVariable")]
         [DataRow("aarch64-unknown-linux-gnu", "syscall", "i64 98,")]
@@ -675,7 +676,7 @@ namespace Catalyst.CCSC.Tests {
                 File.WriteAllText(Path.Combine(directory, "virtual-" + triple + ".ll"), workers.PrintToString());
             }
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -709,9 +710,9 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("x86_64-pc-windows-msvc", "CreateThread", "WaitForSingleObject")]
         [DataRow("aarch64-unknown-linux-gnu", "pthread_create", "pthread_join")]
@@ -741,7 +742,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.Contains(triple.Contains("linux") ? "@pthread_join(i64" : "@pthread_join(ptr", text);
             }
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -781,9 +782,9 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O2")]
@@ -806,9 +807,9 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task ObjectPlacementIsVisibleInPortableIr() {
             string ir = PathInOutput("objects.ll");
@@ -863,7 +864,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("load ", function.PrintToString());
             }
         }
-        
+
         [TestMethod]
         [DataRow("Objects.cs", "Objects.Region(3); Objects.Reentrant();")]
         [DataRow("Lifetimes.cs", "Lifetimes.Shared(1200); Lifetimes.Cycles(50);")]
@@ -881,7 +882,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(0, header.CorHeaderTableDirectory.Size);
             Assert.AreNotEqual(0, header.ExceptionTableDirectory.Size);
         }
-        
+
         [TestMethod]
         [DataRow("struct S { public int x; } class C { S s; static ref int Leak() { C c = new C(); return ref c.s.x; } }", "interior address", "CCSC1002")]
         [DataRow("class C { public int x; } struct S { C value; static int F() { S s=default; return s.value.x; } }", "non-null", "CCSC1002")]
@@ -1021,7 +1022,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(expected, errors.ToString());
             Assert.IsFalse(File.Exists(ir));
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1078,9 +1079,9 @@ namespace Catalyst.CCSC.Tests {
                                           return graph_loop(1000000) == 2999996 ? 0 : 3;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1129,9 +1130,9 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1143,7 +1144,7 @@ namespace Catalyst.CCSC.Tests {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "stable.obj" : "stable.o");
             string[] inputs = [ ProgramFile("Stability.cs"), ProgramFile("Graphs.cs"), ProgramFile("Reachability.cs") ];
             Assert.AreEqual(0, await Program.Main([ .. inputs, optimization, "-o", obj ]));
-            
+
             // Compile the identical source under CLR object identity and lifetime semantics.
             string oracle = """
                             namespace CCSC {
@@ -1170,7 +1171,7 @@ namespace Catalyst.CCSC.Tests {
             Type type = System.Reflection.Assembly.Load(image.ToArray()).GetType("Oracle")!;
             Func<int, uint, int[]> reference = type.GetMethod("Run")!.CreateDelegate<Func<int, uint, int[]>>();
             Func<int, uint, int[]> stress = type.GetMethod("Stress")!.CreateDelegate<Func<int, uint, int[]>>();
-            
+
             string caller = PathInOutput("compare.c");
             File.WriteAllText(caller, """
                                       #include <stdio.h>
@@ -1226,7 +1227,7 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
+            using StringReader rows = new(await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken));
             uint seed = 1847;
             for (int i = 0; i < 4096; i++) {
                 seed = unchecked(seed * 1664525u + 1013904223u);
@@ -1270,7 +1271,7 @@ namespace Catalyst.CCSC.Tests {
             }
             Assert.IsNull(rows.ReadLine());
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1427,7 +1428,7 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            using StringReader rows = new(await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken));
+            using StringReader rows = new(await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken));
             uint seed = 1847;
             for (int i = 0; i < 4096; i++) {
                 seed = unchecked(seed * 1664525u + 1013904223u);
@@ -1436,7 +1437,7 @@ namespace Catalyst.CCSC.Tests {
             }
             Assert.IsNull(rows.ReadLine());
         }
-        
+
         [TestMethod]
         [DataRow("-O0")]
         [DataRow("-O1")]
@@ -1470,9 +1471,9 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         [DataRow(true, 8)]
         [DataRow(false, 4)]
@@ -1501,7 +1502,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("@HeapAlloc", text);
             }
         }
-        
+
         [TestMethod]
         public async Task ReleaseDeepSharedGraphIteratively() {
             string source = PathInOutput("deep.cs");
@@ -1534,9 +1535,9 @@ namespace Catalyst.CCSC.Tests {
                                           return deep(1000000,-1)!=1 || deep(1000000,0)!=-1 || deep(2,1)!=-2;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task PositiveGuardStillRequiresDynamicStorage() {
             string source = PathInOutput("guarded.cs"), ir = PathInOutput("guarded.ll");
@@ -1559,7 +1560,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("heap.used", text);
             Assert.DoesNotContain("region.objects", text);
         }
-        
+
         [TestMethod]
         public async Task DynamicFactoriesForwardAndDiscardRepeatedResults() {
             string source = PathInOutput("forward.cs");
@@ -1587,7 +1588,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("@ccsc.heap.release", discard);
             Assert.DoesNotContain("node.", discard);
         }
-        
+
         [TestMethod]
         [DataRow(1, "i8")]
         [DataRow(253, "i8")]
@@ -1625,7 +1626,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.DoesNotContain("trace.", text);
             Assert.DoesNotContain("reuse.", text);
         }
-        
+
         [TestMethod]
         public async Task StorageSupportFollowsReachability() {
             string ir = PathInOutput("minimal.ll");
@@ -1653,7 +1654,7 @@ namespace Catalyst.CCSC.Tests {
                 }
             }
         }
-        
+
         [TestMethod]
         public async Task ObservedGraphAndComputedExtent() {
             string ir = PathInOutput("reachable.ll");
@@ -1674,7 +1675,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(1, computed.Split("call i32").Length - 1);
             Assert.AreEqual(2, File.ReadAllText(ir).Split("region.objects = alloca { i32, ptr }, i32 %").Length - 1);
         }
-        
+
         [TestMethod]
         public async Task StabilizedStorageLayouts() {
             string ir = PathInOutput("stable.ll");
@@ -1714,7 +1715,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.AreEqual(6UL * (ulong) (bits / 8), module.DataLayoutObject.ABISizeOfType(array));
             }
         }
-        
+
         [TestMethod]
         [DataRow(63)]
         [DataRow(64)]
@@ -1740,9 +1741,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreEqual(owners == 63, text.Contains("shl i64", StringComparison.Ordinal));
             string caller = PathInOutput("slots.c");
             File.WriteAllText(caller, $"extern int check_slots(int); int main(void) {{return check_slots(4096)!={owners * (8191 - owners) / 2};}}");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task WindowsEntryTermination() {
             if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) {
@@ -1779,7 +1780,7 @@ namespace Catalyst.CCSC.Tests {
                 }
             }
         }
-        
+
         [TestMethod]
         public async Task GraphStorageLiveness() {
             string ir = PathInOutput("graphs.ll");
@@ -1808,7 +1809,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("region.counts = alloca [4 x i8]", module.GetNamedFunction("graph_loop").PrintToString());
             Assert.DoesNotContain("region.objects", module.GetNamedFunction("snapshots").PrintToString());
         }
-        
+
         [TestMethod]
         public async Task ReadOnlyLoopOwnersPromoteToValues() {
             string ir = PathInOutput("bench.ll");
@@ -1823,7 +1824,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.IsTrue(module.TryRunPasses("default<O2>", default, options, out string error), error);
             Assert.DoesNotContain("alloca", shared.PrintToString());
         }
-        
+
         [TestMethod]
         [DataRow(255, 8)]
         [DataRow(256, 16)]
@@ -1849,9 +1850,9 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains($"region.counts = alloca [{owners + 1} x i{bits}]", File.ReadAllText(ir));
             string caller = PathInOutput("caller.c");
             File.WriteAllText(caller, "extern int boundary(int); int main(void) { return boundary(0) != -1 || boundary(1000) != 999; }");
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task BoundedOwnershipIrAndLayout() {
             string ir = PathInOutput("lifetimes.ll");
@@ -1897,7 +1898,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.DoesNotContain("alloca", module.GetNamedFunction("aliases").PrintToString());
             }
         }
-        
+
         [TestMethod]
         public async Task NativePointersAndAliasing() {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "memory.obj" : "memory.o");
@@ -1927,17 +1928,17 @@ namespace Catalyst.CCSC.Tests {
                                           return 0;
                                       }
                                       """);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task HelloWorldLinksWithoutACaller() {
             string obj = PathInOutput(OperatingSystem.IsWindows() ? "hello.obj" : "hello.o");
             Assert.AreEqual(0, await Program.Main([ ProgramFile("HelloWorld.cs"), "-o", obj ]));
             Assert.AreEqual("Hello, world!" + Environment.NewLine,
-                await NativeCaller.LinkAndRun(output.FullName, null, obj, TestContext.CancellationToken));
+                await NativeCaller.LinkAndRun(_output.FullName, null, obj, TestContext.CancellationToken));
         }
-        
+
         [TestMethod]
         public async Task MemoryIrIsIndependentlyConsumable() {
             string ir = PathInOutput("memory.ll");
@@ -1963,7 +1964,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.AreEqual("i32 " + (bits / 8 + 5), ret.GetOperand(0).PrintToString());
             }
         }
-        
+
         [TestMethod]
         [DoNotParallelize]
         public async Task ImplicitUnsafePreservesMappedLineAndColumn() {
@@ -1979,7 +1980,7 @@ namespace Catalyst.CCSC.Tests {
             }
             Assert.Contains("example.cs(42,40): error CS0103", errors.ToString());
         }
-        
+
         [TestMethod]
         [DataRow("void F(in int x) { x++; }", "CS8331")]
         [DataRow("void F(out int x) {}", "CS0177")]
@@ -2004,7 +2005,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains("Bad.cs(2,", errors.ToString());
             Assert.IsFalse(File.Exists(ir));
         }
-        
+
     }
-    
+
 }

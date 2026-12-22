@@ -1,39 +1,57 @@
 #nullable enable
 
 internal sealed class Node {
+
     public int Value;
+
     public Node? Next;
+
     public Node? Other;
+
 }
 
 internal sealed class Effect {
+
     public int Value;
+
     public Effect(int value, ref int count) {
         count++;
         Value = value;
     }
+
 }
 
 internal sealed class Container {
+
     public Node Child;
+
     public Container(Node child) => Child = child;
+
 }
 
 internal sealed class Frozen {
+
     public readonly Frozen? Left;
+
     public readonly Frozen? Right;
+
     public readonly Frozen Self;
+
     public readonly int Number;
+
     public Frozen(int number, Frozen? child) {
         Number = number;
         Left = child;
         Right = child;
         Self = this;
     }
+
 }
 
 public static class Graphs {
+
     private static readonly Frozen A = new Frozen(4, new Frozen(9, null));
+
     private static readonly Frozen B = new Frozen(4, new Frozen(9, null));
 
     [CCSC.NativeExport("frozen")]
@@ -46,8 +64,11 @@ public static class Graphs {
     }
 
     private static Container Wrap(Node input) => new Container(input);
+
     private static Container ForwardWrap(Node input) => Wrap(input);
+
     private static Container WithChild(int n) => ForwardWrap(new Node { Value = n });
+
     private static Node? ReadNext(Node n) => n.Next;
 
     private static Node? Selected(int n) {
@@ -75,7 +96,9 @@ public static class Graphs {
     }
 
     private static Node Even(int n) => n <= 0 ? new Node { Next = new Node { Value = 42 } } : Odd(n - 1);
+
     private static Node Odd(int n) => n <= 0 ? Pair(37) : Even(n - 1);
+
     private static Node Recurse(int n) => n <= 0 ? Grow() : Recurse(n - 1);
 
     [CCSC.NativeExport("recursive_graph")]
@@ -102,6 +125,7 @@ public static class Graphs {
     }
 
     private static void Set(Node parent, Node child) => parent.Next = child;
+
     private static void ForwardSet(Node parent, Node child) => Set(parent, child);
 
     private static Node Pair(int value) {
@@ -114,7 +138,9 @@ public static class Graphs {
     }
 
     private static Node Forward(int value) => Pair(value);
+
     private static Node? Interior(int value) => Forward(value).Next;
+
     private static Node Mixed(bool fresh, Node other) => fresh ? Forward(27) : other;
 
     [CCSC.NativeExport("graphs")]
@@ -177,6 +203,7 @@ public static class Graphs {
     }
 
     private static int Bump(Node node) => ++node.Value;
+
     private static Node Make(int n) => new Node { Value = n };
 
     [CCSC.NativeExport("branches")]
@@ -373,4 +400,5 @@ public static class Graphs {
         }
         return effects + (first == null ? 0 : first.Value) + (second != null ? second.Value : 0);
     }
+
 }

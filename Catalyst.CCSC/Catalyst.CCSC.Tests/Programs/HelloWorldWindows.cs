@@ -1,6 +1,7 @@
 using CCSC;
 
 internal static class HelloWorldWindows {
+
     [NativeImport("GetStdHandle")]
     private static extern void* GetStdHandle(int standardHandle);
 
@@ -19,4 +20,5 @@ internal static class HelloWorldWindows {
         int ok = WriteFile(GetStdHandle(-11), message, 15, out uint written, null);
         ExitProcess(ok != 0 && written == 15 ? 0u : 1u);
     }
+
 }

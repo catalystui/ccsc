@@ -1,40 +1,59 @@
 #nullable enable
 
 internal sealed class Item {
+
     public int Value;
+
     public Item(int value, ref int constructed) {
         constructed++;
         Value = value;
     }
+
     public int Read() => Value;
+
 }
 
 internal sealed class Link {
+
     public int Value;
+
     public Link? Next;
+
     public Item? Item;
+
 }
 
 internal sealed class Box {
+
     public Item? Current;
+
     public Box(Item? item) => Current = item;
+
     public void Replace(Item? item) => Current = item;
+
     public Item? Get() => Current;
+
 }
 
 internal sealed class Marker {
+
     public readonly int Value = 37;
+
 }
 
 public static class Lifetimes {
+
     private static readonly Marker First = new();
+
     private static readonly Marker Second = new();
 
     [CCSC.NativeExport("markers")]
     public static int Markers() => First == Second ? -1 : First.Value;
 
     private static Item? Choose(bool fresh, Item? input, ref int count) => fresh ? new Item(7, ref count) : input;
+
     private static Item? Forward(bool fresh, Item? input, ref int count) => Choose(fresh, input, ref count);
+
     private static Link? Child(Link p) => p.Next;
 
     [CCSC.NativeExport("boxed")]
@@ -152,6 +171,7 @@ public static class Lifetimes {
     }
 
     private static Link RecurA(int n) => n == 0 ? new Link { Value = 19 } : RecurB(n - 1);
+
     private static Link RecurB(int n) => n == 0 ? new Link { Value = 23 } : RecurA(n - 1);
 
     [CCSC.NativeExport("recur")]
@@ -209,4 +229,5 @@ public static class Lifetimes {
         }
         return sum;
     }
+
 }

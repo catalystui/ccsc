@@ -2,8 +2,11 @@
 using System.Threading;
 
 internal sealed class Work {
+
     internal int Count;
+
     internal int Result;
+
     internal Work? Next;
 
     internal void Transfer() {
@@ -21,10 +24,13 @@ internal sealed class Work {
             Interlocked.Increment(ref Result);
         }
     }
+
 }
 
 public static class Threads {
+
     private static int count;
+
     private static long wide;
 
     private static void Step() => Interlocked.Increment(ref count);
@@ -103,4 +109,5 @@ public static class Threads {
             return n + 1;
         }
     }
+
 }

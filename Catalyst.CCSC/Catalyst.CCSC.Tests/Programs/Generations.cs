@@ -1,11 +1,15 @@
 #nullable enable
 
 internal sealed class Generation {
+
     public Generation? Next;
+
     public int Value;
+
 }
 
 public static class Generations {
+
     private static Generation? Make(int count, int seed) {
         Generation? top = null;
         while (count-- > 0) {
@@ -38,4 +42,5 @@ public static class Generations {
         }
         return result;
     }
+
 }

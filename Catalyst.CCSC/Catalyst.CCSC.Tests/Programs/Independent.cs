@@ -1,16 +1,23 @@
 #nullable enable
 
 internal sealed class Link {
+
     public int Value;
+
     public Link? Next;
+
 }
 
 internal sealed class Branch {
+
     public int Value;
+
     public Branch? Left, Right;
+
 }
 
 public static class Independent {
+
     [CCSC.NativeExport("node_unique")]
     public static int Unique(int n, uint seed) {
         Link? head = null;
@@ -183,4 +190,5 @@ public static class Independent {
         }
         return sum;
     }
+
 }

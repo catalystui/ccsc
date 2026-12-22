@@ -12,9 +12,9 @@ using Catalyst.CCSC.Frontend;
 using LLVMSharp.Interop;
 
 namespace Catalyst.CCSC.Backend {
-    
+
     internal static class WindowsLinker {
-        
+
         internal static void Emit(LLVMModuleRef module, string output, string entry, string[] libraries, string optimization, CancellationToken token) {
             // Resolve user paths before moving into the private link directory. Bare library names use LIB.
             string[] libs = Array.ConvertAll(libraries, lib => {
@@ -81,7 +81,7 @@ namespace Catalyst.CCSC.Backend {
             } finally {
                 work.Delete(true);
             }
-            
+
             string Run(ProcessStartInfo info) {
                 info.UseShellExecute = false;
                 info.CreateNoWindow = true;
@@ -113,11 +113,11 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
         }
-        
+
         private static CompilationError MissingToolchain() {
             return new("error CCSC2005: Install the Visual Studio x64 C++ Build Tools and Windows SDK, or use an x64 developer shell.");
         }
-        
+
     }
-    
+
 }

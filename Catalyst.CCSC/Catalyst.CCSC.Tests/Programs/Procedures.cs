@@ -4,16 +4,18 @@ using Numbers = Demo.Library.Numbers;
 namespace Demo.Entry;
 
 internal static class Procedures {
+
     [NativeExport("exercise")]
     public static long Exercise(int n) {
         int i = 1;
         int order = Pack(second: i++, first: i++);
         Record(order);
         if (Numbers.Even(n) && n != 0) Record(Parity(n - 1));
-        return Numbers.Factorial(n) + Numbers.Pick((short)-3) + Numbers.Pick(4L) + order;
+        return Numbers.Factorial(n) + Numbers.Pick((short) -3) + Numbers.Pick(4L) + order;
     }
 
     private static int Pack(int first, int second) => first * 10 + second;
+
     internal static bool Odd(int n) => n != 0 && Numbers.Even(n - 1);
 
     private static int Parity(int n) {
@@ -29,4 +31,5 @@ internal static class Procedures {
 
     [NativeExport("adjust_twice")]
     private static sbyte Twice(sbyte value) => Adjust(Adjust(value, 2), 3);
+
 }

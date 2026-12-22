@@ -1,6 +1,7 @@
 using CCSC;
 
 internal static class HelloWorld {
+
     [NativeImport("puts")]
     private static extern int Puts(byte* text);
 
@@ -13,4 +14,5 @@ internal static class HelloWorld {
         Puts(message);
         return 0;
     }
+
 }

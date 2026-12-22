@@ -8,31 +8,32 @@ using LLVMSharp.Interop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Catalyst.CCSC.Tests {
-    
+
     [TestClass]
     public sealed class ProcedureTests {
-        
+
         public TestContext TestContext { get; set; } = null!;
-        private DirectoryInfo output = null!;
-        
+
+        private DirectoryInfo _output = null!;
+
         private static string Example(string name) {
             return Path.Combine(AppContext.BaseDirectory, "Programs", name);
         }
-        
+
         private string FileInOutput(string name) {
-            return Path.Combine(output.FullName, name);
+            return Path.Combine(_output.FullName, name);
         }
-        
+
         [TestInitialize]
         public void Prepare() {
-            output = Directory.CreateTempSubdirectory();
+            _output = Directory.CreateTempSubdirectory();
         }
-        
+
         [TestCleanup]
         public void CleanUp() {
-            output.Delete(true);
+            _output.Delete(true);
         }
-        
+
         [TestMethod]
         public async Task CrossFileCallsLinkWithC() {
             string obj = FileInOutput(OperatingSystem.IsWindows() ? "procedures.obj" : "procedures.o");
@@ -53,9 +54,9 @@ namespace Catalyst.CCSC.Tests {
                                                      return 0;
                                                  }
                                                  """, TestContext.CancellationToken);
-            await NativeCaller.LinkAndRun(output.FullName, caller, obj, TestContext.CancellationToken);
+            await NativeCaller.LinkAndRun(_output.FullName, caller, obj, TestContext.CancellationToken);
         }
-        
+
         [TestMethod]
         public async Task PortableIrRoundTripsAndNamesSurviveInputReordering() {
             string a = Example("Procedures.cs"), b = Example("Numbers.cs");
@@ -87,7 +88,7 @@ namespace Catalyst.CCSC.Tests {
                 Assert.IsTrue(parsed.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error), error);
             }
         }
-        
+
         [TestMethod]
         public async Task PartialClassesAndFileLocalTypesUseRoslynIdentity() {
             string a = FileInOutput("A.cs"), b = FileInOutput("B.cs"), ir = FileInOutput("partial.ll");
@@ -104,7 +105,7 @@ namespace Catalyst.CCSC.Tests {
                                                               && l.Contains("Value$", StringComparison.Ordinal)).Distinct().ToArray();
             Assert.AreEqual(2, calls.Select(l => l[l.IndexOf('@')..]).Distinct().Count());
         }
-        
+
         [TestMethod]
         public async Task OutputsCannotOverwriteSecondarySources() {
             string a = FileInOutput("A.cs"), b = FileInOutput("B.cs");
@@ -114,7 +115,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.AreNotEqual(0, await Program.Main([ a, b, "--ir-only", "-o", b ]));
             Assert.AreEqual(original, File.ReadAllText(b));
         }
-        
+
         [TestMethod]
         [DataRow("private static int Hidden() => 1;", "A.Hidden()", "CS0122")]
         [DataRow("public static int F(int i) => i;", "A.F()", "CS7036")]
@@ -141,7 +142,7 @@ namespace Catalyst.CCSC.Tests {
             Assert.Contains(diagnostic, errors.ToString());
             Assert.AreEqual("old", File.ReadAllText(ir));
         }
-        
+
     }
-    
+
 }

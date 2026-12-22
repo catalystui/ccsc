@@ -1,36 +1,55 @@
 #nullable enable
 
 internal sealed class Chain {
+
     public Chain? Next;
+
     public int Value;
+
 }
 
 internal sealed class Fork {
+
     public Fork? Left, Right;
+
     public int Value;
+
 }
 
 internal sealed class Hub {
+
     public Hub? Previous;
+
     public Spoke? Link;
+
     public int Value;
+
 }
 
 internal sealed class Spoke {
+
     public long Value;
+
     public Hub? Owner;
+
 }
 
 internal sealed class Borrower {
+
     public Borrower? Next;
+
     public Chain? Item;
+
 }
 
 internal sealed class Anchor {
+
     public Hub? Root;
+
 }
 
 public static class Integration {
+
     private static Chain? Factory(int n) {
         Chain? head = null;
         while (n-- > 0) {
@@ -45,7 +64,7 @@ public static class Integration {
         int sum = 0;
         while (n-- > 0) {
             state = state * 1664525u + 1013904223u;
-            head = Factory((int)(state & 7) + (head == null ? 0 : head.Value));
+            head = Factory((int) (state & 7) + (head == null ? 0 : head.Value));
             if (head != null) {
                 sum += head.Value;
             }
@@ -67,7 +86,7 @@ public static class Integration {
         int sum = 0;
         while (n-- > 0) {
             state = state * 1664525u + 1013904223u;
-            head = VariableFactory((int)(state & 7) + (head == null ? 0 : head.Value));
+            head = VariableFactory((int) (state & 7) + (head == null ? 0 : head.Value));
             if (head != null) {
                 sum += head.Value;
             }
@@ -283,4 +302,5 @@ public static class Integration {
         }
         return sum;
     }
+
 }

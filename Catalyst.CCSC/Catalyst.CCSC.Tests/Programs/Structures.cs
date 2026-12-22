@@ -3,7 +3,9 @@
 internal struct Empty { }
 
 internal struct Point {
+
     internal int X = Seed();
+
     internal int Y;
 
     public Point() {
@@ -16,6 +18,7 @@ internal struct Point {
     }
 
     internal static int Seed() => 4;
+
     internal int Move(int n) {
         X += n;
         return X;
@@ -24,68 +27,101 @@ internal struct Point {
     internal void Reset() {
         this = default;
     }
+
 }
 
 internal struct RecordValue {
+
     internal byte Tag;
+
     internal long Number;
+
     internal Point Position;
+
     internal Empty End;
+
 }
 
 internal sealed class Item {
+
     internal int N;
+
 }
 
 internal struct Holder {
+
     internal Item? Value;
+
     internal Holder(Item item) {
         Value = item;
     }
+
 }
 
 internal struct Envelope {
+
     internal Holder Inner;
+
 }
 
 internal sealed class Container {
+
     internal Envelope State;
+
     internal Point Position;
+
 }
 
 internal sealed class Constant {
+
     internal readonly int Value = 13;
+
 }
 
 internal struct Reference {
+
     internal static readonly Constant Shared = new Constant();
+
     internal Constant? Target;
+
 }
 
 internal struct Fresh {
+
     internal Item? Target = new Item { N = 12 };
+
     internal Point P = new Point(7, 2);
 
     public Fresh() {
         P.Move(1);
     }
+
 }
 
 internal struct LinkValue {
+
     internal LinkNode? Node;
+
 }
 
 internal sealed class LinkNode {
+
     internal LinkValue Previous;
+
     internal int Number;
+
 }
 
 public static unsafe class Structures {
+
     private static ref Point Select(ref Point point) => ref point;
+
     private static int Observe(in Point point) => point.Move(3) + point.X;
+
     private static void Set(out Point point) {
         point = new Point();
     }
+
     private static Point Change(Point point) {
         point.Move(5);
         return point;
@@ -111,6 +147,7 @@ public static unsafe class Structures {
     }
 
     private static Envelope Make(int n) => new Envelope { Inner = new Holder(new Item { N = n }) };
+
     private static Envelope Forward(Envelope value) => value;
 
     public static int Share(int n) {
@@ -192,4 +229,5 @@ public static unsafe class Structures {
         Empty b = default;
         return (&a == &b ? 0 : 1) + p.X * 10 + p.Y + q.X * 100 + q.Y + target.N + f.P.X + zero.P.X;
     }
+
 }

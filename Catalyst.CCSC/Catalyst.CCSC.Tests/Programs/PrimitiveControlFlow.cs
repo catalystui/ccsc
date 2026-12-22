@@ -61,8 +61,8 @@ public static class PrimitiveControlFlow {
     public static int Update(byte b, short s, int x) {
         int old = b++;
         int next = --s;
-        b += (byte)2;
-        s *= (short)3;
+        b += (byte) 2;
+        s *= (short) 3;
         x += (x = 5);
         x -= b;
         x /= 2;

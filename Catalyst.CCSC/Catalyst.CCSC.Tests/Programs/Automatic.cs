@@ -1,17 +1,25 @@
 internal sealed class Node {
+
     internal int Value;
+
     internal Node Next;
+
 }
 
 internal sealed class Parent {
+
     internal Node Item;
+
 }
 
 internal struct Holder {
+
     internal Node Child;
+
 }
 
 public static class Automatic {
+
     private static Node Child(int value) {
         Parent parent = new() { Item = new Node { Value = value } };
         return parent.Item;
@@ -80,4 +88,5 @@ public static class Automatic {
         a = null;
         return alias != null && alias.Next == b ? alias.Value + b.Value : 0;
     }
+
 }

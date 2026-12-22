@@ -5,9 +5,9 @@ using Catalyst.CCSC.Frontend;
 using LLVMSharp.Interop;
 
 namespace Catalyst.CCSC.Backend {
-    
+
     internal static class ObjectEmitter {
-        
+
         internal static unsafe void Emit(LLVMModuleRef module, string output, bool x64, string optimization, string? entry) {
             string triple = LLVMTargetRef.DefaultTriple;
             if (x64) {
@@ -72,7 +72,7 @@ namespace Catalyst.CCSC.Backend {
                 LLVM.DisposeTargetMachine(machine);
             }
         }
-        
+
         // Portable IR has two private C ABI declarations. Bind them only
         // after target selection, before optimization and executable linkage.
         internal static void BindStorage(LLVMModuleRef module, bool windows, uint width) {
@@ -116,13 +116,13 @@ namespace Catalyst.CCSC.Backend {
                     builder.BuildCondBr(builder.BuildICmp(LLVMIntPredicate.LLVMIntEQ, status, zero), failure, done);
                     builder.PositionAtEnd(failure);
                     LLVMValueRef trap = module.GetNamedFunction("llvm.trap");
-                    builder.BuildCall2(trap.GlobalValueType, trap, [ ]);
+                    builder.BuildCall2(trap.GlobalValueType, trap, []);
                     builder.BuildUnreachable();
                     builder.PositionAtEnd(done);
                 }
                 builder.BuildRetVoid();
             }
-            
+
             LLVMValueRef Import(string name, LLVMTypeRef result, LLVMTypeRef[] args) {
                 LLVMTypeRef type = LLVMTypeRef.CreateFunction(result, args);
                 LLVMValueRef existing = module.GetNamedFunction(name);
@@ -134,13 +134,13 @@ namespace Catalyst.CCSC.Backend {
                 }
                 return existing;
             }
-            
+
             LLVMValueRef Call(LLVMValueRef target, LLVMValueRef argument) {
-                LLVMValueRef[] arguments = windows ? [ builder.BuildCall2(heap.GlobalValueType, heap, [ ]), zero, argument ] : [ argument ];
+                LLVMValueRef[] arguments = windows ? [ builder.BuildCall2(heap.GlobalValueType, heap, []), zero, argument ] : [ argument ];
                 return builder.BuildCall2(target.GlobalValueType, target, arguments);
             }
         }
-        
+
         internal static unsafe void BindThreads(LLVMModuleRef module, string triple, uint width) {
             LLVMValueRef start = module.GetNamedFunction("ccsc.thread.start");
             LLVMValueRef enter = module.GetNamedFunction("ccsc.monitor.Enter");
@@ -182,7 +182,7 @@ namespace Catalyst.CCSC.Backend {
                     return;
                 }
             }
-            Dictionary<LLVMValueRef, LLVMValueRef> adapters = [ ];
+            Dictionary<LLVMValueRef, LLVMValueRef> adapters = [];
             // The portable hook carries a direct source function, never a
             // dynamically typed delegate. Adapt its signature once per entry.
             for (LLVMUseRef use = start.FirstUse; use.Handle != 0; use = use.NextUse) {
@@ -192,7 +192,7 @@ namespace Catalyst.CCSC.Backend {
                     adapter.Linkage = LLVMLinkage.LLVMInternalLinkage;
                     adapters.Add(target, adapter);
                     builder.PositionAtEnd(context.AppendBasicBlock(adapter, "entry"));
-                    builder.BuildCall2(target.GlobalValueType, target, target.ParamsCount == 0 ? [ ] : [ adapter.GetParam(0) ]);
+                    builder.BuildCall2(target.GlobalValueType, target, target.ParamsCount == 0 ? [] : [ adapter.GetParam(0) ]);
                     builder.BuildRet(windows ? zero : nil);
                 }
                 call.SetOperand(0, adapter);
@@ -222,13 +222,13 @@ namespace Catalyst.CCSC.Backend {
             }
             builder.BuildRetVoid();
             VerifyProvider();
-            
+
             void VerifyProvider() {
                 if (!module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
                     throw new CompilationError($"error CCSC2002: Invalid thread provider: {error}");
                 }
             }
-            
+
             void BindLock(LLVMValueRef hook, string name) {
                 if (hook.Handle == 0) {
                     return;
@@ -252,7 +252,7 @@ namespace Catalyst.CCSC.Backend {
                 }
                 builder.BuildRet(windows ? builder.BuildIsNotNull(acquired) : acquired);
             }
-            
+
             // Linux LP64 uses a four-byte private futex. States are unlocked
             // (0), owned (1) and owned with possible waiters (2). A woken
             // contender keeps state 2 so release passes the wake onward.
@@ -299,7 +299,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.PositionAtEnd(done);
                 builder.BuildRetVoid();
             }
-            
+
             void Futex(LLVMValueRef address, bool wake, uint value) {
                 LLVMTypeRef wide = context.Int64Type;
                 LLVMTypeRef signature = LLVMTypeRef.CreateFunction(wide, [ wide ], true);
@@ -325,14 +325,14 @@ namespace Catalyst.CCSC.Backend {
                 LLVMValueRef op = LLVMValueRef.CreateConstInt(wide, wake ? 129u : 128u);
                 builder.BuildCall2(signature, syscall, [ number, address, op, LLVMValueRef.CreateConstInt(wide, value), timeout, nil, LLVMValueRef.CreateConstNull(wide) ]);
             }
-            
+
             // A circular FIFO needs only a tail pointer next to the lock.
             // Each sleeping call supplies its own link, ready flag and (on
             // Windows) condition variable. The gate protects every link.
             LLVMValueRef Slot(LLVMValueRef address, uint index) {
                 return builder.BuildGEP2(pointer, address, [ LLVMValueRef.CreateConstInt(word, index) ]);
             }
-            
+
             // Darwin ARM64 only. The existing flag doubles as a park request.
             // The monitor, not the relaxed observations, publishes user data.
             void Observe(LLVMValueRef hook, LLVMValueRef ready, LLVMBasicBlockRef reacquire) {
@@ -359,7 +359,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.BuildCondBr(builder.BuildExtractValue(pair, 1), park, reacquire);
                 builder.PositionAtEnd(park);
             }
-            
+
             void BindWait(LLVMValueRef hook) {
                 if (hook.Handle == 0) {
                     return;
@@ -422,7 +422,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.PositionAtEnd(done);
                 builder.BuildRet(LLVMValueRef.CreateConstInt(context.Int1Type, 1));
             }
-            
+
             void BindPulse(LLVMValueRef hook, bool all) {
                 if (hook.Handle == 0) {
                     return;
@@ -468,7 +468,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.PositionAtEnd(done);
                 builder.BuildRetVoid();
             }
-            
+
             LLVMValueRef Native(string name, LLVMTypeRef result, params LLVMValueRef[] arguments) {
                 LLVMTypeRef signature = LLVMTypeRef.CreateFunction(result, System.Array.ConvertAll(arguments, a => a.TypeOf));
                 LLVMValueRef target = module.GetNamedFunction(name);
@@ -479,7 +479,7 @@ namespace Catalyst.CCSC.Backend {
                 }
                 return builder.BuildCall2(signature, target, arguments);
             }
-            
+
             void Require(LLVMValueRef owner, LLVMValueRef valid) {
                 LLVMBasicBlockRef done = context.AppendBasicBlock(owner, "ok"), fail = context.AppendBasicBlock(owner, "failure");
                 builder.BuildCondBr(valid, done, fail);
@@ -489,7 +489,7 @@ namespace Catalyst.CCSC.Backend {
                 builder.PositionAtEnd(done);
             }
         }
-        
+
         private static void PrepareExecutable(LLVMModuleRef module, string entry) {
             LLVMValueRef start = module.GetNamedFunction(entry);
             if (start.Handle == 0 || start.IsDeclaration || start.Linkage != LLVMLinkage.LLVMExternalLinkage ||
@@ -512,7 +512,7 @@ namespace Catalyst.CCSC.Backend {
                 }
             }
         }
-        
+
     }
-    
+
 }

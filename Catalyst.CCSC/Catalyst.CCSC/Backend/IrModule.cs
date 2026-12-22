@@ -12,12 +12,13 @@ using LLVMSharp.Interop;
 using Microsoft.CodeAnalysis;
 
 namespace Catalyst.CCSC.Backend {
-    
+
     internal sealed class IrModule : IDisposable {
-        
-        private readonly LLVMContextRef context;
+
+        private readonly LLVMContextRef _context;
+
         internal LLVMModuleRef Module { get; }
-        
+
         static IrModule() {
             Lazy<IntPtr> library = new(() => {
                 if (OperatingSystem.IsMacOS()) {
@@ -41,19 +42,19 @@ namespace Catalyst.CCSC.Backend {
             });
             LLVM.ResolveLibrary += (name, _, _) => name == "libLLVM" ? library.Value : IntPtr.Zero;
         }
-        
+
         private IrModule(string source) {
-            context = LLVMContextRef.Create();
-            Module = context.CreateModuleWithName(Path.GetFileName(source));
+            _context = LLVMContextRef.Create();
+            Module = _context.CreateModuleWithName(Path.GetFileName(source));
         }
-        
+
         internal static IrModule Generate(string source, List<SourceMethod> methods, CancellationToken token) {
             IrModule ir = new(source);
             try {
-                using LLVMBuilderRef builder = ir.context.CreateBuilder();
+                using LLVMBuilderRef builder = ir._context.CreateBuilder();
                 DispatchPlan dispatch = new(methods);
                 Dictionary<IMethodSymbol, ObjectPlan> plans = ObjectPlan.Analyze(methods, dispatch);
-                MethodEmitter emitter = new(ir.context, ir.Module, builder, plans, dispatch);
+                MethodEmitter emitter = new(ir._context, ir.Module, builder, plans, dispatch);
                 ILookup<string, SourceMethod> byName = methods.Where(m => m.Symbol.IsStatic && m.Symbol.MethodKind == MethodKind.Ordinary).ToLookup(m => m.Symbol.Name, StringComparer.Ordinal);
                 HashSet<string> names = new(StringComparer.Ordinal);
                 foreach (SourceMethod method in methods) {
@@ -98,7 +99,7 @@ namespace Catalyst.CCSC.Backend {
                     }
                 }
                 return ir;
-                
+
                 void Verify() {
                     if (!ir.Module.TryVerify(LLVMVerifierFailureAction.LLVMReturnStatusAction, out string error)) {
                         throw new CompilationError($"error CCSC2002: Invalid LLVM IR: {error}");
@@ -109,7 +110,7 @@ namespace Catalyst.CCSC.Backend {
                 throw;
             }
         }
-        
+
         private static string Mangle(IMethodSymbol method) {
             // C# identifiers cannot contain dots or dollar signs. MetadataName also distinguishes file-local types.
             Stack<string> path = new();
@@ -119,7 +120,7 @@ namespace Catalyst.CCSC.Backend {
             string result = method.MethodKind == MethodKind.Conversion ? "$to_" + TypeName(method.ReturnType) : "";
             return "ccsc." + string.Join(".", path) + result + "$" + string.Join("$", method.Parameters.Select(p => (p.RefKind == RefKind.None ? "" : p.RefKind + "_") + TypeName(p.Type)));
         }
-        
+
         private static string TypeName(ITypeSymbol type) {
             if (SourceCompiler.IsObject(type) || SourceCompiler.IsStruct(type)) {
                 Stack<string> parts = new();
@@ -130,12 +131,12 @@ namespace Catalyst.CCSC.Backend {
             }
             return type is IPointerTypeSymbol pointer ? "Ptr_" + TypeName(pointer.PointedAtType) : type.SpecialType.ToString();
         }
-        
+
         public void Dispose() {
             Module.Dispose();
-            context.Dispose();
+            _context.Dispose();
         }
-        
+
     }
-    
+
 }
